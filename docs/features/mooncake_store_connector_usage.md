@@ -333,6 +333,7 @@ Strict isolation requires a Mooncake master started with `--enable_multi_tenants
 | `VLLM_MOONCAKE_STORE_TIER_LOG` | When `1`, logs a per-batch tier summary (memory vs disk hits) for observability | disabled |
 | `VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO` | Fraction of the owner's DirectIO staging buffer that the requester will fill in a single `batch_get_into_multi_buffers` call. Lower → more conservative pre-split, more round trips. | 0.9 |
 | `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS` | When `1`, a request removes the partial-tail keys it loaded once it has stored its own longer tail, so dead tails do not wait for eviction | disabled |
+| `VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL` | With `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1`, keep the tail the request loaded and remove the older tails along its prompt instead, so a prompt that branches back one turn still hits | disabled |
 | `VLLM_MOONCAKE_TAIL_GC_DELAY_S` | Delay before those keys are removed; keep it above the master's KV lease TTL | 65 |
 
 ## KV Transfer Config
