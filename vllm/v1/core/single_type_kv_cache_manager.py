@@ -102,6 +102,14 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     @classmethod
+    def hit_start_block(
+        cls, config: ManagerConfig, num_request_tokens: int, block_size: int
+    ) -> int:
+        """First block a prefix hit for a request of `num_request_tokens`
+        tokens reads; a lookup can skip the blocks below it."""
+        return 0
+
+    @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
         """Whether layers with these layouts can share one block table, given
         they already share this manager's policy, block size and DCP sharding."""
@@ -1560,6 +1568,15 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
+    @classmethod
+    def hit_start_block(
+        cls, config: ManagerConfig, num_request_tokens: int, block_size: int
+    ) -> int:
+        # The first draft reads only the window before the request's end.
+        return (
+            max(num_request_tokens - cls.sliding_window_reach(config), 0) // block_size
+        )
+
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
@@ -1606,7 +1623,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         max_num_blocks = max_length // block_size
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_read = max(num_request_tokens - num_retained_tokens, 0)
-        first_block = first_read // block_size
+        first_block = cls.hit_start_block(
+            manager_config, num_request_tokens, block_size
+        )
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )

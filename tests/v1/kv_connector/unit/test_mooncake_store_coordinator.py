@@ -676,6 +676,7 @@ def test_dflash_load_mask_uses_the_lookup_request_length():
     hs = _hashes(8)
 
     # (130 - 31) // 16 = 6: blocks 6 and 7 hold what the first draft reads.
+    assert coord.lookup_start_blocks(130) == (0, 6)
     masks = coord.load_mask(hs, 128, num_request_tokens=130)
     assert masks[0] == [True] * 8
     assert masks[1] == [False] * 6 + [True, True]

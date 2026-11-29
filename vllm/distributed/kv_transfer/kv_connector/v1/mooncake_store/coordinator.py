@@ -160,6 +160,16 @@ class MooncakeStoreCoordinator:
             return 0
         return cdiv(num_admitted_tokens, group.block_size)
 
+    def lookup_start_blocks(self, num_request_tokens: int) -> tuple[int, ...]:
+        """Per-group first block a hit for a request of `num_request_tokens`
+        tokens reads; a lookup need not ask the store for blocks below it."""
+        return tuple(
+            g.manager_cls.hit_start_block(
+                _coverage_config(g.manager_config), num_request_tokens, g.block_size
+            )
+            for g in self.kv_cache_groups
+        )
+
     def align_lookup_length(self, length: int) -> int:
         alignment = (
             self.hash_block_size

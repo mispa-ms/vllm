@@ -2687,6 +2687,7 @@ class MooncakeStoreWorker:
         candidate_meta: list[tuple[int, bytes, int]] = []
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
+        start_blocks = self.coord.lookup_start_blocks(num_tokens)
         for g_idx, db in enumerate(self.token_dbs):
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
@@ -2699,6 +2700,8 @@ class MooncakeStoreWorker:
             )
             for unit_id in range(max_units):
                 block_id = unit_id * unit_size // spec_block_size
+                if block_id < start_blocks[g_idx]:
+                    continue
                 if lookup_mask is not None and (
                     block_id >= len(lookup_mask) or not lookup_mask[block_id]
                 ):

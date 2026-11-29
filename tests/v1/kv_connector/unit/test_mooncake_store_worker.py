@@ -5564,6 +5564,56 @@ def test_lookup_skips_tail_key_for_empty_chunked_local_window():
     assert result.tail_key_boundaries == (TailKeyBoundary(0, 32),)
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "drafter_pages"),
+    [
+        # (130 - 31) // 16 = 6: only the pages the first draft reads.
+        (130, [6, 7]),
+        # The first draft reads past the stored tokens: no drafter key.
+        (200, []),
+    ],
+)
+def test_lookup_asks_only_for_drafter_window_keys(num_tokens, drafter_pages):
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+
+    worker = _make_bare_worker(block_size=16)
+    worker._kv_cache_groups.append(
+        make_kv_cache_group(
+            ["drafter"],
+            DFlashSlidingWindowManager.layer_config(
+                AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None),
+                sliding_window=32,
+            ),
+        )
+    )
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            chunk_size=16,
+            hash_block_size=16,
+        )
+        for group_id in range(2)
+    ]
+    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        worker._kv_cache_groups, scheduler_block_size=16, hash_block_size=16
+    )
+    _refresh_group_tp_replication_factors(worker)
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(8)]
+    worker.store.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+
+    result = worker.lookup(num_tokens, hashes)
+
+    assert result.hit_length == 128
+    keys = worker.store.batch_is_exist.call_args.args[0]
+    assert [
+        index
+        for index, block_hash in enumerate(hashes)
+        if any(key.endswith(f"@group:1@{block_hash.hex()}") for key in keys)
+    ] == drafter_pages
+
+
 def test_lookup_plan_resolves_group_tail_keys_from_existing_hashes():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
