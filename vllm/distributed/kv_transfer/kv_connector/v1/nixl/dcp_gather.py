@@ -13,8 +13,9 @@ DCP size), so prefill block `j` pairs with decode block `j`.
 State pages (Mamba/KDA) are not DCP-sharded and keep the regular hetero-TP
 read path; only attention regions go through the staging buffer.
 
-Enabled on the decode side by `kv_connector_extra_config: {"dcp_gather": true}`
-(options: `DcpGatherConfig`).
+On by default on a hybrid (Mamba) DCP decode that pulls, which cannot pair with a
+non-DCP prefill otherwise; `kv_connector_extra_config: {"dcp_gather": true}` /
+`false` forces it (options: `DcpGatherConfig`).
 """
 
 from __future__ import annotations
@@ -68,8 +69,9 @@ GATHER_PEER_FAIL = "DGF:"
 class DcpGatherConfig:
     """Decode-side options of the gather path, from `kv_connector_extra_config`.
 
-    - `dcp_gather` (bool, default false): pull from a non-DCP prefill through
-      the gather path.
+    - `dcp_gather` (bool; unset: on for a hybrid (Mamba) DCP decode that
+      pulls, the only way it pairs with a non-DCP prefill): pull from a non-DCP
+      prefill through the gather path.
     - `dcp_gather_owner` (bool, default true): read each prefill page on one
       rank of the DCP group only. The page's owner copies every rank's tokens
       out of it: its own into its KV cache, the others into a pack buffer that
@@ -86,7 +88,8 @@ class DcpGatherConfig:
       fails if no page it still misses lands from its owners for that long.
     """
 
-    enabled: bool = False
+    # None: the worker decides (see `dcp_gather`).
+    enabled: bool | None = None
     owner: bool = True
     scatter_on_model_stream: bool = True
     num_slots: int = 8
@@ -126,8 +129,11 @@ class DcpGatherConfig:
             raise ValueError(
                 "kv_connector_extra_config.dcp_gather_peer_timeout_s must be a number"
             )
+        enabled = config.get_from_extra_config("dcp_gather", None)
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("kv_connector_extra_config.dcp_gather must be a bool")
         return cls(
-            enabled=get_bool("dcp_gather", False),
+            enabled=enabled,
             owner=get_bool("dcp_gather_owner", True),
             scatter_on_model_stream=on_model_stream,
             num_slots=get_int("dcp_gather_slots", 8),

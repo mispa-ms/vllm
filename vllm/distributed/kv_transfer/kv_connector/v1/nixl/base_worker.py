@@ -127,9 +127,10 @@ _MAX_HYBRID_BLOCK_SPLIT = 128
 # it is released and re-handshaked. A failed connection fails every later read,
 # so the next read reaches the threshold, while an isolated error keeps the peer.
 _PEER_FAILED_REQS_BEFORE_RELEASE = 2
-# Local opt-in (default off) for the release above while vllm-project/vllm#61500
-# is unmerged; confirmed missing metadata still releases the peer either way.
-_RELEASE_FAILED_PEERS = os.environ.get("VLLM_NIXL_RELEASE_FAILED_PEER", "0") == "1"
+# Local release above (default on, VLLM_NIXL_RELEASE_FAILED_PEER=0 off), beside
+# the lost-connection release; confirmed missing metadata still releases the
+# peer either way.
+_RELEASE_FAILED_PEERS = os.environ.get("VLLM_NIXL_RELEASE_FAILED_PEER", "1") == "1"
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -1148,7 +1149,14 @@ class NixlBaseConnectorWorker:
         gather_config = DcpGatherConfig.from_kv_transfer_config(
             vllm_config.kv_transfer_config
         )
-        if gather_config.enabled:
+        # Unset: on where nothing else pairs, a hybrid (Mamba) DCP decode that
+        # pulls (other hybrid transfers need matching DCP sizes).
+        gather_enabled = (
+            gather_config.enabled
+            if gather_config.enabled is not None
+            else self._has_mamba and self.dcp_size > 1 and self._TRANSFER_MODE == "pull"
+        )
+        if gather_enabled:
             self._dcp_gather = DcpGather(self, gather_config)
 
         # Handshake metadata of this worker for NIXL transfers.
