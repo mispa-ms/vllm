@@ -228,6 +228,8 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_PD_ROLE: str = ""
+    VLLM_K31_SERVED_DEFAULTS: bool = True
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
@@ -1784,6 +1786,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Role of this engine in a P/D disaggregated deployment: "prefill" or
+    # "decode". Keys the role-dependent serving defaults of Kimi K3 P/D
+    # deployments (vllm/k31_served_defaults.py). Empty (default): taken from
+    # --kv-transfer-config (kv_producer -> prefill, kv_consumer -> decode). Set it
+    # when the connectors are kv_both on both sides.
+    "VLLM_PD_ROLE": env_with_choices("VLLM_PD_ROLE", "", ["", "prefill", "decode"]),
+    # Kimi K3 P/D deployments: before the engine starts, fill in the per-role
+    # serving defaults of vllm/k31_served_defaults.py for the role in VLLM_PD_ROLE
+    # (or the KV roles). A variable the user sets keeps its value. 0 = off.
+    "VLLM_K31_SERVED_DEFAULTS": lambda: (
+        os.getenv("VLLM_K31_SERVED_DEFAULTS", "1") == "1"
     ),
     # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
     # decode at 1-11 requests per engine, 5-55 verify rows): turn on the measured

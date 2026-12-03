@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Kimi K3 P/D serving defaults keyed by the engine role.
+
+Some prefill- and decode-side paths of a Kimi K3 P/D deployment (KV transfer,
+Mooncake store, scheduler, prefill kernels) read environment variables. A
+recipe should not have to set them. This module resolves the engine role and
+fills in the serving values for that role before the engine and worker
+processes start (they inherit the environment). A variable the user already set
+always keeps its value.
+
+Role: `VLLM_PD_ROLE` when set (prefill | decode), else the KV roles in
+`--kv-transfer-config` (top level and `MultiConnector` children): any
+`kv_producer` -> prefill, any `kv_consumer` -> decode. `kv_both` on both
+sides leaves the role unset and changes nothing. A role found from the KV roles
+is also exported as `VLLM_PD_ROLE`, so role-dependent defaults read at import
+time in the engine and worker processes see it.
+
+`VLLM_K31_SERVED_DEFAULTS=0` turns the whole table off.
+"""
+
+import os
+from typing import TYPE_CHECKING
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
+
+# Both roles: the Mooncake store key schema must match on prefill and decode.
+_COMMON: dict[str, str] = {
+    "VLLM_MOONCAKE_SHORT_TAIL_TTL_S": "60",  # short partial-tail keys expire
+}
+
+_PREFILL: dict[str, str] = {
+    "VLLM_LONG_PREFILL_FILL_BUDGET": "1",  # fill the leftover step budget
+    "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "20",
+}
+
+_DECODE: dict[str, str] = {
+    "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "600",
+}
+
+_KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+
+
+def _kv_roles(vllm_config: "VllmConfig") -> set[str]:
+    kv = vllm_config.kv_transfer_config
+    if kv is None:
+        return set()
+    roles = {kv.kv_role}
+    extra = kv.kv_connector_extra_config or {}
+    for child in extra.get("connectors", []) or []:
+        if isinstance(child, dict) and child.get("kv_role"):
+            roles.add(child["kv_role"])
+    return {r for r in roles if r}
+
+
+def pd_role(vllm_config: "VllmConfig") -> str:
+    """Return the engine's P/D role: prefill, decode or "" (none)."""
+    forced = envs.VLLM_PD_ROLE
+    if forced:
+        return forced
+    roles = _kv_roles(vllm_config)
+    if "kv_producer" in roles:
+        return "prefill"
+    if "kv_consumer" in roles:
+        return "decode"
+    return ""
+
+
+def apply(vllm_config: "VllmConfig") -> None:
+    """Fill in the serving defaults for this engine's P/D role."""
+    if not envs.VLLM_K31_SERVED_DEFAULTS:
+        return
+    model_config = vllm_config.model_config
+    archs = (getattr(model_config, "architectures", None) or []) if model_config else []
+    if not any(a in _KIMI_K3_ARCHS for a in archs):
+        return
+    role = pd_role(vllm_config)
+    if role not in ("prefill", "decode"):
+        return
+    table = {
+        "VLLM_PD_ROLE": role,
+        **_COMMON,
+        **(_PREFILL if role == "prefill" else _DECODE),
+    }
+    applied = {k: v for k, v in table.items() if k not in os.environ}
+    os.environ.update(applied)
+    kept = sorted(set(table) - set(applied))
+    logger.info_once(
+        "Kimi K3 %s engine: %d serving defaults applied, %d set by the user (%s)",
+        role,
+        len(applied),
+        len(kept),
+        " ".join(kept) or "-",
+    )
