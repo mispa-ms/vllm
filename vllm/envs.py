@@ -1137,7 +1137,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum size (in MB) for logits tensor in sparse MLA indexer prefill chunks.
     # Bounds the [M, N] float32 logits tensor to prevent CUDA OOM.
-    # Default: 512 MB
+    # Default: 512 MB; 2048 for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
@@ -1832,7 +1833,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
     # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection
     # in one SM100 GEMM launch (bitwise equal to the stock cuBLAS GEMMs +
-    # situ_and_mul at the token counts it serves).
+    # situ_and_mul at the token counts it serves). On for Kimi K3 P/D prefill
+    # engines (vllm/k31_served_defaults.py).
     "VLLM_KIMI_K3_FRONT_SITU_GEMM": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_FRONT_SITU_GEMM", "0"))
     ),
@@ -1874,20 +1876,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
     # build the padded fp8 query in one kernel instead of a RoPE copy, the
-    # static fp8 quant and a head-padding copy. Bitwise identical; off by
-    # default while it is measured.
+    # static fp8 quant and a head-padding copy. Bitwise identical. Off by
+    # default; on for Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
     "VLLM_MLA_FUSED_Q_QUANT_PAD": lambda: bool(
         int(os.getenv("VLLM_MLA_FUSED_Q_QUANT_PAD", "0"))
     ),
     # MLA output gate (Kimi-K3 g_proj): apply `attn_out * gate.sigmoid()` in
-    # one kernel instead of two. Bitwise identical; off by default while it is
-    # measured.
+    # one kernel instead of two. Bitwise identical. Off by default; on for
+    # Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
     "VLLM_MLA_FUSED_OUTPUT_GATE": lambda: bool(
         int(os.getenv("VLLM_MLA_FUSED_OUTPUT_GATE", "0"))
     ),
     # With the fused fp8 query (as VLLM_MLA_FUSED_Q_QUANT_PAD, which it
     # implies), also absorb the NoPE query (the W_UK_T bmm) in the same kernel.
-    # Bitwise identical; off by default while it is measured.
+    # Bitwise identical. Off by default; on for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
     "VLLM_MLA_FUSED_Q_ABSORB": lambda: bool(
         int(os.getenv("VLLM_MLA_FUSED_Q_ABSORB", "0"))
     ),

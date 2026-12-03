@@ -38,6 +38,12 @@ _COMMON: dict[str, str] = {
 _PREFILL: dict[str, str] = {
     "VLLM_LONG_PREFILL_FILL_BUDGET": "1",  # fill the leftover step budget
     "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "20",
+    # Prefill kernels, each bitwise equal to the path it replaces.
+    "VLLM_KIMI_K3_FRONT_SITU_GEMM": "1",
+    "VLLM_MLA_FUSED_Q_QUANT_PAD": "1",
+    "VLLM_MLA_FUSED_Q_ABSORB": "1",
+    "VLLM_MLA_FUSED_OUTPUT_GATE": "1",
+    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "2048",  # fewer indexer logits chunks
 }
 
 _DECODE: dict[str, str] = {
