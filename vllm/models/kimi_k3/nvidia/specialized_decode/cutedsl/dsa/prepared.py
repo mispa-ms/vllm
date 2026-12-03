@@ -39,6 +39,7 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, layout, stream, to_cute
+from ..common.policy import tp16_low_latency
 from ..mla.dcp import PROJECTED
 from ..mla.prepared import pad_requests
 from ..mla.query_wide import fi_heads
@@ -764,3 +765,14 @@ class PreparedDsa:
             return out
         value(to_cute(latent[:, : self.heads]), uv, gate, lens, to_cute(out), s)
         return out
+
+
+# K31_TP16_SPARSE_DCP: DCP16 8-row steps of one request run the sparse decode and the
+# pushed DcpValue as one fused kernel (sparse_dcp_tp16, bitwise equal). Default on
+# with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+if tp16_low_latency("K31_TP16_SPARSE_DCP"):
+    import sys as _sys
+
+    from . import sparse_dcp_tp16 as _tp16_sparse
+
+    _tp16_sparse.install(_sys.modules[__name__])

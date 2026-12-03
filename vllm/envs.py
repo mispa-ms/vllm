@@ -1824,9 +1824,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # target-logits HeadGather), the drafter's fused linears, all-reduce + RMSNorm
     # and (TP16) one-launch Markov draft steps, the one-launch next-step
     # preparation of the GPU model runner and the deferred prompt release after
-    # a response ends. Each entry keeps its own eligibility checks; other TP/DCP
-    # sizes and row counts are unchanged. Some change the reduction order.
-    # Validated on GB300 only.
+    # a response ends. TP16 engines also take the TP16 indexer chain, routed
+    # experts, MoE tail, fused o_proj and fused sparse attention + DcpValue
+    # kernels (K31_TP16_*, vllm/k31_served_defaults.py). Each entry keeps its own
+    # eligibility checks; other TP/DCP sizes and row counts are unchanged. Some
+    # change the reduction order. Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
     ),
