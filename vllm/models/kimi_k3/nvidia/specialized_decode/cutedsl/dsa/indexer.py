@@ -682,6 +682,11 @@ class IndexerScore:
                     phase = (it // self.stages) & 1
                     cute.arch.mbarrier_wait(kv_full + stage, phase)
                     scale_bits = sSc[lt, stage]
+                    # The producer refills the stage with cp.async.bulk (async
+                    # proxy): order this generic-proxy read before the release,
+                    # else a late read can see the next tile's scale (as
+                    # DeepGEMM's fence before its empty-Q arrive).
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.mbarrier_arrive(sc_empty + stage)
                     # UE8M0: the low byte is the biased exponent.
                     kscale = cute.math.exp2(Float32((scale_bits & 0xFF) - 127))
@@ -1230,11 +1235,11 @@ class IndexerScore:
                         # Reconverge after the per-thread waits: cute.gemm and the
                         # commits below each elect one lane, and tcgen05.commit
                         # tracks only the MMAs its own lane issued. Defensive only:
-                        # it did NOT change the rate of the open FP8-cache flake
-                        # (row 0 of an item's first tile, one or two warps' keys
-                        # partially accumulated: 0.3-0.6 % of runs of
-                        # test_fused_indexer_selects_exact_topk[wide320-36-2048],
-                        # before and after; root cause still open).
+                        # it did NOT change the rate of the FP8-cache flake (one or
+                        # two warps' keys of a tile wrong: 0.3-0.6 % of runs of
+                        # test_fused_indexer_selects_exact_topk[wide320-36-2048]),
+                        # whose cause was the epilogue's key-scale read released
+                        # before it was performed (the proxy fence in item_tiles).
                         cute.arch.sync_warp()
                         mma.set(tcgen05.Field.ACCUMULATE, False)
                         for kb in cutlass.range_constexpr(cute.size(tCrA, mode=[2])):
@@ -1291,6 +1296,10 @@ class IndexerScore:
                 else:
                     self.item_tiles(mid, Q, item, epi_bars, views)
                 it += ntile
+                # The item's head weights (sW) and row ends (sEnd) are read
+                # before the Q stage goes back to the producer's bulk / TMA
+                # refill (async proxy).
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_warp()
                 if lane == 0:
                     cute.arch.mbarrier_arrive(q_empty + qs)
