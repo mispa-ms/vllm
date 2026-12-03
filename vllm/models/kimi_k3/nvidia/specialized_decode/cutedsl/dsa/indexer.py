@@ -40,8 +40,10 @@ FP32 logits (FusedIndexer `logits_dtype` float32, the DEP decode's default: the
 indexer's indexer_logits_dtype): FP32 head weights and the head sum at stock's FP32
 precision (DeepGEMM's FP32 MQA logits: relu in FP32, two FP32 FMA chains over the
 heads in order, their sum, the key's scale), 4 bytes a logit; each 8 keys' largest
-as the high 16 bits of an order-preserving 32-bit key (order32_hi). The select is
-then IndexerSelect2 (select2.py), exact on the 32-bit keys (FP8 cache, TP layout).
+as the high 16 bits of an order-preserving 32-bit key (order32_hi). The key scales
+are applied inside a block-scaled MMA (kind::mxf8f6f4, DeepGEMM's MXFP8 MQA logits
+instruction), so the epilogue reads none. The select is then IndexerSelect2
+(select2.py), exact on the 32-bit keys (FP8 cache, TP layout).
 """
 
 import functools
@@ -316,6 +318,29 @@ def mma_mxf4(d, a, b, instruction, sfa, sfb, accumulate):
     return code, "r,l,l,r,r,r,r", (Uint32(d), Uint64(a), Uint64(b), *words)
 
 
+@asm()
+def mma_mxf8(d, a, b, instruction, sfa, sfb, accumulate):
+    """One block-scaled MXF8 tcgen05 MMA (E4M3 x E4M3, K 32, one UE8M0 per 32 along
+    K: DeepGEMM's MXFP8 MQA logits instruction); `accumulate` is a runtime flag."""
+    words = (Uint32(v) for v in (instruction, sfa, sfb, accumulate))
+    code = "{ .reg .pred p; setp.ne.b32 p,$6,0; tcgen05.mma.cta_group::1"
+    code += ".kind::mxf8f6f4.block_scale.scale_vec::1X [$0],$1,$2,$3,[$4],[$5],p; }"
+    return code, "r,l,l,r,r,r,r", (Uint32(d), Uint64(a), Uint64(b), *words)
+
+
+def fp8_instruction(n: int, k: int) -> int:
+    """MXF8F6F4 instruction descriptor: E4M3 A and B (K-major), FP32 D, UE8M0 scales,
+    M 128, N `n`; K step `k` (32 values) reads scale byte k of A's and B's words."""
+    return (n >> 3) << 17 | 1 << 23 | 8 << 24 | k << 29 | k << 4
+
+
+@cute.jit
+def sw128_desc(address: Uint32):
+    """K-major 128B-swizzled operand descriptor (8-row groups 1024 B apart)."""
+    value = Uint64((address & 262143) >> 4) | Uint64(1) << 46
+    return value | Uint64(64) << 32 | Uint64(2) << 61
+
+
 def fp4_instruction(n: int, k: int) -> int:
     """MXF4 instruction descriptor: E2M1 A and B (K-major), FP32 D, UE8M0 scales,
     M 128, N `n`; K step `k` of two reads scale bytes 2k, 2k + 1."""
@@ -542,7 +567,8 @@ class IndexerScore:
     rank's share of the global top-k is unknown before the merge).
 
     `f32`: FP32 logits (4 bytes a key) from FP32 head weights (FP8 keys, the
-    request-compact layout)."""
+    request-compact layout), the keys' UE8M0 scales applied in a block-scaled MMA
+    (`bs8`; unit query scales) instead of by the epilogue."""
 
     def __init__(
         self,
@@ -563,6 +589,9 @@ class IndexerScore:
         self.prefetch = SCORE_PREFETCH and pitch > 0
         # K31_SCO (DCP, MXFP4): the tile schedule, SCO_STAGES key stages.
         self.sco = SCO and pitch > 0 and fp4
+        # FP8 keys on block-scaled MMA (kind::mxf8f6f4): the epilogue reads no key
+        # scale (power-of-two scales: the same logits bit for bit).
+        self.bs8 = f32
         # The epilogue's TMEM accumulators and warpgroups per accumulator.
         self.epi_groups, self.epi_split = score_epilogue(q)
         self.epi_warps = 4 * self.epi_groups * self.epi_split
@@ -580,15 +609,17 @@ class IndexerScore:
         # two do not fit next to the scale columns, q = 8).
         self.accs = self.epi_groups
         used = self.epi_groups * self.n
-        if fp4:
-            # Scale columns: the keys' per K stage, the query's per Q stage.
+        if fp4 or self.bs8:
+            # Scale columns: the keys' per K stage, the query's per Q stage (bs8: one
+            # set of unit scales).
+            q_sets = 2 if fp4 else 1
             self.sfb_columns = 4 * -(-self.n // SF_CHUNK)
-            scales = 4 * self.stages + 2 * self.sfb_columns
+            scales = 4 * self.stages + q_sets * self.sfb_columns
             if self.epi_groups * self.n + scales > TMEM_COLUMNS:
                 self.accs = 1
             self.sfa_column = self.accs * self.n
             self.sfb_column = self.sfa_column + 4 * self.stages
-            used = self.sfb_column + 2 * self.sfb_columns
+            used = self.sfb_column + q_sets * self.sfb_columns
         self.columns = max(32, 1 << (used - 1).bit_length())
 
     @cute.jit
@@ -765,7 +796,9 @@ class IndexerScore:
                 stage = it % self.stages
                 key = k0 + t * TILE + lt
                 kscale = Float32(1)  # FP4: the scales are in the MMA
-                if cutlass.const_expr(not self.fp4):
+                if cutlass.const_expr(self.bs8):
+                    kscale = Float32(0.5)  # rows_out32's factor (scale in the MMA)
+                if cutlass.const_expr(not (self.fp4 or self.bs8)):
                     phase = (it // self.stages) & 1
                     cute.arch.mbarrier_wait(kv_full + stage, phase)
                     scale_bits = sSc[lt, stage]
@@ -776,12 +809,7 @@ class IndexerScore:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.mbarrier_arrive(sc_empty + stage)
                     # UE8M0: the low byte is the biased exponent.
-                    if cutlass.const_expr(self.f32):
-                        # 0.5 x the scale, exactly (FP32 bits): rows_out32's factor.
-                        e = cutlass.max(Uint32(scale_bits & 0xFF), Uint32(1))
-                        kscale = bits_float((e - Uint32(1)) << Uint32(23))
-                    else:
-                        kscale = cute.math.exp2(Float32((scale_bits & 0xFF) - 127))
+                    kscale = cute.math.exp2(Float32((scale_bits & 0xFF) - 127))
                 cute.arch.mbarrier_wait(acc_full + acc, (it // ACCS) & 1)
                 # tcgen05.ld is .sync.aligned: reconverge the warp after the
                 # per-thread barrier wait.
@@ -1005,7 +1033,7 @@ class IndexerScore:
         p1 = cutlass.min(cutlass.max(p1, Int32(0)), blocks - 1)
         ph = ((it // self.stages) & 1) ^ 1
         cute.arch.mbarrier_wait(kv_empty + stage, ph)
-        if cutlass.const_expr(not self.fp4):  # FP4: no epilogue read
+        if cutlass.const_expr(not (self.fp4 or self.bs8)):  # no epilogue read
             cute.arch.mbarrier_wait(sc_empty + stage, ph)
         key_bytes = FP4_TILE_BYTES if self.fp4 else TILE * DIM
         with cute.arch.elect_one():
@@ -1040,6 +1068,71 @@ class IndexerScore:
             tKsK[(None, 2 * stage + 1)],
             tma_bar_ptr=kv_full + stage,
         )
+
+    @cute.jit
+    def mma_fp8bs(self, sA, sB, sSc, sQsc, tmem_ptr, bars, cursor, sStart, requests):
+        """The MMA warp (FP8 keys, block-scaled): once, unit query scales (UE8M0 127)
+        into TMEM; per tile, the keys' scale words into TMEM (smem transpose +
+        tcgen05.cp, before the wait on the accumulator's release), then four K32 MXF8
+        MMAs (DeepGEMM's MXFP8 instruction). The copies and MMAs are issued by one
+        lane, in order."""
+        kv_full, kv_empty, q_full, q_empty, acc_full, acc_empty = bars
+        g, r, hi = cursor
+        lane = cute.arch.lane_idx()
+        n, ACCS = self.n, self.accs
+        tmem = Uint32(tmem_ptr.toint())
+        sfa, sfb = tmem + self.sfa_column, tmem + self.sfb_column
+        a_base = shared_address(sA.iterator)
+        b_base = shared_address(sB.iterator)
+        sc_base = shared_address(sSc.iterator)
+        qsc_base = shared_address(sQsc.iterator)
+        chunks = self.sfb_columns // 4
+        # Unit query scales: every UE8M0 byte 127 (2^0; the query scale is folded
+        # into the head weights), so no transpose.
+        for i in cutlass.range_constexpr(chunks * SF_CHUNK // 32):
+            sQsc[i * 32 + lane, 0] = Int32(0x7F7F7F7F)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            for c in cutlass.range_constexpr(chunks):
+                copy_scale(sfb + 4 * c, scale_desc(qsc_base + c * SF_CHUNK * 4))
+        it = Int32(0)
+        j = Int32(0)
+        while g < hi:
+            _req, _k0, ntile, g, r = _next_item(sStart, requests, g, r, hi)
+            qs = j % 2
+            cute.arch.mbarrier_wait(q_full + qs, (j // 2) & 1)
+            b_desc = sw128_desc(b_base + qs * (n * DIM))
+            for _t in cutlass.range(ntile, unroll=1):
+                stage = it % self.stages
+                a = it % ACCS
+                cute.arch.mbarrier_wait(kv_full + stage, (it // self.stages) & 1)
+                transpose_scales(sSc, stage * TILE, lane)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
+                with cute.arch.elect_one():
+                    copy_scale(sfa + stage * 4, scale_desc(sc_base + stage * TILE * 4))
+                cute.arch.mbarrier_wait(acc_empty + a, ((it // ACCS) & 1) ^ 1)
+                fence_tmem()  # after the epilogue's release of the accumulator
+                cute.arch.sync_warp()
+                a_desc = sw128_desc(a_base + stage * (TILE * DIM))
+                with cute.arch.elect_one():
+                    for kb in cutlass.range_constexpr(DIM // 32):
+                        mma_mxf8(
+                            tmem + a * n,
+                            a_desc + Uint64(2 * kb),  # +32 bytes of K
+                            b_desc + Uint64(2 * kb),
+                            fp8_instruction(n, kb),
+                            sfa + stage * 4,
+                            sfb,
+                            Int32(kb),
+                        )
+                    tcgen05.commit(kv_empty + stage)
+                    tcgen05.commit(acc_full + a)
+                it += 1
+            with cute.arch.elect_one():
+                tcgen05.commit(q_empty + qs)
+            j += 1
 
     @cute.jit
     def mma_fp4(self, sA, sB, sSc, sQsc, tmem_ptr, bars, cursor, sStart, requests):
@@ -1375,7 +1468,7 @@ class IndexerScore:
                         p1 = cutlass.min(cutlass.max(p1, Int32(0)), blocks - 1)
                         ph = ((it // self.stages) & 1) ^ 1
                         cute.arch.mbarrier_wait(kv_empty + stage, ph)
-                        if cutlass.const_expr(not self.fp4):  # FP4: no epilogue read
+                        if cutlass.const_expr(not (self.fp4 or self.bs8)):
                             cute.arch.mbarrier_wait(sc_empty + stage, ph)
                         key_bytes = FP4_TILE_BYTES if self.fp4 else TILE * DIM
                         with cute.arch.elect_one():
@@ -1417,6 +1510,12 @@ class IndexerScore:
                 bars = kv_full, kv_empty, q_full, q_empty, acc_full, acc_empty
                 cursor = g, r, hi
                 self.mma_fp4(
+                    sA, sB, sSc, sQsc, tmem_ptr, bars, cursor, sStart, requests
+                )
+            elif cutlass.const_expr(self.bs8):
+                bars = kv_full, kv_empty, q_full, q_empty, acc_full, acc_empty
+                cursor = g, r, hi
+                self.mma_fp8bs(
                     sA, sB, sSc, sQsc, tmem_ptr, bars, cursor, sStart, requests
                 )
             else:
