@@ -35,6 +35,13 @@ logits[t, k] = scale[k] * sum_h bf16(relu(q[t, h] . key[k])) * w[t, h] at stock'
 precision (DeepGEMM SM100 paged MQA logits): each head's value rounded to BF16 and
 accumulated by BF16 FMAs (two BF16x2 sums, then a BF16 add), on the FP8 query
 with unit MX scales and the BF16 head weights that fold its scale (DsaIndex).
+
+FP32 logits (FusedIndexer `logits_dtype` float32, the DEP decode's default: the
+indexer's indexer_logits_dtype): FP32 head weights and the head sum at stock's FP32
+precision (DeepGEMM's FP32 MQA logits: relu in FP32, two FP32 FMA chains over the
+heads in order, their sum, the key's scale), 4 bytes a logit; each 8 keys' largest
+as the high 16 bits of an order-preserving 32-bit key (order32_hi). The select is
+then IndexerSelect2 (select2.py), exact on the 32-bit keys (FP8 cache, TP layout).
 """
 
 import functools
@@ -141,6 +148,19 @@ def store_b16(address, value):
 
 
 @asm()
+def store_b16_nc(address, value):
+    """st.global.b16 without a memory clobber (the scorer's stores, read only by
+    later kernels)."""
+    code = "{ .reg .b16 t; cvt.u16.u32 t, $1; st.global.b16 [$0], t; }"
+    return code, "l,r", (Int64(address), Uint32(value))
+
+
+@asm()
+def store_b32_nc(address, value):
+    return "st.global.b32 [$0], $1;", "l,r", (Int64(address), Uint32(value))
+
+
+@asm()
 def shared_add(pointer, value):
     return "red.shared.add.u32 [$0], $1;", "r,r,~{memory}", (pointer, Uint32(value))
 
@@ -192,6 +212,58 @@ def fma_bf16x2(a: Uint32, b: Uint32, c: Uint32):
 def add_bf16x2(a: Uint32, b: Uint32):
     """Return a + b on BF16x2 (__hadd2_rn)."""
     return "add.rn.bf16x2 $0, $1, $2;", "=r,r,r", (a, b)
+
+
+@asm((Float32, Float32), pure=True)
+def relu2_fma_x2(a0, a1, w0, w1, s0, s1):
+    """DeepGEMM's FP32 head-sum step on a head pair (FP32 weights): (s0, s1) =
+    fma.rn.f32x2(add.rn.f32x2(a, |a|), w, s); a + |a| = 2 relu(a), the 2 taken out
+    once at the end (finish_f32)."""
+    code = (
+        "{ .reg .b64 a, b, w, s; .reg .b32 p, q, x, y; .reg .f32 u, v; "
+        "abs.f32 u, $2; abs.f32 v, $3; mov.b32 p, $2; mov.b32 q, $3; "
+        "mov.b32 x, u; mov.b32 y, v; mov.b64 a, {p, q}; mov.b64 b, {x, y}; "
+        "add.rn.f32x2 a, a, b; mov.b32 p, $4; mov.b32 q, $5; mov.b64 w, {p, q}; "
+        "mov.b32 p, $6; mov.b32 q, $7; mov.b64 s, {p, q}; fma.rn.f32x2 s, a, w, s; "
+        "mov.b64 {p, q}, s; mov.b32 $0, p; mov.b32 $1, q; }"
+    )
+    operands = (a0, a1, w0, w1, s0, s1)
+    return code, "=f,=f,f,f,f,f,f,f", tuple(Float32(x) for x in operands)
+
+
+@asm(Float32, pure=True)
+def finish_f32(s0, s1, s2, s3, c):
+    """The row's FP32 logit from its two head-pair chains (s0, s1) and (s2, s3):
+    DeepGEMM's __fadd2_rn(sum_0, sum_1), then (x + y) * 0.5; `c` = 0.5 times the
+    key's power-of-two scale (DeepGEMM applies it in the MMA: the same bits, every
+    step scaled exactly)."""
+    code = (
+        "{ .reg .f32 x, y, t; add.rn.f32 x, $1, $3; add.rn.f32 y, $2, $4; "
+        "add.rn.f32 t, x, y; mul.rn.f32 $0, t, $5; }"
+    )
+    operands = (s0, s1, s2, s3, c)
+    return code, "=f,f,f,f,f,f", tuple(Float32(x) for x in operands)
+
+
+@asm(Uint32, pure=True)
+def order32(bits):
+    """Order-preserving 32-bit key of FP32 `bits` (a larger value, a larger key)."""
+    code = (
+        "{ .reg .b32 m; shr.s32 m, $1, 31; or.b32 m, m, 0x80000000; "
+        "xor.b32 $0, $1, m; }"
+    )
+    return code, "=r,r", (Uint32(bits),)
+
+
+@asm(Uint32, pure=True)
+def order32_hi(bits):
+    """The high 16 bits of order32(`bits`): the FP32 select's first-level key and the
+    scorer's 8-key maxima."""
+    code = (
+        "{ .reg .b32 m; shr.s32 m, $1, 31; or.b32 m, m, 0x80000000; xor.b32 m, $1, m; "
+        "shr.u32 $0, m, 16; }"
+    )
+    return code, "=r,r", (Uint32(bits),)
 
 
 @cute.jit
@@ -467,15 +539,27 @@ class IndexerScore:
     `pitch` > 0 (DCP): DeepGEMM's paged MQA logits layout instead, row `t` at
     element `t * pitch` (key index = column; `pitch` a multiple of 512, so
     1 KiB rows), no vector maxima, and every request is scored (`topk` 0: a
-    rank's share of the global top-k is unknown before the merge)."""
+    rank's share of the global top-k is unknown before the merge).
+
+    `f32`: FP32 logits (4 bytes a key) from FP32 head weights (FP8 keys, the
+    request-compact layout)."""
 
     def __init__(
-        self, rows: int, q: int, ctas: int, topk: int, pitch: int = 0, fp4=False
+        self,
+        rows: int,
+        q: int,
+        ctas: int,
+        topk: int,
+        pitch: int = 0,
+        fp4=False,
+        f32=False,
     ):
         assert rows % q == 0 and 1 <= q <= 8 and rows // q <= MAX_REQUESTS
         assert pitch % 512 == 0 and not (pitch and topk)
+        assert not (f32 and (fp4 or pitch)), "FP32 logits: FP8 keys, TP layout"
         self.rows, self.q, self.ctas, self.topk = rows, q, ctas, topk
-        self.pitch, self.fp4 = pitch, fp4
+        self.pitch, self.fp4, self.f32 = pitch, fp4, f32
+        self.w_bytes = 4 if f32 else 2  # head weight bytes
         self.prefetch = SCORE_PREFETCH and pitch > 0
         # K31_SCO (DCP, MXFP4): the tile schedule, SCO_STAGES key stages.
         self.sco = SCO and pitch > 0 and fp4
@@ -511,14 +595,14 @@ class IndexerScore:
     def __call__(
         self,
         query: cute.Tensor,  # FP8 [rows * 32, 128, 1]
-        weights: cute.Tensor,  # BF16 [rows * 32]
+        weights: cute.Tensor,  # BF16 (FP32: `f32`) [rows * 32]
         keys: cute.Tensor,  # FP8 [64, 128, blocks]
         scales: cute.Tensor,  # Int32 (UE8M0 x4) [blocks, 64]
         table_address: Int64,  # Int32 [requests, pages]: index block ids
         table_pitch: Int32,
         table_width: Int32,
         row_ends: cute.Tensor,  # Int32 [rows]
-        logits: cute.Tensor,  # BF16 bits as Int16 [capacity]
+        logits: cute.Tensor,  # BF16 bits as Int16 [capacity] (FP32: two a key)
         tops: cute.Tensor,  # Int16 [capacity / 8]: each 8 logits' largest key
         q_scales: cute.Tensor,  # FP4: Int32 (UE8M0 x4) [rows, 32]; FP8: unused
         s,
@@ -663,12 +747,15 @@ class IndexerScore:
         whose accumulator it owns (nothing but the barriers for an empty range).
         Only these rows' head weights are loaded, so a split epilogue keeps its
         own half of them in registers (K31_SCO: none; rows_out reads each row's
-        when it sums that row)."""
+        when it sums that row; `f32`: rows_out32 reads them from shared memory and
+        gets the rows' ends instead, read once for the item)."""
         k0, ntile, it0, acc, lt, qs, row0, pitch = item
         kv_full, sc_empty, acc_full, acc_empty = bars
         sSc, sW, sEnd, t2r, tAll, cD, bases = views
         ACCS = self.accs
-        if cutlass.const_expr(self.sco):
+        if cutlass.const_expr(self.f32):
+            weights = [sEnd[tok, qs] for tok in range(lo, hi)]
+        elif cutlass.const_expr(self.sco):
             weights = None
         else:
             weights = self.row_weights(sW, qs, lo, hi)
@@ -689,7 +776,12 @@ class IndexerScore:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.mbarrier_arrive(sc_empty + stage)
                     # UE8M0: the low byte is the biased exponent.
-                    kscale = cute.math.exp2(Float32((scale_bits & 0xFF) - 127))
+                    if cutlass.const_expr(self.f32):
+                        # 0.5 x the scale, exactly (FP32 bits): rows_out32's factor.
+                        e = cutlass.max(Uint32(scale_bits & 0xFF), Uint32(1))
+                        kscale = bits_float((e - Uint32(1)) << Uint32(23))
+                    else:
+                        kscale = cute.math.exp2(Float32((scale_bits & 0xFF) - 127))
                 cute.arch.mbarrier_wait(acc_full + acc, (it // ACCS) & 1)
                 # tcgen05.ld is .sync.aligned: reconverge the warp after the
                 # per-thread barrier wait.
@@ -699,7 +791,11 @@ class IndexerScore:
                 if cutlass.const_expr(lo < hi):
                     rows = row0, pitch, key, kscale, qs, acc, lt
                     out = t2r, tAll, cD, sW, sEnd, rows
-                    self.rows_out(lo, hi, *out, (*bases, acc_empty + acc, weights))
+                    tail = (*bases, acc_empty + acc, weights)
+                    if cutlass.const_expr(self.f32):
+                        self.rows_out32(lo, hi, *out, tail)
+                    else:
+                        self.rows_out(lo, hi, *out, tail)
                 else:  # no rows: release at once
                     cute.arch.mbarrier_arrive(acc_empty + acc)
 
@@ -787,6 +883,112 @@ class IndexerScore:
                     top = cutlass.max(top, cute.arch.shuffle_sync_bfly(top, 1 << b))
                 if lt % 8 == 0:
                     store_b16(tops_base + (element >> 3) * 2, top)
+
+    @cute.jit
+    def head_sum32(self, frag, sW, qs, tok: cutlass.Constexpr[int], c):
+        """Row `tok`'s FP32 logit from its 32 accumulator columns `frag` (DeepGEMM's
+        FP32 reduce: heads in order, 4 at a time, from broadcast 16-byte shared loads
+        of their FP32 weights, all issued before the FMA chains); `c`: 0.5 x the key
+        scale."""
+        base = sW.iterator + qs * self.n + tok * HEADS
+        s = [Float32(0), Float32(0), Float32(0), Float32(0)]
+        w = [
+            load_words(
+                base + h, count=4, shared=True, result_type=Float32, word_type="f32"
+            )
+            for h in range(0, HEADS, 4)
+        ]
+        for h in cutlass.range_constexpr(0, HEADS, 4):
+            wh = w[h // 4]
+            s[0], s[1] = relu2_fma_x2(frag[h], frag[h + 1], wh[0], wh[1], s[0], s[1])
+            s[2], s[3] = relu2_fma_x2(
+                frag[h + 2], frag[h + 3], wh[2], wh[3], s[2], s[3]
+            )
+        return finish_f32(s[0], s[1], s[2], s[3], c)
+
+    @cute.jit
+    def rows_out32(
+        self,
+        lo: cutlass.Constexpr[int],
+        hi: cutlass.Constexpr[int],
+        t2r,
+        tAll,
+        cD,
+        sW,
+        sEnd,
+        rows,
+        bases,
+    ):
+        """Verify rows [lo, hi) of one tile as FP32 logits at stock's FP32 precision
+        (DeepGEMM's FP32 MQA logits: per head pair 2 relu(a) = a + |a| by FADD2, two
+        FFMA2 chains over the FP32 head weights (heads 4i, 4i + 1 and 4i + 2, 4i + 3,
+        in head order), their FADD2, the halves' sum, x 0.5 and the key's
+        power-of-two scale), 4 bytes a key, and each 8 keys' largest as order32_hi
+        (the select's 16-bit bound). Each row is reduced as soon as its TMEM load has
+        landed, the next row's load in flight (32 registers a row); the accumulator
+        is released once the last row's load landed. `rows`' kscale is 0.5 x the key
+        scale (item_tiles); `bases`' last entry holds the rows' ends."""
+        row0, pitch, key, c, qs, acc, lt = rows
+        out_base, tops_base, release, rends = bases
+        frags = [cute.make_fragment_like(cD, Float32) for _ in range(lo, hi)]
+        if cutlass.const_expr(lo < hi):
+            cute.copy(t2r, tAll[(None, None, None, 0, lo, acc)], frags[0])
+            cute.arch.fence_view_async_tmem_load()
+        logits = []
+        for tok in cutlass.range_constexpr(lo, hi):
+            if cutlass.const_expr(tok + 1 < hi):
+                nxt = tAll[(None, None, None, 0, tok + 1, acc)]
+                cute.copy(t2r, nxt, frags[tok + 1 - lo])
+            if cutlass.const_expr(tok + 1 == hi):
+                # Every row's load has landed (the waits before): release the
+                # accumulator to the next MMA before the last row's head sum.
+                fence_tmem(before=True)
+                cute.arch.mbarrier_arrive(release)
+            logits.append(self.head_sum32(frags[tok - lo], sW, qs, tok, c))
+            if cutlass.const_expr(tok + 1 < hi):
+                cute.arch.fence_view_async_tmem_load()
+        # One 64-bit base a tile; row tok at + tok x the row stride (pitch % 8 == 0,
+        # so the maxima's element >> 3 splits the same way).
+        tops = []
+        e0 = row0 + Int64(key)
+        lp = Int64(out_base) + (e0 << Int64(2))
+        tp = Int64(tops_base) + ((e0 >> Int64(3)) << Int64(1))
+        p4 = pitch << Int64(2)
+        p8 = (pitch >> Int64(3)) << Int64(1)
+        for tok in cutlass.range_constexpr(lo, hi):
+            bits = Uint32(float_bits(logits[tok - lo]))
+            top = Uint32(0)
+            if key < rends[tok - lo]:
+                store_b32_nc(lp + Int64(tok) * p4, bits)
+                top = order32_hi(bits)
+            tops.append((tp + Int64(tok) * p8, top))
+        if cutlass.const_expr(len(tops) > 1):
+            # Two rows' 16-bit maxima as one u16x2 chain (an odd row alone).
+            packs = []
+            for i in cutlass.range_constexpr(0, len(tops), 2):
+                if cutlass.const_expr(i + 1 < len(tops)):
+                    packs.append(tops[i][1] | (tops[i + 1][1] << Uint32(16)))
+                else:
+                    packs.append(tops[i][1])
+            for b in cutlass.range_constexpr(3):
+                packs = [
+                    max_u16x2(v, cute.arch.shuffle_sync_bfly(v, 1 << b)) for v in packs
+                ]
+            if lt % 8 == 0:
+                for i in cutlass.range_constexpr(0, len(tops), 2):
+                    v = packs[i // 2]
+                    store_b16_nc(tops[i][0], v & Uint32(0xFFFF))
+                    if cutlass.const_expr(i + 1 < len(tops)):
+                        store_b16_nc(tops[i + 1][0], v >> Uint32(16))
+        else:
+            for b in cutlass.range_constexpr(3):
+                tops = [
+                    (e, cutlass.max(t, cute.arch.shuffle_sync_bfly(t, 1 << b)))
+                    for e, t in tops
+                ]
+            if lt % 8 == 0:
+                for i in cutlass.range_constexpr(len(tops)):
+                    store_b16_nc(tops[i][0], tops[i][1])
 
     @cute.jit
     def issue_tile(
@@ -939,7 +1141,9 @@ class IndexerScore:
             tmem_hold: Int32
             row_end: cute.struct.MemRange[Int32, 8 * 2]
             start: cute.struct.MemRange[Int32, MAX_REQUESTS + 1]
-            w: cute.struct.Align[cute.struct.MemRange[BFloat16, 2 * self.n], 16]
+            w: cute.struct.Align[
+                cute.struct.MemRange[Float32 if self.f32 else BFloat16, 2 * self.n], 16
+            ]
             scale: cute.struct.Align[
                 cute.struct.MemRange[Int32, self.stages * TILE], 16
             ]
@@ -1116,7 +1320,7 @@ class IndexerScore:
                 if lane < Q:
                     sEnd[lane, qs] = my_end
                 cute.arch.sync_warp()
-                q_tx = self.q_bytes + self.n * 2
+                q_tx = self.q_bytes + self.n * self.w_bytes
                 if cutlass.const_expr(self.fp4):
                     q_tx += self.n * 4
                 with cute.arch.elect_one():
@@ -1125,7 +1329,7 @@ class IndexerScore:
                         sW.iterator + qs * self.n,
                         weights.iterator + req * Q * HEADS,
                         q_full + qs,
-                        self.n * 2,
+                        self.n * self.w_bytes,
                     )
                     if cutlass.const_expr(self.fp4):
                         # The rows' UE8M0 x4 words: row t's 32 heads.
@@ -2851,14 +3055,19 @@ def select_outputs(device, rows, topk, fill=-1):
     return out, valid, torch.zeros(rows, dtype=torch.int32, device=device)
 
 
-def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
+def reserve(
+    indexer, device, max_rows, local_topk=0, blocks=None, logits_dtype=torch.bfloat16
+):
     """The fused indexer's buffers of `max_rows` rows, shared by every layer:
     (logits, tops, rows, counts, ends, pitch). `local_topk` > 0: DCP (the
     merge's candidates per rank). `blocks`: the indexer cache's (None: no KV
     cache yet, so the longest context bounds the TP logits). PreparedDsa reserves
     them when the specialized decode is built, before vLLM profiles its memory for
     the KV cache; FusedIndexer (prepare_cache, after the KV cache is allocated)
-    then takes the same buffers and allocates nothing."""
+    then takes the same buffers and allocates nothing. FP32 `logits_dtype` (TP
+    only): the logits scratch is twice as large (its int16 elements: 2 a logit)."""
+    f32 = logits_dtype == torch.float32
+    assert not (f32 and local_topk), "FP32 logits: TP layout only"
     if local_topk:
         from vllm.model_executor.layers.sparse_attn_indexer import (
             dcp_decode_logits_width,
@@ -2880,7 +3089,7 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
             context = min(context, blocks * PAGE)
         capacity = max_rows * (-(-context // TILE) * TILE + TILE)
         width, fill = indexer.topk_tokens, -1
-    logits = logits_scratch(device, capacity)
+    logits = logits_scratch(device, capacity * (2 if f32 else 1))
     tops = logits_scratch(device, capacity // 8, "tops")
     out, valid, ends = select_outputs(device, max_rows, width, fill=fill)
     return logits, tops, out, valid, ends, pitch
@@ -2900,10 +3109,13 @@ def static_unsupported(indexer, rows, q) -> str | None:
     return None
 
 
-def supports(indexer, rows, q) -> str | None:
-    """Why the fused indexer cannot run this layer (None: it can)."""
+def supports(indexer, rows, q, f32=False) -> str | None:
+    """Why the fused indexer cannot run this layer (None: it can); `f32`: with FP32
+    logits."""
     reason = static_unsupported(indexer, rows, q)
     cache = indexer.k_cache.kv_cache
+    if reason is None and f32 and is_fp4_cache(cache):
+        reason = "FP32 indexer logits: FP8 indexer cache only"
     if reason is None and (
         cache.dim() != 3
         or cache.shape[1] != PAGE
@@ -2935,14 +3147,15 @@ def compile_indexer(
     fp4=False,
     exchange=0,
     planes=1,
+    f32=False,
 ):
     """The score and select kernels of one (rows, q) for an indexer cache layout
     (every DSA layer's is the same). DCP (`pitch`): DeepGEMM-layout logits and,
     `packed`, the local top-`topk` select into B' rows (else none), which
     with `exchange` (W > 0) also pushes them to the W ranks (topk_exchange).
     `page`: the MLA cache's tokens per block (TP select). `fp4`: MXFP4 keys
-    and query."""
-    score = IndexerScore(rows, q, ctas, 0 if pitch else topk, pitch, fp4=fp4)
+    and query. `f32`: FP32 logits and head weights (TP; IndexerSelect2)."""
+    score = IndexerScore(rows, q, ctas, 0 if pitch else topk, pitch, fp4=fp4, f32=f32)
     fp8 = cutlass.Float8E4M3FN
     with torch.accelerator.device_index(device):
         if fp4:
@@ -2954,7 +3167,8 @@ def compile_indexer(
             query = fake((rows * HEADS, DIM, 1), (DIM, 1, rows * HEADS * DIM), fp8)
             key_view = fake(*keys, fp8)
             q_scales = fake((rows,), (1,), torch.int32, 4)  # unused: the row ends
-        weights = fake((rows * HEADS,), (1,), torch.bfloat16)
+        w_dtype = torch.float32 if f32 else torch.bfloat16
+        weights = fake((rows * HEADS,), (1,), w_dtype)
         scale_view = fake(*scales, torch.int32)
         table = Int64(0), Int32(0), Int32(0)
         ends = fake((rows,), (1,), torch.int32, 4)
@@ -2982,10 +3196,22 @@ def compile_indexer(
             xargs = peers, epoch, Int32(0), Int32(1)
             local = cute.compile(local, scratch, ends, out, valid, *xargs, s)
             return score_kernel, local
-        clusters = select_cluster(rows, ctas)
-        select = IndexerSelect(
-            rows, q, topk, logical=ids, release=release, page=page, clusters=clusters
-        )
+        if f32:  # the select over FP32 logits (select2.py)
+            from .select2 import IndexerSelect2
+
+            args = rows, q, topk
+            select = IndexerSelect2(*args, logical=ids, release=release, page=page)
+        else:
+            clusters = select_cluster(rows, ctas)
+            select = IndexerSelect(
+                rows,
+                q,
+                topk,
+                logical=ids,
+                release=release,
+                page=page,
+                clusters=clusters,
+            )
         out = fake((rows, topk), (topk, 1), torch.int32, 4)
         valid = fake((rows,), (1,), torch.int32, 4)
         args = scratch, tops, ends, *table[:2], Int32(0), out, valid, out, s
@@ -3002,7 +3228,8 @@ class FusedIndexer:
     B' rows. With an `exchange` (topk_exchange.TopkExchange) and the #63
     merge's rescue workspace, `run_exchange` instead pushes the B' rows to
     every rank over NVLink and merges them (ExchangeMerge) at the rows
-    `exchanges` (`page`: the MLA cache's tokens per block)."""
+    `exchanges` (`page`: the MLA cache's tokens per block). `logits_dtype`
+    float32 (TP): FP32 logits from FP32 head weights, selected by IndexerSelect2."""
 
     def __init__(
         self,
@@ -3015,8 +3242,11 @@ class FusedIndexer:
         hold=(),
         page=PAGE,
         exchange=None,
+        logits_dtype=torch.bfloat16,
     ):
         cache = indexer.k_cache.kv_cache
+        self.logits_dtype = logits_dtype
+        self.f32 = logits_dtype == torch.float32
         # The (rows, q) whose select must not launch the next kernel early (TP: it
         # is a decode that reads the rows before its PDL wait; IndexerSelect).
         self.hold = frozenset(hold)
@@ -3049,7 +3279,8 @@ class FusedIndexer:
             self.max_local_len = dcp_decode_logits_width(
                 indexer.max_model_len, indexer.dcp_world_size, 1
             )
-        buffers = reserve(indexer, device, max_rows, local_topk, blocks)
+        args = indexer, device, max_rows, local_topk, blocks, logits_dtype
+        buffers = reserve(*args)
         self.logits, self.tops, self.out, self.valid, self.ends, self.pitch = buffers
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
         self.ids: torch.Tensor | None = None
@@ -3079,7 +3310,12 @@ class FusedIndexer:
         args += (self.device.index, self.ids is not None, self.pitch, packed)
         release = (rows, q) not in self.hold
         return compile_indexer(
-            *args, release=release, page=self.page, fp4=self.fp4, planes=self.planes
+            *args,
+            release=release,
+            page=self.page,
+            fp4=self.fp4,
+            planes=self.planes,
+            f32=self.f32,
         )
 
     def exchanges(self, rows):
@@ -3143,6 +3379,7 @@ class FusedIndexer:
     def score(self, q_fp8, head_w, index_decode, rows, q):
         """The scorer over the step's rows -> the per-row ends (cute)."""
         score, _ = self.kernels[rows, q]
+        assert head_w.dtype == self.logits_dtype, (head_w.dtype, self.logits_dtype)
         ends = index_decode.seq_lens.reshape(-1)
         index_table = index_decode.block_table
         if q > 1 and index_table.shape[0] == ends.shape[0]:

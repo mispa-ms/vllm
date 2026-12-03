@@ -5,7 +5,8 @@ stages over the packed MLA cache and the indexer cache (64-entry pages):
 
   query stage      MlaQuery (dsa) -> wq_b -> DsaIndex (query_stage.py)
   indexer stage    TP on FlashInfer: the fused decode indexer (indexer.py: scores,
-                   exact top-k and the physical rows in two PDL-chained kernels);
+                   exact top-k and the physical rows in two PDL-chained kernels;
+                   BF16 logits, or FP32 with FP32 head weights: select2.py);
                    DCP with the #63 merge: its scorer and local top-N select
                    feed the merge (indexer_stage.py); else the stock decode
                    scoring and top-k (indexer_stage.py)
@@ -377,9 +378,8 @@ class PreparedDsa:
         static = (
             fused_indexer_static_unsupported(self.indexer, *s) for s in self.shapes
         )
-        # TP: the stock decode indexer where it is faster (FUSED_TP_MAX_Q), and
-        # for FP32 logits (the stock op computes them in FP32).
-        self.stock_indexer = f32 or (
+        # TP: the stock decode indexer where it is faster (FUSED_TP_MAX_Q).
+        self.stock_indexer = (
             self.dcp == 1
             and getattr(self.indexer, "use_fp4_cache", False)
             and max(queries) > FUSED_TP_MAX_Q
@@ -397,6 +397,7 @@ class PreparedDsa:
                 max(pitches),
                 local_topk,
                 blocks=kv_cache_blocks(),
+                logits_dtype=self.logits_dtype,
             )
         # DCP "proj" partials: every gathered head's W_UV (collective), and the
         # rows of its bmm (dcp_stage.projected_rows).
@@ -421,7 +422,10 @@ class PreparedDsa:
         weights = self.query_stage.weights
         specs = tuple(layout(w) for w in (*weights, *caches))
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
-        unsupported = [fused_indexer_unsupported(self.indexer, *s) for s in self.shapes]
+        f32 = self.logits_dtype == torch.float32
+        unsupported = [
+            fused_indexer_unsupported(self.indexer, *s, f32) for s in self.shapes
+        ]
         fused = self.box is None and self.fp8 and not self.stock_indexer
         fused = fused and not any(unsupported)
         if not fused:  # the late query follows the fused indexer's select
@@ -475,7 +479,9 @@ class PreparedDsa:
             # The select maps keys to rows of the MLA cache's pages (kv.shape[1]
             # tokens: 64, or the hybrid model's attention page, e.g. 9216).
             args = self.indexer, self.shapes, self.device, rows
-            self.fused = FusedIndexer(*args, hold=hold, page=kv.shape[1])
+            self.fused = FusedIndexer(
+                *args, hold=hold, page=kv.shape[1], logits_dtype=self.logits_dtype
+            )
         stage = self.indexer_stage
         if stage.local_topk and not any(unsupported):
             stage.fused = FusedIndexer(
