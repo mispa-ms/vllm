@@ -1755,16 +1755,6 @@ class Scheduler(SchedulerInterface):
                     want = self._reserve_prefill_lookahead(request, computed, want)
                     if want <= cur:
                         continue
-                    ctx_more = self._prefill_context_pages(
-                        computed, want
-                    ) - self._prefill_context_pages(computed, cur)
-                    if (
-                        ctx_more > 0
-                        and self.max_prefill_context_pages is not None
-                        and prefill_context_pages + ctx_more
-                        > self.max_prefill_context_pages
-                    ):
-                        continue
                     more_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         want,
@@ -1777,7 +1767,6 @@ class Scheduler(SchedulerInterface):
                     num_scheduled_tokens[rid] = want
                     token_budget -= extra
                     input_budget -= extra
-                    prefill_context_pages += max(ctx_more, 0)
                     drafts_needed = drafts_needed or not self._drafts_unused(
                         request, computed, want
                     )
