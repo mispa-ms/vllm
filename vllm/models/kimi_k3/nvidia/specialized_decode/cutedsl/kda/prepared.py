@@ -323,6 +323,7 @@ def executable(
             return exe(*tensors[:-1], view, tensors[-1])
 
         run.workspace = blocks  # type: ignore[attr-defined]
+        run.fbfrag = kernel.FBFRAG  # type: ignore[attr-defined]
         return run
 
 
@@ -335,6 +336,23 @@ def deferred_supported(backend, state, lower_bound):
     from .commit import supported
 
     return backend == "triton" and supported(state, lower_bound)
+
+
+def fb_fragments(fb):
+    """F_B [H * 128, 128] (BF16) in the gate MMA's A-fragment order (KdaSplitWS
+    FBFRAG), as the same shape: for head h, warp w, m-tile m, k-chunk j and lane
+    (g, q) = (lane >> 2, lane & 3), the 16 contiguous bytes at row
+    ((4 h + w) * 2 + m) * 16 + 2 j + lane // 16, columns 8 (lane % 16) .. + 8 are
+    the words F_B[r, c:c + 2], F_B[r + 8, c:c + 2], F_B[r, c + 2:c + 4],
+    F_B[r + 8, c + 2:c + 4] with r = 128 h + 32 w + 16 m + g, c = 16 j + 4 q."""
+    heads = fb.shape[0] // 128
+    assert fb.shape == (heads * 128, 128) and fb.dtype == torch.bfloat16, (
+        fb.shape,
+        fb.dtype,
+    )
+    # rows (h, w, m, hi, g) x columns (j, q, word, e) -> (h, w, m, j, g, q, word, hi, e)
+    parts = fb.detach().contiguous().view(heads, 4, 2, 2, 8, 8, 4, 2, 2)
+    return parts.permute(0, 1, 2, 5, 4, 6, 7, 3, 8).contiguous().view(heads * 128, 128)
 
 
 def decode_conv_weight(weight):
@@ -368,6 +386,7 @@ class PreparedKda:
         self.fused = False  # set by prepare_caches (deferred_supported)
         self.flushes = set()  # deferred steps that fold the replays first (keys)
         self.persistent_scan = persistent_scan
+        self.fb_frag = None  # F_B in fragment order, when a kernel reads it
 
     @torch.no_grad()
     def process_weights_after_loading(self, attention):
@@ -375,6 +394,8 @@ class PreparedKda:
         conv_w, *_, norm = self.weights
         conv_w.copy_(decode_conv_weight(attention.conv1d.weight))
         norm.copy_(attention.o_norm.weight)
+        if self.fb_frag is not None:
+            self.fb_frag.copy_(fb_fragments(self.weights[2]))
 
     def _operands(self, caches, projected, slots, out, accepted=None, deferred=()):
         """Kernel tensors in launch order: 13 before the scalars, then F_B (and the
@@ -422,6 +443,8 @@ class PreparedKda:
                 fused,
                 self.persistent_scan,
             )
+            if getattr(self.kernels[key], "fbfrag", False) and self.fb_frag is None:
+                self.fb_frag = fb_fragments(self.weights[2])
         return self
 
     def run(self, projected, out, *, caches, slots, accepted=None, q=1, deferred=None):
@@ -443,6 +466,8 @@ class PreparedKda:
                 if key in self.flushes:
                     deferred.flush()  # this core verifies from committed checkpoints
         tensors = self._operands(caches, projected, slots[:rows], out, accepted, extra)
+        if getattr(self.kernels[key], "fbfrag", False):  # F_B (operand 13) reordered
+            tensors = (*tensors[:13], self.fb_frag, *tensors[14:])
         views = tuple(to_cute(t, 16) for t in tensors)
         self.kernels[key](*views[:13], *self.scalars, *views[13:], stream(self.device))
         return out

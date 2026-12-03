@@ -31,6 +31,7 @@ KdaSplitWS stages each block in shared memory and writes it with one bulk store
 (six prep CTAs per SM), faster at 577-900 items on B300."""
 
 import math
+from functools import partial
 
 import cutlass
 import cutlass.cute as cute
@@ -44,7 +45,9 @@ from ..common.primitives import (
     fma,
     fma2,
     launch,
+    load_words,
     mma_into,
+    prefetch_bytes,
     scatter_reduce,
     view,
     wait,
@@ -55,6 +58,10 @@ from .fused_ws import COPY_BYTES, META, PAGE_BYTES, K, KdaFusedWS, load_shared_f
 from .kernel import mul_rn, reciprocal, sqrt_approx, triton_exp, triton_sigmoid
 from .specialized import fence_async_shared, load_shared_u32x2, store_bulk, sync_threads
 from .wide import load_weight_bf16x4
+
+# One lane's four A-fragment words of one (m-tile, k-chunk) of the gate MMA from the
+# fragment-major F_B copy (FBFRAG): 16 contiguous bytes.
+load_weight_u32x4 = partial(load_words, count=4, cache_policy="nc", word_type="u32")
 
 # As fused_ws: scan thread (g, l) holds rows g + 32 r, keys 4 (l + 8 c) + [0, 4).
 ROWS, LANES, CHUNKS = 4, 8, 4
@@ -109,6 +116,29 @@ class KdaSplitWS(KdaFusedWS):
     # Shared-memory operand block (bulk-stored), prep CTAs per SM, and whether the
     # second F_B weight half is loaded before the grid dependency wait.
     GLOBAL_BLOCK, PREP_MIN_BLOCKS, EARLY_FB2 = False, 4, True
+    # Prep-latency options (KdaSplitPS sets them; the same values reach the same
+    # registers and shared rows, only load forms and issue order change):
+    # - SMEM_DECAYS: with GLOBAL_BLOCK, the gate decays cross threads through
+    #   shared memory instead of a global write and read-back of the block.
+    # - FAS_PAD: f_a staging row padding (BF16 elements). 256-byte rows put the
+    #   gate MMA's B-fragment loads of all token rows on the same banks; 16 more
+    #   elements make them conflict-free.
+    # - PREP_BULK (dim-first conv state only): the staging (conv window, old
+    #   records, projected rows) by bulk copies on one mbarrier, the window and
+    #   records from thread 0 before the grid dependency wait and the 5 T
+    #   projected rows from 5 T lanes of warp 0 after it, instead of per-thread
+    #   16-byte cp.async.
+    # - CPF (with PREP_BULK): thread 0 also prefetches into L2 the conv window and
+    #   old records of item + CPF, an item of a later wave.
+    # - NORMD (with PREP_BULK): each norm factor computed once (thread p, value p)
+    #   into shared memory behind one more barrier, instead of by all threads.
+    # - FBFRAG: F_B read from its fragment-major copy (prepared.fb_fragments): one
+    #   16-byte load per lane and (m-tile, k-chunk) instead of two 8-byte loads
+    #   over eight rows.
+    # - A_EXP_AFTER_WAIT: only loads before the grid dependency wait, exp(A_log)
+    #   after it, so the wait does not first wait on the A_log load.
+    SMEM_DECAYS = PREP_BULK = NORMD = FBFRAG = A_EXP_AFTER_WAIT = False
+    FAS_PAD = CPF = 0
 
     def __init__(
         self, heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq
@@ -135,6 +165,97 @@ class KdaSplitWS(KdaFusedWS):
             GROUP_THREADS,
             min_blocks_per_mp=SCAN_MIN_BLOCKS,
         )
+
+    @cute.jit
+    def fb_load(
+        self, f_b, wr, head, warp, m: cutlass.Constexpr, group_id, quarter, lane
+    ):
+        """The gate MMA's A fragments of m-tile m (eight k-chunks) into wr."""
+        for chunk in cutlass.range_constexpr(8):
+            if cutlass.const_expr(self.FBFRAG):
+                row = ((head * 4 + warp) * 2 + m) * 16 + chunk * 2 + lane // 16
+                words = load_weight_u32x4(at(f_b, row, (lane % 16) * 8))
+                for e_ in cutlass.range_constexpr(4):
+                    wr[chunk, e_] = words[e_]
+            else:
+                feature = head * K + 32 * warp + 16 * m + group_id
+                col = 16 * chunk + 4 * quarter
+                low = load_weight_bf16x4(at(f_b, feature, col))
+                high = load_weight_bf16x4(at(f_b, feature + 8, col))
+                wr[chunk, 0], wr[chunk, 2] = low
+                wr[chunk, 1], wr[chunk, 3] = high
+
+    @cute.jit
+    def conv_prefetch(self, args, item):
+        """CPF (thread 0): L2 prefetch of `item`'s conv window parts and old records
+        (no bytes for a padded row)."""
+        conv_state, corrections, key_gates = args[3], args[18], args[19]
+        if item < self.items:
+            head, request = item % self.heads, item // self.heads
+            slot = Int32(args[8][request, 0])
+            rec = Int32(args[20][request])
+            if slot > 0:
+                dim: cutlass.Constexpr = self.heads * K
+                width: cutlass.Constexpr = conv_state.element_type.width // 8
+                part_bytes: cutlass.Constexpr = K * self.window * width
+                page = conv_state[Int64(slot), None, None]
+                for part in cutlass.range_constexpr(3):
+                    prefetch_bytes(at(page, part * dim + head * K, 0), part_bytes)
+                if rec >= 0:
+                    RQ: cutlass.Constexpr = corrections.shape[2]
+                    prefetch_bytes(at(key_gates, rec, head, 0, 0), RQ * 2 * K * 2)
+                    prefetch_bytes(at(corrections, rec, head, 0, 0), RQ * K * 4)
+
+    @cute.jit
+    def bulk_stage_pre(self, args, convs, kgs, us, head, slot, rec, sbar):
+        """PREP_BULK (thread 0): expect every staging byte of the item on sbar, then
+        the conv window parts (dim-first: one contiguous K x window block each) and
+        the old records (key / gate and corrections of (rec, head): contiguous RQ
+        rows)."""
+        conv_state, corrections, key_gates = args[3], args[18], args[19]
+        T: cutlass.Constexpr = self.tokens
+        RQ: cutlass.Constexpr = corrections.shape[2]
+        dim: cutlass.Constexpr = self.heads * K
+        width: cutlass.Constexpr = conv_state.element_type.width // 8
+        conv_bytes: cutlass.Constexpr = 3 * K * self.window * width
+        row_bytes: cutlass.Constexpr = 5 * T * K * 2  # x (3 parts), gate, f_a
+        rec_bytes: cutlass.Constexpr = RQ * 2 * K * 2 + RQ * K * 4
+        total = Int32(0)
+        if slot > 0:
+            total = Int32(conv_bytes + row_bytes)
+            if rec >= 0:
+                total = Int32(conv_bytes + row_bytes + rec_bytes)
+        cute.arch.mbarrier_arrive_and_expect_tx(sbar, total)
+        if slot > 0:
+            page = conv_state[Int64(slot), None, None]
+            part_bytes: cutlass.Constexpr = conv_bytes // 3
+            for part in cutlass.range_constexpr(3):
+                source = at(page, part * dim + head * K, 0)
+                copy_g2s(at(convs, part, 0), source, part_bytes, sbar)
+            if rec >= 0:
+                source = at(key_gates, rec, head, 0, 0)
+                copy_g2s(at(kgs, 0, 0), source, RQ * 2 * K * 2, sbar)
+                source = at(corrections, rec, head, 0, 0)
+                copy_g2s(at(us, 0, 0), source, RQ * K * 4, sbar)
+
+    @cute.jit
+    def bulk_stage_rows(self, args, xs, gs, fas, head, request, sbar, p):
+        """PREP_BULK (lanes 0 .. 5 T - 1 of warp 0, after the grid dependency wait):
+        the step's projected rows, one bulk copy per lane (lane l: token l // 5,
+        kind l % 5 = x part 0..2, gate, f_a) on sbar."""
+        x, f_a, gate = args[0], args[4], args[11]
+        T: cutlass.Constexpr = self.tokens
+        dim: cutlass.Constexpr = self.heads * K
+        if p < 5 * T:
+            t, kind = p // 5, p % 5
+            token = request * T + t
+            if kind < 3:
+                source = at(x, token, kind * dim + head * K)
+                copy_g2s(at(xs, t, kind, 0), source, K * 2, sbar)
+            elif kind == 3:
+                copy_g2s(at(gs, t, 0), at(gate, token, head * K), K * 2, sbar)
+            else:
+                copy_g2s(at(fas, t, 0), at(f_a, token, 0), K * 2, sbar)
 
     @cute.jit
     def block_views(self, base):
@@ -166,19 +287,35 @@ class KdaSplitWS(KdaFusedWS):
             convs = alloc(smem, conv_type, (3, 3 * K), align=16)
         xs = alloc(smem, BFloat16, (T, 3, K), align=16)
         gs = alloc(smem, BFloat16, (T, K), align=16)
-        fas = alloc(smem, BFloat16, (T, K), align=16)
+        fas = alloc(smem, BFloat16, (T, K + self.FAS_PAD), align=16)
         kgs = alloc(smem, BFloat16, (RQ, 2 * K), align=16)
         us = alloc(smem, Float32, (RQ, K), align=16)
         sums = alloc(smem, Float32, (32, 4))
         psums = alloc(smem, Float32, (64, 4))
         staging = (convs, xs, gs, fas, sums, psums, kgs, us)
+        decays, sbar, norms = None, None, None
+        if cutlass.const_expr(self.GLOBAL_BLOCK and self.SMEM_DECAYS):
+            decays = alloc(smem, Float32, (T, K), align=16)
+        bulk: cutlass.Constexpr = self.PREP_BULK and self.conv_dim_first
+        if cutlass.const_expr(bulk):
+            if cutlass.const_expr(self.NORMD):
+                norms = alloc(smem, Float32, 32, align=16)
+            sbar = alloc(smem, cutlass.Uint64, 1, align=8).iterator
+            if tid == 0:
+                cute.arch.mbarrier_init(sbar, 1)
+                cute.arch.mbarrier_init_fence()
+            sync_threads(1, PREP_THREADS)
         head, request, slot, rec, n, offset = self.item_info(args, Int32(item))
-        if slot > 0:
-            self.stage_conv(args, convs, tid, head, slot, offset)
-            if rec >= 0:
-                self.stage_records(args, kgs, us, tid, head, rec)
+        if cutlass.const_expr(bulk):
+            if tid == 0:
+                self.bulk_stage_pre(args, convs, kgs, us, head, slot, rec, sbar)
+        else:
+            if slot > 0:
+                self.stage_conv(args, convs, tid, head, slot, offset)
+                if rec >= 0:
+                    self.stage_records(args, kgs, us, tid, head, rec)
         cute.arch.cp_async_commit_group()
-        self.prep_item(args, tid, Int32(item), staging, ops)
+        self.prep_item(args, tid, Int32(item), staging, ops, decays, sbar, norms)
         if cutlass.const_expr(not self.GLOBAL_BLOCK):
             fence_async_shared()
             sync_threads(1, PREP_THREADS)
@@ -191,7 +328,12 @@ class KdaSplitWS(KdaFusedWS):
                     wait_bulk_all()
 
     @cute.jit
-    def prep_item(self, args, p, item, staging, ops):
+    def prep_item(
+        self, args, p, item, staging, ops, decays=None, sbar=None, norms=None
+    ):
+        """One item's prep (thread p = channel p). `decays`: the gate decays' shared
+        exchange rows (SMEM_DECAYS; else the block's chunk-vector rows), `sbar`: the
+        staging mbarrier (PREP_BULK), `norms`: the norm factors (NORMD)."""
         x, weights, bias, conv_state, f_a, beta, a_log, dt_bias, slots = args[:9]
         state, output, gate, norm_weight, lower_bound, scale, eps, f_b = args[9:17]
         key_gates = args[19]
@@ -212,23 +354,13 @@ class KdaSplitWS(KdaFusedWS):
         head, request, slot, rec, n, offset = self.item_info(args, item)
         token = request * T
         blk = 0
+        if cutlass.const_expr(decays is None):
+            decays = xv_s[blk, None, None]  # rows t < T, overwritten later
         wr = cute.make_rmem_tensor((8, 4), Uint32)
         wr2 = cute.make_rmem_tensor((8, 4), Uint32)
-        for chunk in cutlass.range_constexpr(8):
-            feature = head * K + 32 * warp + group_id
-            col = 16 * chunk + 4 * quarter
-            low = load_weight_bf16x4(at(f_b, feature, col))
-            high = load_weight_bf16x4(at(f_b, feature + 8, col))
-            wr[chunk, 0], wr[chunk, 2] = low
-            wr[chunk, 1], wr[chunk, 3] = high
+        self.fb_load(f_b, wr, head, warp, 0, group_id, quarter, lane)
         if cutlass.const_expr(self.EARLY_FB2):
-            for chunk in cutlass.range_constexpr(8):
-                feature = head * K + 32 * warp + 16 + group_id
-                col = 16 * chunk + 4 * quarter
-                low = load_weight_bf16x4(at(f_b, feature, col))
-                high = load_weight_bf16x4(at(f_b, feature + 8, col))
-                wr2[chunk, 0], wr2[chunk, 2] = low
-                wr2[chunk, 1], wr2[chunk, 3] = high
+            self.fb_load(f_b, wr2, head, warp, 1, group_id, quarter, lane)
         all_coeff = [
             [Float32(weights[part_, i, head * K + c]) for i in range(4)]
             for part_ in range(3)
@@ -241,14 +373,26 @@ class KdaSplitWS(KdaFusedWS):
             for m_ in range(2)
         ]
         dt_c_pre = Float32(dt_bias[head * K + c])
-        a_pre = triton_exp(Float32(a_log[head]))
+        a_log_pre = Float32(a_log[head])
+        if cutlass.const_expr(not self.A_EXP_AFTER_WAIT):
+            a_pre = triton_exp(a_log_pre)
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.A_EXP_AFTER_WAIT):
+            a_pre = triton_exp(a_log_pre)
         cute.arch.griddepcontrol_launch_dependents()
-        if slot > 0:
-            self.stage_rows(args, xs, gs, fas, p, head, request)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
-        sync_threads(bar, PREP_THREADS)
+        if cutlass.const_expr(sbar is not None):
+            if slot > 0:
+                self.bulk_stage_rows(args, xs, gs, fas, head, request, sbar, p)
+            if cutlass.const_expr(self.CPF > 0):  # noqa: SIM102
+                if p == 0:
+                    self.conv_prefetch(args, item + self.CPF)
+            wait(sbar, 0, scope="cta")
+        else:
+            if slot > 0:
+                self.stage_rows(args, xs, gs, fas, p, head, request)
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            sync_threads(bar, PREP_THREADS)
         if slot > 0:
             beta_value = Float32(0)
             if p < T:
@@ -328,13 +472,7 @@ class KdaSplitWS(KdaFusedWS):
                             for e_ in cutlass.range_constexpr(4):
                                 wr[chunk, e_] = wr2[chunk, e_]
                     else:
-                        for chunk in cutlass.range_constexpr(8):
-                            feature = head * K + 32 * warp + 16 + group_id
-                            col = 16 * chunk + 4 * quarter
-                            low = load_weight_bf16x4(at(f_b, feature, col))
-                            high = load_weight_bf16x4(at(f_b, feature + 8, col))
-                            wr[chunk, 0], wr[chunk, 2] = low
-                            wr[chunk, 1], wr[chunk, 3] = high
+                        self.fb_load(f_b, wr, head, warp, 1, group_id, quarter, lane)
                 chains: cutlass.Constexpr = 4 if self.gate_mode == 1 else 1
                 acc = zeros((chains, 4), Float32)
                 for chunk in cutlass.range_constexpr(8):
@@ -355,7 +493,7 @@ class KdaSplitWS(KdaFusedWS):
                     raw_g = Float32(BFloat16(value))
                     if t < T:
                         dt = dts[m][e // 2]
-                        xv_s[blk, t, feature] = self.decay(a, raw_g, dt, lower_bound)
+                        decays[t, feature] = self.decay(a, raw_g, dt, lower_bound)
                         if rec >= 0:
                             key_gates[rec, head, t, K + feature] = BFloat16(raw_g)
             if p < T:
@@ -375,17 +513,29 @@ class KdaSplitWS(KdaFusedWS):
             # Normalized q, k; the chunk vectors (over this channel's decays).
             ds = cute.make_rmem_tensor(T, Float32)
             for t in cutlass.range_constexpr(T):
-                ds[t] = xv_s[blk, t, c]
+                ds[t] = decays[t, c]
             qs = cute.make_rmem_tensor(T, Float32)
             ks = cute.make_rmem_tensor(T, Float32)
             gamma = Float32(1)
+            fqs, fks = [None] * T, [None] * T
+            if cutlass.const_expr(norms is not None):
+                if p < 2 * T + RQ:
+                    tot = self.quad_sum(sums[p, None])
+                    if p < 2 * T:
+                        norms[p] = reciprocal(sqrt_approx(tot + 1.0e-6))
+                    else:
+                        norms[p] = cute.math.rsqrt(tot + Float32(1e-6))
+                sync_threads(bar, PREP_THREADS)  # norm factors
+                for t in cutlass.range_constexpr(T):
+                    fqs[t], fks[t] = norms[2 * t], norms[2 * t + 1]
             for t in cutlass.range_constexpr(T):
-                qn = self.quad_sum(sums[2 * t, None]) + 1.0e-6
-                kn = self.quad_sum(sums[2 * t + 1, None]) + 1.0e-6
-                fq = reciprocal(sqrt_approx(qn))
-                fk = reciprocal(sqrt_approx(kn))
-                qs[t] = mul_rn(mul_rn(values[0, t], fq), scale)
-                ks[t] = mul_rn(values[1, t], fk)
+                if cutlass.const_expr(norms is None):
+                    qn = self.quad_sum(sums[2 * t, None]) + 1.0e-6
+                    kn = self.quad_sum(sums[2 * t + 1, None]) + 1.0e-6
+                    fqs[t] = reciprocal(sqrt_approx(qn))
+                    fks[t] = reciprocal(sqrt_approx(kn))
+                qs[t] = mul_rn(mul_rn(values[0, t], fqs[t]), scale)
+                ks[t] = mul_rn(values[1, t], fks[t])
                 gamma = gamma * ds[t]
                 xv_s[blk, t, c] = gamma * ks[t]
                 xv_s[blk, T + t, c] = gamma * qs[t]
@@ -395,8 +545,11 @@ class KdaSplitWS(KdaFusedWS):
                 t = RQ - 1 - r
                 weighted = Float32(0)
                 if t < n:
-                    total = self.quad_sum(sums[2 * T + t, None])
-                    kn_old = old_keys[t] * cute.math.rsqrt(total + Float32(1e-6))
+                    if cutlass.const_expr(norms is not None):
+                        kn_old = old_keys[t] * norms[2 * T + t]
+                    else:
+                        total = self.quad_sum(sums[2 * T + t, None])
+                        kn_old = old_keys[t] * cute.math.rsqrt(total + Float32(1e-6))
                     weighted = kn_old * fd
                     fd = fd * old_decays[t]
                 kp_s[blk, t, c] = weighted

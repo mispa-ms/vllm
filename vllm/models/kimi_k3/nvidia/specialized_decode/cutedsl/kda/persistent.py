@@ -94,6 +94,9 @@ class KdaSplitPS(KdaSplitWS):
     # the one it loads: with two page slots an SM has about one page in flight,
     # which caps the scan's state bandwidth. A hint only.
     PF_AHEAD = 1
+    # Prep latency (see KdaSplitWS; CPF is set per device in __init__).
+    SMEM_DECAYS = PREP_BULK = NORMD = FBFRAG = A_EXP_AFTER_WAIT = True
+    FAS_PAD = 16
 
     def __init__(
         self, heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq,
@@ -107,6 +110,8 @@ class KdaSplitPS(KdaSplitWS):
         # shape only.
         rounds = -(-items // sms)
         self.ctas = min(sms, -(-items // rounds))
+        # The prep's conv / record prefetch distance: its first wave of CTAs.
+        self.CPF = self.PREP_MIN_BLOCKS * sms
 
     @cute.jit
     def __call__(self, *args):
