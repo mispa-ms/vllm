@@ -1810,14 +1810,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_KV_TRANSFER_STEP_FENCE", "1") == "1"
     ),
     # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
-    # decode at 1-11 requests per engine, 5-55 verify rows): turn on the measured
-    # low-latency entries of the specialized decode step (DSA attention chain: the
-    # tensor-core sparse decode, the DCP8 value spread, top-k digits and local
-    # split, the scorer prefetch, 40-row query tiles; KdaSplitB and four-CTA KDA
-    # clusters; the o_proj options; MoE front/experts/tail; next-layer prefetch;
-    # the TP8 x DCP8 target-logits HeadGather), the drafter's fused linears and
-    # all-reduce + RMSNorm, and the one-launch next-step preparation of the GPU
-    # model runner. Each entry keeps its own eligibility checks; other TP/DCP
+    # decode at 1-11 requests per engine, 5-55 verify rows) and TP16 x DCP16
+    # instances that serve one request: turn on the measured low-latency entries
+    # of the specialized decode step (DSA attention chain: the tensor-core sparse
+    # decode, the DCP8 value spread, top-k digits and local split, the scorer
+    # prefetch and tile schedule, 40-row query tiles; KdaSplitB, four-CTA KDA
+    # clusters and merged KDA flushes; the o_proj options; MoE front/experts/tail,
+    # the TP16 published MoE tails; next-layer prefetch; the TP8 x DCP8
+    # target-logits HeadGather), the drafter's fused linears, all-reduce + RMSNorm
+    # and (TP16) one-launch Markov draft steps, the one-launch next-step
+    # preparation of the GPU model runner and the deferred prompt release after
+    # a response ends. Each entry keeps its own eligibility checks; other TP/DCP
     # sizes and row counts are unchanged. Some change the reduction order.
     # Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(

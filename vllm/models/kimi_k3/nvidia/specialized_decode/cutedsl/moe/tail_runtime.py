@@ -62,12 +62,14 @@ TAIL_GATE = {(16, 16): "5-8:1"}
 POLL_NS = {(16, 16): "5-8:0"}
 # TP16 verify batches published by the experts and finished by WaveMoeTailExact
 # (same output bits as the front tail); with them the MoE front gates the shared
-# expert (moe.front.EARLY_ROUTE). Default off; K31_PUB8=1 enables B5-8.
+# expert (moe.front.EARLY_ROUTE). B5-8: default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off (K31_PUB8 overrides).
 # K31_PUB8_POLL0=1: its latent/RS polls retry without sleeping (as POLL_NS does for
 # the front tail); K31_PUB8_EARLY=1: it releases the next AttnRes at entry (EARLY).
 # Both change only timing, never what is loaded, summed or stored.
 _on = lambda name: os.environ.get(name, "0") == "1"
-PUB8 = {16: "5-8:1" if _on("K31_PUB8") else ""}
+_ll = lambda name: low_latency(name) == "1"
+PUB8 = {16: "5-8:1" if _ll("K31_PUB8") else ""}
 PUB8_POLL_NS = 0 if _on("K31_PUB8_POLL0") else None
 # K31_PUB8_RSWARP=1: a ninth warp polls its RS rows from entry (same sums).
 PUB8_RS_WARP = _on("K31_PUB8_RSWARP")
@@ -81,7 +83,6 @@ if _on("K31_PUB8_EARLY"):
 # (5-16 rows) retry without sleeping. K31_T8T_VOTE=1: the published tails' polls (5-16
 # rows) run on whole warps, each retry pass reloading every source, and a warp vote ends
 # them.
-_ll = lambda name: low_latency(name) == "1"
 T8T = {8: "9-16:1" if _ll("K31_T8T") else ""}
 T8T_POLL0 = {8: "5-16:1" if _ll("K31_T8T_POLL0") else ""}
 T8T_VOTE = {8: "5-16:1" if _ll("K31_T8T_VOTE") else ""}

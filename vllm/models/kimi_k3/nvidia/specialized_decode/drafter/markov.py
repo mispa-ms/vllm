@@ -1061,7 +1061,11 @@ def _sharded(spec, model, w2, device):
             comm.tp,
             sharded.vs,
         )
-        if os.environ.get(STEPS_ENV, "0") == "1":
+        import vllm.envs as envs
+
+        # Default on at TP16 with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+        on = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE and comm.tp == 16
+        if os.environ.get(STEPS_ENV, "1" if on else "0") == "1":
             # Collective: every rank builds it here, at the same first draft.
             head_w1 = model.model.markov_head.markov_w1.weight
             sharded.steps = ShardedMarkovSteps.build(

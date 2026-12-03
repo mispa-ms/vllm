@@ -459,7 +459,8 @@ def _flush_compiled(
 
 def merge_enabled() -> bool:
     """K31_S24FM=1: a step's deferred flushes of every KDA cache group in one launch
-    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12).
+    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12 and
+    TP16's 6).
     Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off."""
     from ..common.policy import low_latency
 
@@ -469,7 +470,7 @@ def merge_enabled() -> bool:
 def merge_heads() -> set:
     import os
 
-    spec = os.environ.get("K31_S24FL_HEADS", "12")
+    spec = os.environ.get("K31_S24FL_HEADS", "12,6")
     return {int(h) for h in spec.split(",") if h.strip()}
 
 

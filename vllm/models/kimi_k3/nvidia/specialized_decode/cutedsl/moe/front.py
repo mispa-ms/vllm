@@ -386,17 +386,18 @@ if low_latency("K31_T8T_SD15") == "1":
 # do not starve it. GB300 TP8 K3.1 DSpark k=4 step, ms: DCP8 R1 136K 9.465 -> 9.371,
 # TP8 R1 32K 8.858 -> 8.794.
 # TP16: the published verify batches (tail_runtime.PUB8), whose tail polls the shared
-# rows like TP8 B5-8's. K31_PUB8_JOIN=1 keeps them ungated instead: the shared expert
+# rows like TP8 B5-8's. K31_PUB8_JOIN=1 (default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE) keeps them ungated instead: the shared expert
 # on the side stream, the experts released after the ranking, and the tail launched
 # after the side stream's last kernel (as for the front tail), so it never holds SMs
 # while the experts and the shared expert still run.
-_join = os.environ.get("K31_PUB8_JOIN") == "1"
+_join = low_latency("K31_PUB8_JOIN") == "1"
 EARLY_ROUTE = {8: "5-8:1", 16: "" if _join else PUB8[16]}
 # Split-K shared-expert batches whose down GEMM peer-stores its rows into the MoE
 # tail's RS mailboxes itself (`PreparedProjection.run_push`) instead of a push launch
-# after it; the same bytes in the same slots. K31_PUB8_DPUSH=1: the TP16 published
-# batches.
-DOWN_PUSH = {8: "", 16: PUB8[16] if os.environ.get("K31_PUB8_DPUSH") == "1" else ""}
+# after it; the same bytes in the same slots. K31_PUB8_DPUSH=1 (default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE): the TP16 published batches.
+DOWN_PUSH = {8: "", 16: PUB8[16] if low_latency("K31_PUB8_DPUSH") == "1" else ""}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side). TP8 from 33 rows: on
 # verify steps at k = 4 (seven and eight requests), decode-step A/B at 131K context,

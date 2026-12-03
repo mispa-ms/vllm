@@ -47,7 +47,6 @@ instruction), so the epilogue reads none. The select is then IndexerSelect2
 """
 
 import functools
-import os
 
 import cutlass
 import cutlass.cute as cute
@@ -71,7 +70,7 @@ from ..common.host import (
     stream,
     to_cute,
 )
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from ..common.primitives import (
     asm,
     bits_float,
@@ -2406,8 +2405,9 @@ SCORE_PREFETCH = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 # IndexFront also asks for and each row's head weights read right before its FMA
 # chain (fewer live registers) let a scorer CTA share an SM with IndexFront, so under
 # SCORE_PREFETCH the old-key tiles are in flight before the wait. The same tiles,
-# MMAs and epilogue arithmetic: the same logits. Opt-in; default off.
-SCO = os.environ.get("K31_SCO", "0") == "1"
+# MMAs and epilogue arithmetic: the same logits. Default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+SCO = low_latency("K31_SCO") == "1"
 SCO_STAGES = 6  # key tiles in flight per CTA under K31_SCO (FP4_STAGES otherwise)
 # A cluster's shared words (CTA 0's copy is the cluster's): this CTA's candidate count
 # and pass-4 count, then the shares' candidate prefix and total (CTA-local).

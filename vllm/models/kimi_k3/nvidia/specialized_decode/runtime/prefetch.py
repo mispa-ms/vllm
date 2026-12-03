@@ -42,7 +42,6 @@ built from the model's layers.
 """
 
 import ctypes
-import os
 from functools import partial
 
 import cuda.bindings.driver as cuda
@@ -72,10 +71,12 @@ NEXT_ATTENTION = {8: "1:96.100,2-3:96,4-7:64,8:32", 16: "1-8:1024"}
 # loads (its latent and weights land ~0.4 us later per layer, in-kernel stamps).
 EXPERTS_AHEAD = {8: "4-7:16", 16: ""}
 # TP16 B5-8 on the published MoE tail (moe.tail_runtime.PUB8), whose 16-CTA clusters
-# need whole SMs when the experts exit: K31_PUB8_AHEAD=<MiB> moves their next-layer
-# attention prefetch into the experts (no side-stream CTAs), like TP8 B4-7.
-if os.environ.get("K31_PUB8") == "1" and os.environ.get("K31_PUB8_AHEAD"):
-    EXPERTS_AHEAD[16] = f"5-8:{int(os.environ['K31_PUB8_AHEAD'])}"
+# need whole SMs when the experts exit: K31_PUB8_AHEAD=<MiB> (default 16 with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE) moves their next-layer attention prefetch into the
+# experts (no side-stream CTAs), like TP8 B4-7.
+_PUB8_AHEAD = low_latency("K31_PUB8_AHEAD", "16", "")
+if low_latency("K31_PUB8") == "1" and _PUB8_AHEAD:
+    EXPERTS_AHEAD[16] = f"5-8:{int(_PUB8_AHEAD)}"
 # TP8 verify batches 9-16: stream 32 MiB of the next layer's weights from the experts
 # tail (measured faster in A/B (chain bench)). Default on with
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
