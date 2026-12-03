@@ -2925,18 +2925,18 @@ class _Np1Layout:
                 or not ctx.is_initialized
                 or ctx.replayssm is not None
                 or getattr(ms, "_use_replayssm_trackers", False)
-                or ms._mamba_spec is None
+                or ms.cache_config.mamba_block_size is None
             ):
                 self.reason = "mamba context"
                 return
             aligned = ctx.aligned_state_indices
-            mamba_gids = list(ms._mamba_group_ids)
+            mamba_gids = list(ctx.mamba_group_ids)
             nmg = len(mamba_gids)
             if nmg != ctx.num_groups or nmg > 8:
                 self.reason = "mamba groups"
                 return
             nslot = aligned.shape[2]
-            mamba_bs = ms._mamba_spec.block_size
+            mamba_bs = ms.cache_config.mamba_block_size
             align_bs = ctx.block_size
             for i, gid in enumerate(mamba_gids):
                 ints[ib.NP1_N_MAMBA_GID + i] = gid
