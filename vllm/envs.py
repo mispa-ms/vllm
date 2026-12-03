@@ -230,6 +230,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
     VLLM_PD_ROLE: str = ""
     VLLM_K31_SERVED_DEFAULTS: bool = True
+    VLLM_KV_TRANSFER_STEP_FENCE: bool = True
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
@@ -1798,6 +1799,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (or the KV roles). A variable the user sets keeps its value. 0 = off.
     "VLLM_K31_SERVED_DEFAULTS": lambda: (
         os.getenv("VLLM_K31_SERVED_DEFAULTS", "1") == "1"
+    ),
+    # KV transfers into newly allocated blocks, and pushes out of a finished
+    # request's blocks, wait for the GPU work enqueued before the step that handed
+    # them over (vllm/distributed/kv_transfer/kv_connector/v1/step_fence.py).
+    # 0 = off.
+    "VLLM_KV_TRANSFER_STEP_FENCE": lambda: (
+        os.getenv("VLLM_KV_TRANSFER_STEP_FENCE", "1") == "1"
     ),
     # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
     # decode at 1-11 requests per engine, 5-55 verify rows): turn on the measured

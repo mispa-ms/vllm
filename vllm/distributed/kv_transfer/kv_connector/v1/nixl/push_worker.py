@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -125,6 +126,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
         self._next_held_lease_check = 0.0
+        # Step fences (step_fence): the main thread adds, the writer pops. D: a
+        # PUSH_REG leaves once its event is done (held ones wait in
+        # `_fenced_regs`). P: a request's WRITEs wait for its event.
+        self._reg_fences: dict[ReqId, Any] = {}
+        self._fenced_regs: list[tuple[str, dict[str, Any]]] = []
+        self._push_fences: dict[ReqId, Any] = {}
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
@@ -255,6 +262,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
             for req_id, reg_data in metadata.push_registrations.items():
+                self._reg_fences[req_id] = step_fence.current_event()
                 self._reg_send_inbox.put((req_id, reg_data))
             self._push_writer_wake.set()
 
@@ -282,6 +290,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # After lease tracking, so the writer can tell a released request.
         if metadata.push_finished_blocks:
             for req_id, block_ids in metadata.push_finished_blocks.items():
+                self._push_fences[req_id] = step_fence.current_event()
                 self._finished_blocks_inbox.put((req_id, block_ids))
             self._push_writer_wake.set()
 
@@ -294,13 +303,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         while not self._push_writer_stop.is_set():
             try:
-                # 1. D registrations to send.
+                # 1. D registrations to send, held ones first.
+                held, self._fenced_regs = self._fenced_regs, []
+                for rid, rd in held:
+                    self._send_registration_when_fenced(rid, rd)
                 while True:
                     try:
                         rid, rd = self._reg_send_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._send_registration_to_p(rid, rd)
+                    self._send_registration_when_fenced(rid, rd)
 
                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
                 while True:
@@ -333,6 +345,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         break
                     self._push_finished_blocks.pop(rid, None)
                     self._pending_d_registrations.pop(rid, None)
+                    self._push_fences.pop(rid, None)
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
@@ -347,11 +360,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # Self-poll only while there is no other wake source: P-side
             # finished blocks waiting for a D PUSH_REG match. All other
             # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
+            if self._push_finished_blocks or self._fenced_regs:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
                 self._push_writer_wake.wait()
                 self._push_writer_wake.clear()
+
+    def _send_registration_when_fenced(self, rid: str, rd: dict[str, Any]) -> None:
+        # P may WRITE into these blocks only once the GPU work of the steps
+        # before the one that allocated them is done.
+        if not step_fence.done(self._reg_fences.get(rid)):
+            self._fenced_regs.append((rid, rd))
+            return
+        self._reg_fences.pop(rid, None)
+        self._send_registration_to_p(rid, rd)
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -528,6 +550,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         local_block_ids: BlockIds,
         registration_data: dict[str, Any],
     ) -> None:
+        # Writer thread: the finishing step's GPU work may still write the blocks.
+        fence = self._push_fences.pop(request_id, None)
+        if fence is not None:
+            fence.synchronize()
         with self._sending_transfers_lock:
             # Released requests have left both; their blocks may be reused.
             if (

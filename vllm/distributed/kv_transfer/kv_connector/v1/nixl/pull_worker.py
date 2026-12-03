@@ -4,11 +4,15 @@
 
 import math
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RegionPairs,
@@ -47,6 +51,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+        # READs waiting for their step fence: (req_id, meta, event), in order.
+        self._fenced_reads: list[tuple[str, ReqMeta, Any]] = []
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -56,6 +62,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
         self._send_heartbeats(metadata)
+        # READs deferred by earlier steps go first (their fences are older).
+        self._post_fenced_reads()
+        fence = step_fence.current_event()
 
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
@@ -81,11 +90,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Aborted cleanup requests have already been removed from the scheduler.
             if meta.awaiting_kvs or any(meta.local_block_ids):
                 self._recving_metadata[req_id] = meta
-            self._read_blocks_for_req(req_id, meta)
+            self._read_blocks_when_fenced(req_id, meta, fence)
 
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
-            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+            self._read_blocks_when_fenced(*self._ready_requests.get_nowait(), fence)
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -129,6 +138,30 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._reqs_to_send[req_id] = expiration_time
 
         self._step_housekeeping()
+
+    def _read_blocks_when_fenced(self, req_id: str, meta: ReqMeta, fence) -> None:
+        # A READ into newly allocated blocks waits for the GPU work of the steps
+        # before the one that allocated them (step_fence); it is posted by a
+        # later start_load_kv or get_transfer_results.
+        if any(meta.local_block_ids) and not step_fence.done(fence):
+            self._fenced_reads.append((req_id, meta, fence))
+        else:
+            self._read_blocks_for_req(req_id, meta)
+
+    def _post_fenced_reads(self) -> None:
+        pending: list[tuple[str, ReqMeta, Any]] = []
+        for req_id, meta, fence in self._fenced_reads:
+            if req_id not in self._recving_metadata:
+                continue  # Already failed or cleaned up: its blocks are not ours.
+            if pending or not step_fence.done(fence):
+                pending.append((req_id, meta, fence))
+            else:
+                self._read_blocks_for_req(req_id, meta)
+        self._fenced_reads = pending
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        self._post_fenced_reads()
+        return super().get_transfer_results()
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
         """Whether the remote's lease on the blocks has (nearly) run out, after
