@@ -346,6 +346,8 @@ class MxShard:
         layer.weight = nn.Parameter(w_nk.contiguous(), requires_grad=False)
         layer.weight_scale = nn.Parameter(s2d.contiguous(), requires_grad=False)
         layer.params_dtype = linear.params_dtype
+        # The MXFP8 kernels' apply_weights read the unpadded N from the layer.
+        layer.output_size_per_partition = w_nk.shape[0]
         self.n, self.k = layer.weight.shape
         self.kernel = type(kernel)(
             Mxfp8LinearLayerConfig(weight_shape=(self.n, self.k))
