@@ -39,6 +39,8 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
+
 from ..cutedsl.gemm.projection import PreparedProjection
 from .providers import attention_kind, dsa_scratch, pack_dsa_projection
 
@@ -94,6 +96,15 @@ DEP_OPROJ = {
     64: (64, 64, 1, 6),
     DEP_MAX_ROWS: None,
 }
+# With the DEP split-K GEMMs (VLLM_KIMI_K3_DEP_SPLITK_GEMMS) the input projection
+# at 161-192 rows and o_proj at 65-192 rows get a tactic too, so PreparedProjection
+# consults k7.BF_TABLE there instead of leaving them to cuBLAS: K7 split 1 for the
+# projection; for o_proj K7 split 2 at 65-78 and 121-192 rows and, where the table
+# keeps the caller's kernel (79-120 rows), the 64-row tactic above. Same math as
+# cuBLAS (FP32 accumulation; only the split-K summation order differs).
+if envs.VLLM_KIMI_K3_DEP_SPLITK_GEMMS:
+    DEP_PROJECTION[192] = DEP_PROJECTION[160]
+    DEP_OPROJ[192] = DEP_OPROJ[64]
 
 
 def mxfp8_linear(linear) -> bool:
