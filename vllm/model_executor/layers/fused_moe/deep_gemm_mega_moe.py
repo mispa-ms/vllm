@@ -50,6 +50,7 @@ _K31_HYB_DEFAULT = "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
 # load record included) inside the early dispatch kernel
 _K31_M1C = os.environ.get("K31_M1C", _K31_HYB_DEFAULT) == "1"
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import _eplb_kernel_args  # noqa: E402
+
 _K31_M1C_LOGGED = []
 # Staged fold launches (opt-in K31_PX): pre-dispatch and input staging in the early kernel (k31_predispatch.px_route)
 _K31_PX_LOGGED = []
@@ -403,7 +404,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # experts: their max, as vLLM's FlashInfer NVFP4 MoE does), and each expert quantizes its intermediate with
         # its own `w2.input_scale`.
         self.ckpt_scales = (
-            weight_format.uses_nvfp4_api and os.environ.get("K31_NVFP4_CKPT_SCALES", "1") == "1"
+            weight_format.uses_nvfp4_api
+            and os.environ.get("K31_NVFP4_CKPT_SCALES", "1") == "1"
         )
         if self.ckpt_scales and not _k31_situ_header():
             raise NotImplementedError(
@@ -1009,13 +1011,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
         ok = getattr(self, "_k31_m1_ok", None)
         if ok is None:
             ok = False
-            if os.environ.get("K31_M1", _K31_HYB_DEFAULT) == "1" and self.weight_format.uses_nvfp4_api and self.ckpt_scales \
-                    and not self.has_fused_shared_experts:
+            if (
+                os.environ.get("K31_M1", _K31_HYB_DEFAULT) == "1"
+                and self.weight_format.uses_nvfp4_api
+                and self.ckpt_scales
+                and not self.has_fused_shared_experts
+            ):
                 from vllm.model_executor.layers.fused_moe import k31_predispatch
 
                 ok = k31_predispatch.header_supports_m1()
                 if not ok:
-                    logger.warning_once("K31_M1=1 but the DeepGEMM NVFP4 MegaMoE header is not the M1 one; off")
+                    logger.warning_once(
+                        "K31_M1=1 but the DeepGEMM NVFP4 MegaMoE header is not the M1 one; off"
+                    )
             self._k31_m1_ok = ok
         return ok
 
@@ -1027,14 +1035,21 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if ok is None:
             ok = False
             if tp == 8 and self.k31_m1_enabled():
-                from vllm.model_executor.layers.fused_moe import k31_fold, k31_predispatch
+                from vllm.model_executor.layers.fused_moe import (
+                    k31_fold,
+                    k31_predispatch,
+                )
 
                 group = self.get_symm_buffer().group
                 ok = k31_predispatch.header_supports_fold() and group.size() % tp == 0
                 if not ok:
-                    logger.warning_once("K31 fold: the MegaMoE header has no fold launch; stock launches")
+                    logger.warning_once(
+                        "K31 fold: the MegaMoE header has no fold launch; stock launches"
+                    )
                 elif not k31_fold.tp_groups_are_ep_blocks(group, tp):
-                    logger.warning_once("K31 fold: TP groups are not consecutive EP ranks; stock launches")
+                    logger.warning_once(
+                        "K31 fold: TP groups are not consecutive EP ranks; stock launches"
+                    )
                     ok = False
             self._k31_fold_ok = ok
         return ok and (chunk is None or 0 < chunk <= self.max_num_tokens)
@@ -1046,8 +1061,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         return k31_predispatch.fold_sumsq_ok(self.get_symm_buffer(), chunk)
 
-    def k31_fold_forward(self, xk: torch.Tensor, topk_weights=None, topk_ids=None, tp: int = 8,
-                         want_sumsq: bool = False):
+    def k31_fold_forward(
+        self,
+        xk: torch.Tensor,
+        topk_weights=None,
+        topk_ids=None,
+        tp: int = 8,
+        want_sumsq: bool = False,
+    ):
         """Fold launches: see k31_fold.fold_forward (y [8 chunk, hidden/8], or (y, sumsq) with want_sumsq)."""
         from vllm.model_executor.layers.fused_moe import k31_fold
 
@@ -1065,7 +1086,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self._k31_fold_tags = tags
         return tags
 
-    def k31_predispatch(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, fold: bool = False) -> None:
+    def k31_predispatch(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, fold: bool = False
+    ) -> None:
         """Pre-dispatch (M1): stage the routing and run the dispatch head of this launch now, on the current stream.
 
         Call right after the router top-k (on a side stream); the next forward() of this layer then stages only
@@ -1081,13 +1104,22 @@ class DeepGemmMegaMoEExperts(nn.Module):
             if is_padding is not None:
                 is_padding = is_padding[:num_tokens]
         symm_buffer = self.get_symm_buffer()
-        if (_K31_M1C and k31_predispatch.predispatch_route(
-                symm_buffer, topk_ids, topk_weights, is_padding, num_tokens,
-                eplb_args=_eplb_kernel_args(self.eplb_state), fold=fold)):
+        if _K31_M1C and k31_predispatch.predispatch_route(
+            symm_buffer,
+            topk_ids,
+            topk_weights,
+            is_padding,
+            num_tokens,
+            eplb_args=_eplb_kernel_args(self.eplb_state),
+            fold=fold,
+        ):
             if not _K31_M1C_LOGGED:
                 _K31_M1C_LOGGED.append(True)
-                print(f"K31 M1d route stage in the early dispatch kernel: ids {topk_ids.dtype}, "
-                      f"padding {is_padding is not None}, eplb {self.eplb_state is not None}", flush=True)
+                print(
+                    f"K31 M1d route stage in the early dispatch kernel: ids {topk_ids.dtype}, "
+                    f"padding {is_padding is not None}, eplb {self.eplb_state is not None}",
+                    flush=True,
+                )
             return
         prepare_megamoe_nvfp4_inputs(
             None,
@@ -1104,7 +1136,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
         k31_predispatch.predispatch(symm_buffer, num_tokens, fold=fold)
 
-    def k31_px(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, xk: torch.Tensor) -> bool:
+    def k31_px(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, xk: torch.Tensor
+    ) -> bool:
         """K31_PX=1 (fold launches): the route stage, the early dispatch and the fold input staging of this launch in
         one kernel on the current stream (call after the router top-k and the latent down projection); it releases
         this rank's indices, counts and inputs to every destination with one input-ready word, so the launch has no
@@ -1122,16 +1156,32 @@ class DeepGemmMegaMoEExperts(nn.Module):
             if is_padding is not None:
                 is_padding = is_padding[:num_tokens]
         ok = k31_predispatch.px_route(
-            self.get_symm_buffer(), topk_ids, topk_weights, is_padding, num_tokens, xk,
-            self.x_static_scale or 1.0, self.w2_weight_scale_2, self._l2_alpha, self.w2_input_scale,
-            self.w13_weight_scale_2, self._l1_alpha_ckpt, eplb_args=_eplb_kernel_args(self.eplb_state))
+            self.get_symm_buffer(),
+            topk_ids,
+            topk_weights,
+            is_padding,
+            num_tokens,
+            xk,
+            self.x_static_scale or 1.0,
+            self.w2_weight_scale_2,
+            self._l2_alpha,
+            self.w2_input_scale,
+            self.w13_weight_scale_2,
+            self._l1_alpha_ckpt,
+            eplb_args=_eplb_kernel_args(self.eplb_state),
+        )
         if not _K31_PX_LOGGED:
             _K31_PX_LOGGED.append(True)
-            print(f"K31 PX fold pre-dispatch + staging in one kernel: {ok} (ids {topk_ids.dtype}, "
-                  f"padding {is_padding is not None}, eplb {self.eplb_state is not None})", flush=True)
+            print(
+                f"K31 PX fold pre-dispatch + staging in one kernel: {ok} (ids {topk_ids.dtype}, "
+                f"padding {is_padding is not None}, eplb {self.eplb_state is not None})",
+                flush=True,
+            )
         return ok
 
-    def k31_px_split_route(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, rows: int, slice_: int) -> bool:
+    def k31_px_split_route(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, rows: int, slice_: int
+    ) -> bool:
         """K31_PX=2: the routing part of a fold launch's staged early kernel on the current stream (right after the
         router top-k). If it returns True, k31_px_split_stage must follow for this launch (after the latent down
         projection); if False, nothing was launched."""
@@ -1147,21 +1197,37 @@ class DeepGemmMegaMoEExperts(nn.Module):
             if is_padding is not None:
                 is_padding = is_padding[:num_tokens]
         ok = k31_predispatch.px_route_part(
-            self.get_symm_buffer(), topk_ids, topk_weights, is_padding, num_tokens, rows, slice_,
-            self.x_static_scale or 1.0, self.w2_weight_scale_2, self._l2_alpha, self.w2_input_scale,
-            self.w13_weight_scale_2, self._l1_alpha_ckpt, eplb_args=_eplb_kernel_args(self.eplb_state))
+            self.get_symm_buffer(),
+            topk_ids,
+            topk_weights,
+            is_padding,
+            num_tokens,
+            rows,
+            slice_,
+            self.x_static_scale or 1.0,
+            self.w2_weight_scale_2,
+            self._l2_alpha,
+            self.w2_input_scale,
+            self.w13_weight_scale_2,
+            self._l1_alpha_ckpt,
+            eplb_args=_eplb_kernel_args(self.eplb_state),
+        )
         if not _K31_PX_LOGGED:
             _K31_PX_LOGGED.append(True)
-            print(f"K31 PX split (routing after top-k, staging after the down projection): {ok} "
-                  f"(ids {topk_ids.dtype}, padding {is_padding is not None}, eplb {self.eplb_state is not None})",
-                  flush=True)
+            print(
+                f"K31 PX split (routing after top-k, staging after the down projection): {ok} "
+                f"(ids {topk_ids.dtype}, padding {is_padding is not None}, eplb {self.eplb_state is not None})",
+                flush=True,
+            )
         return ok
 
     def k31_px_split_stage(self, xk: torch.Tensor) -> None:
         """K31_PX=2: the staging part of the fold launch whose routing part k31_px_split_route launched."""
         from vllm.model_executor.layers.fused_moe import k31_predispatch
 
-        k31_predispatch.px_stage_part(self.get_symm_buffer(), xk, self.x_static_scale or 1.0)
+        k31_predispatch.px_stage_part(
+            self.get_symm_buffer(), xk, self.x_static_scale or 1.0
+        )
         self._k31_px_split = True
 
     def forward(

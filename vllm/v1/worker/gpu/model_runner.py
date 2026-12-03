@@ -2187,8 +2187,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # FULL replay reads capture-time metadata buffers. Re-stage
                     # them from the zeroed dummy block tables instead of retaining
                     # state indices from the previous real batch.
-                    for_capture=dummy_run
-                    and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
                 )
             finally:
                 if np1_plan is not None:
@@ -3091,11 +3090,17 @@ class _Np1Layout:
         self.nch_idx = triton.cdiv(cap, chunk)
         block = 1024
         self.kt_ch = max(
-            [triton.cdiv(ints[ib.NP1_N_KT + 5 * m + 4], block) for m in range(len(self.kernel_tables))]
+            [
+                triton.cdiv(ints[ib.NP1_N_KT + 5 * m + 4], block)
+                for m in range(len(self.kernel_tables))
+            ]
             + [1]
         )
         self.ebt_ch = max(
-            [triton.cdiv(ints[ib.NP1_N_IDX + 8 * k + 2], block) for k in range(len(self.indexers))]
+            [
+                triton.cdiv(ints[ib.NP1_N_IDX + 8 * k + 2], block)
+                for k in range(len(self.indexers))
+            ]
             + [1]
         )
         self.ng = ng
@@ -3217,7 +3222,8 @@ class _Np1Layout:
         for k, (b, gid, ag) in enumerate(self.indexers):
             kt = ag.kernel_block_table
             table = (
-                kt[0] if getattr(ag, "kernel_block_size", None) is not None
+                kt[0]
+                if getattr(ag, "kernel_block_size", None) is not None
                 else bt.input_block_tables[gid]
             )
             cols = self.int_list[ib.NP1_N_IDX + 8 * k + 2]
@@ -3435,7 +3441,9 @@ class _Np1Runner:
                 copies["positions"][0] += 1  # negative control: must be caught
             return plan
         bt._num_dirty_rows = nreq
-        plan = _Np1Plan(lay.claims(runner, nreq, tensors["idx"].data_ptr()), tensors, False)
+        plan = _Np1Plan(
+            lay.claims(runner, nreq, tensors["idx"].data_ptr()), tensors, False
+        )
         plan.input_batch = self._input_batch(runner, so, brs, bd, tensors)
         plan.block_tables = tuple(b[:nreq] for b in bt.input_block_tables)
         plan.slot_mappings = bt.slot_mappings[:, :t]
@@ -3505,7 +3513,9 @@ class _Np1Runner:
     def stock_inputs_ready(self, runner, plan, input_batch) -> None:
         """Comparison mode: the claims as the stock call sites will pass them."""
         lay = self.layout
-        plan.claims = lay.claims(runner, input_batch.num_reqs, input_batch.idx_mapping.data_ptr())
+        plan.claims = lay.claims(
+            runner, input_batch.num_reqs, input_batch.idx_mapping.data_ptr()
+        )
 
     def finish(self, runner, plan, ib_s) -> None:
         lay = self.layout
@@ -3515,7 +3525,9 @@ class _Np1Runner:
             self.stats["unseen"] += len(unseen)
             if self.stats["problems"] + self.stats["unseen"] <= 20:
                 logger.warning(
-                    "K31_NP1 claim problems: %s unseen: %s", plan.problems[:4], unseen[:4]
+                    "K31_NP1 claim problems: %s unseen: %s",
+                    plan.problems[:4],
+                    unseen[:4],
                 )
         if not plan.shadow:
             self._maybe_log()
@@ -3537,17 +3549,27 @@ class _Np1Runner:
             ("logits_indices", ib_s.logits_indices),
         ):
             names.append(n)
-            pairs.append((tens[{"idx_mapping": "idx", "cu_num_logits": "cu",
-                                "expanded_idx_mapping": "eidx",
-                                "expanded_local_pos": "epos",
-                                "logits_indices": "logits"}[n]], real))
+            pairs.append(
+                (
+                    tens[
+                        {
+                            "idx_mapping": "idx",
+                            "cu_num_logits": "cu",
+                            "expanded_idx_mapping": "eidx",
+                            "expanded_local_pos": "epos",
+                            "logits_indices": "logits",
+                        }[n]
+                    ],
+                    real,
+                )
+            )
         for key, n in ((("nacc",), "nacc"), (("ncomp",), "ncomp")):
             obs = plan.observed.get(key)
             names.append(n)
             pairs.append((tens[n], obs))
         diffs = []
         host_bad = 0
-        for (a, b) in pairs:
+        for a, b in pairs:
             if b is None or a.shape != b.shape or a.dtype != b.dtype:
                 host_bad += 1
                 diffs.append(torch.ones((), dtype=torch.int64, device=a.device))
@@ -3571,16 +3593,26 @@ class _Np1Runner:
                 host_bad += int((x is None) != (y is None))
             elif x.shape != y.shape or not np.array_equal(x, y):
                 host_bad += 1
-        if not torch.equal(mine.seq_lens_cpu_upper_bound, ib_s.seq_lens_cpu_upper_bound):
+        if not torch.equal(
+            mine.seq_lens_cpu_upper_bound, ib_s.seq_lens_cpu_upper_bound
+        ):
             host_bad += 1
-        for f in ("query_start_loc", "seq_lens", "input_ids", "positions", "is_padding"):
+        for f in (
+            "query_start_loc",
+            "seq_lens",
+            "input_ids",
+            "positions",
+            "is_padding",
+        ):
             x, y = getattr(mine, f), getattr(ib_s, f)
             if x.data_ptr() != y.data_ptr() or x.shape != y.shape:
                 host_bad += 1
         counts = torch.stack(diffs)
         if self.mm_total is None or self.mm_names != names:
             self.mm_names = names
-            self.mm_total = torch.zeros(len(names), dtype=torch.int64, device=counts.device)
+            self.mm_total = torch.zeros(
+                len(names), dtype=torch.int64, device=counts.device
+            )
         self.mm_total += counts
         self.stats["checked"] += 1
         key = f"checked_r{mine.num_reqs}"
@@ -3601,7 +3633,9 @@ class _Np1Runner:
                 logger.warning(
                     "K31_NP1 check: step mismatch: device %s host %d claims %d (%s)",
                     {n: int(c) for n, c in zip(names, per_name) if c},
-                    host_bad, bad_claims, plan.problems[:2] + unseen[:2],
+                    host_bad,
+                    bad_claims,
+                    plan.problems[:2] + unseen[:2],
                 )
         self._maybe_log()
 
@@ -3613,7 +3647,8 @@ class _Np1Runner:
             if self.mm_total is not None:
                 tot = self.mm_total.tolist()
                 mm = " mismatches %d %s" % (
-                    sum(tot), {k: v for k, v in zip(self.mm_names, tot) if v}
+                    sum(tot),
+                    {k: v for k, v in zip(self.mm_names, tot) if v},
                 )
             logger.info("K31_NP1 stats %s%s", self.stats, mm)
 

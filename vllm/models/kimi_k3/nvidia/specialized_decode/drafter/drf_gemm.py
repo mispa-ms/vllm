@@ -71,8 +71,15 @@ def _drf_smem_bytes(tactic: WarpSplitKTactic) -> int:
 
 
 class DrfWarpSplitKKernel:
-    def __init__(self, tactic: WarpSplitKTactic, *, norm: bool, resid: bool, act: bool,
-                 eps: float) -> None:
+    def __init__(
+        self,
+        tactic: WarpSplitKTactic,
+        *,
+        norm: bool,
+        resid: bool,
+        act: bool,
+        eps: float,
+    ) -> None:
         self.output_tile = tactic.output_tile
         self.token_tile = tactic.token_tile
         self.k_tile = tactic.k_tile
@@ -86,8 +93,9 @@ class DrfWarpSplitKKernel:
         self.smem_bytes = _drf_smem_bytes(tactic)
 
     @cute.experimental.jit
-    def __call__(self, weight, activation, output, residual, table,
-                 stream: _cuda.CUstream):
+    def __call__(
+        self, weight, activation, output, residual, table, stream: _cuda.CUstream
+    ):
         sA_layout = _make_smem_layout(
             weight.element_type, self.output_tile, self.k_tile, self.stages
         )
@@ -100,7 +108,13 @@ class DrfWarpSplitKKernel:
             permutation_mnk=(self.output_tile, self.token_tile, self.k_tile),
         )
         self.kernel(
-            weight, activation, output, residual, table, sA_layout, sB_layout,
+            weight,
+            activation,
+            output,
+            residual,
+            table,
+            sA_layout,
+            sB_layout,
             tiled_mma,
         ).launch(
             grid=(
@@ -149,16 +163,22 @@ class DrfWarpSplitKKernel:
             alignment=16,
         )
         bar_full_arr = cute_ext.allocate(
-            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(self.stages),
+            cutlass.Int64,
+            cute.AddressSpace.smem,
+            cute.make_layout(self.stages),
             alignment=8,
         )
         bar_empty_arr = cute_ext.allocate(
-            cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(self.stages),
+            cutlass.Int64,
+            cute.AddressSpace.smem,
+            cute.make_layout(self.stages),
             alignment=8,
         )
         sq = cute_ext.allocate(
-            cutlass.Float32, cute.AddressSpace.smem,
-            cute.make_layout(_COMPUTE_WARPS * self.token_tile), alignment=16,
+            cutlass.Float32,
+            cute.AddressSpace.smem,
+            cute.make_layout(_COMPUTE_WARPS * self.token_tile),
+            alignment=16,
         )
         bar_full = bar_full_arr.iterator
         bar_empty = bar_empty_arr.iterator
@@ -167,8 +187,16 @@ class DrfWarpSplitKKernel:
 
         if warp_idx < _A_LOADER_WARPS:
             _issue_weight_tile(
-                sA, weight, tidx, output_tile_idx, 0, 0, cutlass.Int64(0),
-                self.output_tile, self.k_tile, False,
+                sA,
+                weight,
+                tidx,
+                output_tile_idx,
+                0,
+                0,
+                cutlass.Int64(0),
+                self.output_tile,
+                self.k_tile,
+                False,
             )
         if warp_idx == self.compute_warp_base:  # noqa: SIM102
             if lane_idx < self.stages:
@@ -187,8 +215,16 @@ class DrfWarpSplitKKernel:
                 if const_expr(reuse_stages):
                     cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
                 _issue_weight_tile(
-                    sA, weight, tidx, output_tile_idx, k_tile, stage, weight_policy,
-                    self.output_tile, self.k_tile, True,
+                    sA,
+                    weight,
+                    tidx,
+                    output_tile_idx,
+                    k_tile,
+                    stage,
+                    weight_policy,
+                    self.output_tile,
+                    self.k_tile,
+                    True,
                 )
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
@@ -243,7 +279,9 @@ class DrfWarpSplitKKernel:
             n_iters = self.token_tile // _MMA_SHAPE[1]
             a_offsets = tuple(
                 tuple(
-                    _a_fragment_offset(lane_idx, compute_warp, m_iter, phase, self.k_tile)
+                    _a_fragment_offset(
+                        lane_idx, compute_warp, m_iter, phase, self.k_tile
+                    )
                     for phase in range(k_phases)
                 )
                 for m_iter in range(m_iters)
@@ -251,7 +289,11 @@ class DrfWarpSplitKKernel:
             b_offsets = tuple(
                 tuple(
                     _b_pair_offset(
-                        lane_idx, compute_warp, n_iter, pair, self.token_tile,
+                        lane_idx,
+                        compute_warp,
+                        n_iter,
+                        pair,
+                        self.token_tile,
                         self.k_tile,
                     )
                     for pair in range(k_phases // 2)
@@ -345,7 +387,9 @@ class DrfWarpSplitKKernel:
                     total = total + cute.arch.shuffle_sync_bfly(total, 1)
                     total = total + cute.arch.shuffle_sync_bfly(total, 2)
                     if lane_idx % 4 == 0:
-                        sq[compute_warp * self.token_tile + lane_idx // 4 + 8 * n_iter] = total
+                        sq[
+                            compute_warp * self.token_tile + lane_idx // 4 + 8 * n_iter
+                        ] = total
             prims.barrier_cta_sync(1, thread_count=_COMPUTE_WARPS * 32)
 
         if warp_idx == self.compute_warp_base:  # noqa: SIM102
@@ -361,14 +405,22 @@ class DrfWarpSplitKKernel:
                     g = cutlass.Float32(0)
                     u = cutlass.Float32(0)
                     for peer in cutlass.range_constexpr(_COMPUTE_WARPS):
-                        g = g + partials[
-                            peer * partial_stride
-                            + _partial_offset(feature, token, self.token_tile)
-                        ]
-                        u = u + partials[
-                            peer * partial_stride
-                            + _partial_offset(feature + half, token, self.token_tile)
-                        ]
+                        g = (
+                            g
+                            + partials[
+                                peer * partial_stride
+                                + _partial_offset(feature, token, self.token_tile)
+                            ]
+                        )
+                        u = (
+                            u
+                            + partials[
+                                peer * partial_stride
+                                + _partial_offset(
+                                    feature + half, token, self.token_tile
+                                )
+                            ]
+                        )
                     if const_expr(self.norm):
                         tot = cutlass.Float32(0)
                         for peer in cutlass.range_constexpr(_COMPUTE_WARPS):
@@ -392,10 +444,13 @@ class DrfWarpSplitKKernel:
                     token = linear // self.output_tile
                     total = cutlass.Float32(0)
                     for peer in cutlass.range_constexpr(_COMPUTE_WARPS):
-                        total = total + partials[
-                            peer * partial_stride
-                            + _partial_offset(feature, token, self.token_tile)
-                        ]
+                        total = (
+                            total
+                            + partials[
+                                peer * partial_stride
+                                + _partial_offset(feature, token, self.token_tile)
+                            ]
+                        )
                     if const_expr(self.norm):
                         tot = cutlass.Float32(0)
                         for peer in cutlass.range_constexpr(_COMPUTE_WARPS):
@@ -414,13 +469,23 @@ class DrfWarpSplitKKernel:
 def _view(tensor, *, dynamic_m=False):
     view = from_dlpack(tensor.detach(), assumed_align=32)
     if dynamic_m:
-        view = view.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
+        view = view.mark_compact_shape_dynamic(
+            mode=0, stride_order=(0, 1), divisibility=1
+        )
     return view
 
 
 @functools.cache
-def compile_drf_gemm(device_index: int, n: int, k: int, tactic: WarpSplitKTactic,
-                     norm: bool, resid: bool, act: bool, eps: float):
+def compile_drf_gemm(
+    device_index: int,
+    n: int,
+    k: int,
+    tactic: WarpSplitKTactic,
+    norm: bool,
+    resid: bool,
+    act: bool,
+    eps: float,
+):
     check_tactic(tactic, n, k)
     if norm and k != 7168:
         raise ValueError("norm fold: rms_norm_rstd divides by 7168")
@@ -431,9 +496,17 @@ def compile_drf_gemm(device_index: int, n: int, k: int, tactic: WarpSplitKTactic
     with _torch.cuda.device(device_index):
         args = (
             _view(_torch.empty((n, k), device="cuda", dtype=dtype)),
-            _view(_torch.empty((_MAX_M, k), device="cuda", dtype=dtype), dynamic_m=True),
-            _view(_torch.empty((_MAX_M, n_out), device="cuda", dtype=dtype), dynamic_m=True),
-            _view(_torch.empty((_MAX_M, n_out), device="cuda", dtype=dtype), dynamic_m=True),
+            _view(
+                _torch.empty((_MAX_M, k), device="cuda", dtype=dtype), dynamic_m=True
+            ),
+            _view(
+                _torch.empty((_MAX_M, n_out), device="cuda", dtype=dtype),
+                dynamic_m=True,
+            ),
+            _view(
+                _torch.empty((_MAX_M, n_out), device="cuda", dtype=dtype),
+                dynamic_m=True,
+            ),
             _view(_torch.empty((65536,), device="cuda", dtype=_torch.float32)),
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
@@ -452,7 +525,9 @@ def silu_table(device):
     if table is None:
         bits = _torch.arange(65536, dtype=_torch.int32, device=device).to(_torch.int16)
         gate = bits.view(_torch.bfloat16).reshape(-1, 1)
-        x = _torch.cat([gate.reshape(1, -1), _torch.ones_like(gate).reshape(1, -1)], dim=1)
+        x = _torch.cat(
+            [gate.reshape(1, -1), _torch.ones_like(gate).reshape(1, -1)], dim=1
+        )
         out = _torch.empty((1, 65536), dtype=_torch.bfloat16, device=device)
         _torch.ops._C.silu_and_mul(out, x)
         table = out.reshape(-1).float().contiguous()
@@ -475,15 +550,22 @@ class DrfGemm:
     """`out = f(x @ weight^T)` for M <= 32 with the options above, one compiled
     engine per M (compiled on the first eager call of that M)."""
 
-    def __init__(self, weight, *, norm=False, resid=False, act=False, eps=1e-5,
-                 tactic_fn=None):
-        from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm.decode import warp_tactic
+    def __init__(
+        self, weight, *, norm=False, resid=False, act=False, eps=1e-5, tactic_fn=None
+    ):
+        from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm.decode import (
+            warp_tactic,
+        )
 
         self.n, self.k = weight.shape
         self.norm, self.resid, self.act, self.eps = norm, resid, act, float(eps)
         self.n_out = self.n // 2 if act else self.n
-        self.sms = _torch.cuda.get_device_properties(weight.device).multi_processor_count
-        self.tactic_fn = tactic_fn or (lambda m: warp_tactic(m, self.n, self.k, self.sms))
+        self.sms = _torch.cuda.get_device_properties(
+            weight.device
+        ).multi_processor_count
+        self.tactic_fn = tactic_fn or (
+            lambda m: warp_tactic(m, self.n, self.k, self.sms)
+        )
         self.weight = weight  # caller-prepared (permuted for act, folded for norm)
         self.codes: dict = {}
         self.table = silu_table(weight.device) if act else None
@@ -497,9 +579,19 @@ class DrfGemm:
         if m in self.codes or not 1 <= m <= _MAX_M:
             return
         t = self.tactic_fn(m)
-        self.codes[m] = (t, compile_drf_gemm(
-            self.weight.device.index, self.n, self.k, t, self.norm, self.resid,
-            self.act, self.eps))
+        self.codes[m] = (
+            t,
+            compile_drf_gemm(
+                self.weight.device.index,
+                self.n,
+                self.k,
+                t,
+                self.norm,
+                self.resid,
+                self.act,
+                self.eps,
+            ),
+        )
 
     def run(self, x, out, residual=None):
         m = x.shape[0]
@@ -509,8 +601,14 @@ class DrfGemm:
         stream = _cuda.CUstream(_torch.cuda.current_stream(x.device).cuda_stream)
         res = residual if residual is not None else out
         table = self.table if self.table is not None else self._table_dummy(x.device)
-        code(self.weight_view, _view(x, dynamic_m=True), _view(out, dynamic_m=True),
-             _view(res, dynamic_m=True), _view(table), stream)
+        code(
+            self.weight_view,
+            _view(x, dynamic_m=True),
+            _view(out, dynamic_m=True),
+            _view(res, dynamic_m=True),
+            _view(table),
+            stream,
+        )
         return out
 
     def _table_dummy(self, device):

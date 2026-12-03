@@ -99,20 +99,55 @@ def _fold_slice_kernel(
     tl.store(x_sf + sf_ids, sf_word)
 
 
-def quantize_slice(xk, x, x_sf, x_scales, slice_idx, static_x_scale, w2_global_scale, l2_alpha, a2_scales,
-                   l1_global_scale, l1_alpha_out):
+def quantize_slice(
+    xk,
+    x,
+    x_sf,
+    x_scales,
+    slice_idx,
+    static_x_scale,
+    w2_global_scale,
+    l2_alpha,
+    a2_scales,
+    l1_global_scale,
+    l1_alpha_out,
+):
     """Stage `xk` ([rows, hidden/8] BF16, this rank's slice of each group row) packed flat into x / x_sf (rows /
     8 full rows' bytes). `slice_idx` is not part of the address (each rank packs its own slice)."""
     rows, sl = xk.shape
-    assert xk.dtype == torch.bfloat16 and xk.stride(1) == 1 and sl % 64 == 0 and rows % FOLD_TP == 0
-    assert x.shape[1] * 2 == sl * FOLD_TP and x_sf.shape[1] * 64 == sl * FOLD_TP and x.shape[0] * FOLD_TP >= rows
+    assert (
+        xk.dtype == torch.bfloat16
+        and xk.stride(1) == 1
+        and sl % 64 == 0
+        and rows % FOLD_TP == 0
+    )
+    assert (
+        x.shape[1] * 2 == sl * FOLD_TP
+        and x_sf.shape[1] * 64 == sl * FOLD_TP
+        and x.shape[0] * FOLD_TP >= rows
+    )
     assert x.is_contiguous() and x_sf.is_contiguous()
     n = l2_alpha.numel()
     _fold_slice_kernel[(max(rows, 1), sl // 64)](
-        xk, x.view(torch.uint8), x_sf, x_scales, w2_global_scale, l2_alpha, a2_scales, l1_global_scale,
-        l1_alpha_out, xk.stride(0), rows, float(static_x_scale),
-        int(slice_idx), SLICE=sl, num_local_experts=n, BLOCK_E=triton.next_power_of_2(max(n, 1)),
-        HAS_A2=a2_scales is not None, num_warps=1)
+        xk,
+        x.view(torch.uint8),
+        x_sf,
+        x_scales,
+        w2_global_scale,
+        l2_alpha,
+        a2_scales,
+        l1_global_scale,
+        l1_alpha_out,
+        xk.stride(0),
+        rows,
+        float(static_x_scale),
+        int(slice_idx),
+        SLICE=sl,
+        num_local_experts=n,
+        BLOCK_E=triton.next_power_of_2(max(n, 1)),
+        HAS_A2=a2_scales is not None,
+        num_warps=1,
+    )
 
 
 def tp_groups_are_ep_blocks(symm_group, tp: int) -> bool:
@@ -129,8 +164,14 @@ def tp_groups_are_ep_blocks(symm_group, tp: int) -> bool:
     return pos[0] % tp == 0 and pos == list(range(pos[0], pos[0] + tp))
 
 
-def fold_forward(experts, xk: torch.Tensor, topk_weights=None, topk_ids=None, tp: int = FOLD_TP,
-                 want_sumsq: bool = False):
+def fold_forward(
+    experts,
+    xk: torch.Tensor,
+    topk_weights=None,
+    topk_ids=None,
+    tp: int = FOLD_TP,
+    want_sumsq: bool = False,
+):
     """Fold forward of a DeepGemmMegaMoEExperts layer (pre-dispatch M1, checkpoint scales).
 
     `xk`: [8 * chunk, hidden/8] BF16, this TP rank's latent column slice of every group row (TP rank p's rows at
@@ -146,41 +187,78 @@ def fold_forward(experts, xk: torch.Tensor, topk_weights=None, topk_ids=None, tp
     deep_gemm = _import_deep_gemm()
     rows, sl = xk.shape
     assert tp == FOLD_TP
-    assert rows % FOLD_TP == 0 and sl * FOLD_TP == experts.hidden_size and rows // FOLD_TP <= experts.max_num_tokens
-    assert experts.weight_format.uses_nvfp4_api and experts.ckpt_scales and not experts.has_fused_shared_experts
+    assert (
+        rows % FOLD_TP == 0
+        and sl * FOLD_TP == experts.hidden_size
+        and rows // FOLD_TP <= experts.max_num_tokens
+    )
+    assert (
+        experts.weight_format.uses_nvfp4_api
+        and experts.ckpt_scales
+        and not experts.has_fused_shared_experts
+    )
     pre_event = getattr(experts, "_k31_pre_event", None)
     experts._k31_pre_event = None
     # K31_PX=2: front() launched this launch's routing (pre stream) and staging (down projection stream)
     staged = getattr(experts, "_k31_px_split", False)
     experts._k31_px_split = False
     if pre_event is None:
-        assert topk_weights is not None and topk_ids is not None and topk_ids.shape[0] * FOLD_TP == rows, (
-            "a fold launch is pre-dispatched: pass this rank's top-k or call k31_predispatch(..., fold=True)")
+        assert (
+            topk_weights is not None
+            and topk_ids is not None
+            and topk_ids.shape[0] * FOLD_TP == rows
+        ), (
+            "a fold launch is pre-dispatched: pass this rank's top-k or call k31_predispatch(..., fold=True)"
+        )
         staged = _PX and experts.k31_px(topk_weights, topk_ids, xk)
         if not staged:
             experts.k31_predispatch(topk_weights, topk_ids, fold=True)
     symm_buffer = experts.get_symm_buffer()
     slice_idx = symm_buffer.group.rank() % FOLD_TP
     if not staged:
-        quantize_slice(xk, symm_buffer.x, symm_buffer.x_sf, symm_buffer.x_scales, slice_idx,
-                       experts.x_static_scale or 1.0, experts.w2_weight_scale_2, experts._l2_alpha,
-                       experts.w2_input_scale, experts.w13_weight_scale_2, experts._l1_alpha_ckpt)
+        quantize_slice(
+            xk,
+            symm_buffer.x,
+            symm_buffer.x_sf,
+            symm_buffer.x_scales,
+            slice_idx,
+            experts.x_static_scale or 1.0,
+            experts.w2_weight_scale_2,
+            experts._l2_alpha,
+            experts.w2_input_scale,
+            experts.w13_weight_scale_2,
+            experts._l1_alpha_ckpt,
+        )
     kwargs = dict(experts._kernel_kwargs)
-    kwargs.update(l1_alpha=experts._l1_alpha_ckpt, l2_alpha=experts._l2_alpha, l2_activation_scale=1.0,
-                  use_x_scales=False)
+    kwargs.update(
+        l1_alpha=experts._l1_alpha_ckpt,
+        l2_alpha=experts._l2_alpha,
+        l2_activation_scale=1.0,
+        use_x_scales=False,
+    )
     # The kernel's own-token count is the chunk (BLOCK_M and dispatch shapes as the stock launch); its fold combine
     # writes 8 * chunk rows of hidden/8 columns into the same bytes as a [chunk, hidden] output
-    y = torch.empty(rows // FOLD_TP, experts.hidden_size, device=xk.device, dtype=torch.bfloat16)
+    y = torch.empty(
+        rows // FOLD_TP, experts.hidden_size, device=xk.device, dtype=torch.bfloat16
+    )
     if pre_event is not None:
         torch.cuda.current_stream().wait_event(pre_event)
     getattr(deep_gemm, experts.weight_format.kernel)(
-        y, experts.l1_weights, experts.l2_weights, symm_buffer, fast_math=experts.fast_math, **kwargs)
+        y,
+        experts.l1_weights,
+        experts.l2_weights,
+        symm_buffer,
+        fast_math=experts.fast_math,
+        **kwargs,
+    )
     y = y.view(rows, sl)
     if not want_sumsq:
         return y
     from vllm.model_executor.layers.fused_moe import k31_predispatch
 
-    if want_sumsq == "tags" or not k31_predispatch.fold_sumsq_ok(symm_buffer, rows // FOLD_TP):
+    if want_sumsq == "tags" or not k31_predispatch.fold_sumsq_ok(
+        symm_buffer, rows // FOLD_TP
+    ):
         # "tags": the caller waits on the tagged words itself (experts.k31_fold_sumsq_tags()); no room for the
         # tagged words at this chunk (k31_fold_sumsq_ok False): the caller sums itself
         return y, None

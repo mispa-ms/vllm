@@ -863,7 +863,9 @@ NP1_N_MAMBA_STRIDE = 4
 NP1_N_SLOT_STRIDE = 5
 NP1_N_MAMBA_GID = 8  # + i: kv cache group of Mamba group i
 NP1_N_KDA = 16  # + 4k: Mamba group index, staged stride 0, stride 1, slots
-NP1_N_IDX = 40  # + 8k: group, out stride, columns, capacity, B, alpha, kernel bs, slots cap
+NP1_N_IDX = (
+    40  # + 8k: group, out stride, columns, capacity, B, alpha, kernel bs, slots cap
+)
 NP1_N_KT = 64  # + 5m: group, B, alpha, out stride, kernel columns
 NP1_N_LEN = 88
 NP1_MAX_REQS = 4
@@ -896,10 +898,16 @@ def np1_arena_layout(q: int, max_reqs: int = NP1_MAX_REQS) -> dict[str, int]:
 def _np1_req(r, idx0, idx1, idx2, idx3, idx4, idx5, idx6, idx7, NR: tl.constexpr):
     """Request slot of batch row `r` (NR = 4 or 8 slots passed as scalars)."""
     if NR == 4:
-        return tl.where(r == 0, idx0, tl.where(r == 1, idx1, tl.where(r == 2, idx2, idx3)))
+        return tl.where(
+            r == 0, idx0, tl.where(r == 1, idx1, tl.where(r == 2, idx2, idx3))
+        )
     else:
-        lo = tl.where(r == 0, idx0, tl.where(r == 1, idx1, tl.where(r == 2, idx2, idx3)))
-        hi = tl.where(r == 4, idx4, tl.where(r == 5, idx5, tl.where(r == 6, idx6, idx7)))
+        lo = tl.where(
+            r == 0, idx0, tl.where(r == 1, idx1, tl.where(r == 2, idx2, idx3))
+        )
+        hi = tl.where(
+            r == 4, idx4, tl.where(r == 5, idx5, tl.where(r == 6, idx6, idx7))
+        )
         return tl.where(r < 4, lo, hi)
 
 
@@ -1098,7 +1106,9 @@ def _np1_step_prep_kernel(
             req_o1 = _np1_req(o1, idx0, idx1, idx2, idx3, idx4, idx5, idx6, idx7, NR)
             ov = tl.load(nc_ptr + req_o1, mask=o1 < num_reqs, other=0)
             tl.store(
-                seq_lens + o1, tl.where(o1 < num_reqs, ov + Q, 0), mask=o1 < max_num_reqs
+                seq_lens + o1,
+                tl.where(o1 < num_reqs, ov + Q, 0),
+                mask=o1 < max_num_reqs,
             )
             if HAS_DCP:
                 dcp_out = tl.load(out_tab + 9).to(tl.pointer_type(tl.int32))
@@ -1109,7 +1119,9 @@ def _np1_step_prep_kernel(
                 rem = tl.minimum(rem, cp_interleave)
                 loc = rounds * cp_interleave + rem
                 tl.store(
-                    dcp_out + o1, tl.where(o1 < num_reqs, loc, 0), mask=o1 < max_num_reqs
+                    dcp_out + o1,
+                    tl.where(o1 < num_reqs, loc, 0),
+                    mask=o1 < max_num_reqs,
                 )
     elif pid == 1:
         # token values: positions, padding flags, expanded indices, logits
@@ -1257,7 +1269,9 @@ def _np1_step_prep_kernel(
             tl.store(glob + t, length, mask=tmask)
             base = length // cp_interleave // dcp_size * cp_interleave
             rem2 = length - base * dcp_size
-            rem2 = tl.minimum(tl.maximum(rem2 - dcp_rank * cp_interleave, 0), cp_interleave)
+            rem2 = tl.minimum(
+                tl.maximum(rem2 - dcp_rank * cp_interleave, 0), cp_interleave
+            )
             length = base + rem2
         tl.store(dsl + t, length, mask=tmask)
         tl.store(dlen + t, tl.full([BT], 1, tl.int32), mask=tmask)
@@ -1313,7 +1327,9 @@ def _np1_step_prep_kernel(
                         mask=oz_b1 < stride_b1,
                     )
             else:
-                req_b1 = _np1_req(row_b1, idx0, idx1, idx2, idx3, idx4, idx5, idx6, idx7, NR)
+                req_b1 = _np1_req(
+                    row_b1, idx0, idx1, idx2, idx3, idx4, idx5, idx6, idx7, NR
+                )
                 src_b1 = tl.load(src_bt_ptrs + g_b1).to(tl.pointer_type(tl.int32))
                 nb_b1 = tl.load(nb_ptr + g_b1 * nb_stride + req_b1)
                 src_row_b1 = src_b1 + req_b1 * stride_b1
@@ -1355,7 +1371,9 @@ def _np1_step_prep_kernel(
                 src_bt_ptrs, dst_bt_ptrs,
                 bt_strides, nb_ptr, nb_stride, mk_b3,
             )  # fmt: skip
-            tl.store(kt_b3 + row_b3.to(tl.int64) * ostride_b3 + o3_b3, v3_b3, mask=mk_b3)
+            tl.store(
+                kt_b3 + row_b3.to(tl.int64) * ostride_b3 + o3_b3, v3_b3, mask=mk_b3
+            )
         elif q3 < n_rows:
             # indexer: each token's copy of its request's (kernel) block-table
             # row, BLOCK columns per program
@@ -1377,7 +1395,9 @@ def _np1_step_prep_kernel(
                 src_bt_ptrs, dst_bt_ptrs,
                 bt_strides, nb_ptr, nb_stride, mk_b4,
             )  # fmt: skip
-            tl.store(ebt_b4 + tok_b4.to(tl.int64) * ostride_b4 + o4_b4, v4_b4, mask=mk_b4)
+            tl.store(
+                ebt_b4 + tok_b4.to(tl.int64) * ostride_b4 + o4_b4, v4_b4, mask=mk_b4
+            )
         elif q4 < NIB * NCH_IDX:
             # indexer: zero the per-token bounds past the step's tokens, and
             # PAD its slot mapping there
@@ -1389,15 +1409,21 @@ def _np1_step_prep_kernel(
             hi_b5 = tl.minimum((c_b5 + 1) * CHUNK, cap_b5)
             for i5_b5 in tl.range(lo_b5, hi_b5, BLOCK):
                 o5_b5 = i5_b5 + tl.arange(0, BLOCK)
-                tl.store(dsl_b5 + o5_b5, tl.zeros([BLOCK], tl.int32), mask=o5_b5 < hi_b5)
+                tl.store(
+                    dsl_b5 + o5_b5, tl.zeros([BLOCK], tl.int32), mask=o5_b5 < hi_b5
+                )
             if IDX_SLOTS:
                 scap_b5 = tl.load(int_tab + 47 + 8 * k_b5)
-                islots_b5 = tl.load(out_tab + 38 + 8 * k_b5).to(tl.pointer_type(tl.int64))
+                islots_b5 = tl.load(out_tab + 38 + 8 * k_b5).to(
+                    tl.pointer_type(tl.int64)
+                )
                 hi6_b5 = tl.minimum((c_b5 + 1) * CHUNK, scap_b5)
                 for i6_b5 in tl.range(lo_b5, hi6_b5, BLOCK):
                     o6_b5 = i6_b5 + tl.arange(0, BLOCK)
                     tl.store(
-                        islots_b5 + o6_b5, tl.full([BLOCK], -1, tl.int64), mask=o6_b5 < hi6_b5
+                        islots_b5 + o6_b5,
+                        tl.full([BLOCK], -1, tl.int64),
+                        mask=o6_b5 < hi6_b5,
                     )
 
 

@@ -47,8 +47,19 @@ _LOG2E = 1.4426950408889634
 
 @triton.jit
 def _norm_rope(
-    src_ptr, tok, col, ok, pos, w_ptr, cs_ptr, cs_stride, eps,
-    offs_d, D: tl.constexpr, HALF: tl.constexpr, src_stride,
+    src_ptr,
+    tok,
+    col,
+    ok,
+    pos,
+    w_ptr,
+    cs_ptr,
+    cs_stride,
+    eps,
+    offs_d,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    src_stride,
 ):
     """RMSNorm (weight w) then neox RoPE of the [rows, D] block at
     src[tok, col:col+D]; returns BF16. Float math, one rounding per op as the
@@ -81,18 +92,44 @@ def _norm_rope(
 
 @triton.jit
 def _drf_swa_attn_kernel(
-    qkv_ptr, qkv_stride,
-    pos_ptr, qw_ptr, kw_ptr, eps,
-    cs_ptr, cs_stride, max_pos,
-    kv_ptr, kv_sb, kv_sh, kv_st,
-    bt_ptr, bt_stride, sl_ptr, qsl_ptr, slot_ptr,
-    out_ptr, out_stride,
-    po_ptr, pml_ptr, cnt_ptr,
+    qkv_ptr,
+    qkv_stride,
+    pos_ptr,
+    qw_ptr,
+    kw_ptr,
+    eps,
+    cs_ptr,
+    cs_stride,
+    max_pos,
+    kv_ptr,
+    kv_sb,
+    kv_sh,
+    kv_st,
+    bt_ptr,
+    bt_stride,
+    sl_ptr,
+    qsl_ptr,
+    slot_ptr,
+    out_ptr,
+    out_stride,
+    po_ptr,
+    pml_ptr,
+    cnt_ptr,
     qk_scale_log2,
-    HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, N: tl.constexpr,
-    NP: tl.constexpr, HPC: tl.constexpr, M: tl.constexpr, PAGE: tl.constexpr,
-    WINDOW: tl.constexpr, BLOCK_N: tl.constexpr, TILES: tl.constexpr,
-    NSPLIT: tl.constexpr, USE_PDL: tl.constexpr, WRITE_CACHE: tl.constexpr,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    N: tl.constexpr,
+    NP: tl.constexpr,
+    HPC: tl.constexpr,
+    M: tl.constexpr,
+    PAGE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    TILES: tl.constexpr,
+    NSPLIT: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    WRITE_CACHE: tl.constexpr,
     EARLY_TRIGGER: tl.constexpr,
 ):
     s = tl.program_id(0)
@@ -127,7 +164,9 @@ def _drf_swa_attn_kernel(
     kok = kp < p_first
     blk = tl.load(bt_row + kp // PAGE, mask=kok, other=0)
     base = blk.to(tl.int64) * kv_sb + kv_head + (kp % PAGE).to(tl.int64) * kv_st
-    k_t = tl.load(kv_ptr + base[:, None] + offs_d[None, :], mask=kok[:, None], other=0.0)
+    k_t = tl.load(
+        kv_ptr + base[:, None] + offs_d[None, :], mask=kok[:, None], other=0.0
+    )
     v_t = tl.load(
         kv_ptr + base[:, None] + D + offs_d[None, :], mask=kok[:, None], other=0.0
     )
@@ -139,8 +178,19 @@ def _drf_swa_attn_kernel(
         _gdc_wait()
 
     q = _norm_rope(
-        qkv_ptr, tok, (h0 + row_h) * D, row_ok, pos, qw_ptr, cs_ptr, cs_stride, eps,
-        offs_d, D, HALF, qkv_stride,
+        qkv_ptr,
+        tok,
+        (h0 + row_h) * D,
+        row_ok,
+        pos,
+        qw_ptr,
+        cs_ptr,
+        cs_stride,
+        eps,
+        offs_d,
+        D,
+        HALF,
+        qkv_stride,
     )
     # FA aligns the query rows to the end of the keys: row i sits at p_first + i.
     lo_row = p_first + row_i - (WINDOW - 1)
@@ -158,7 +208,8 @@ def _drf_swa_attn_kernel(
                 kv_ptr + base[:, None] + offs_d[None, :], mask=kok[:, None], other=0.0
             )
             v_t = tl.load(
-                kv_ptr + base[:, None] + D + offs_d[None, :], mask=kok[:, None],
+                kv_ptr + base[:, None] + D + offs_d[None, :],
+                mask=kok[:, None],
                 other=0.0,
             )
         sc = tl.dot(q, tl.trans(k_t))
@@ -180,8 +231,19 @@ def _drf_swa_attn_kernel(
         kpos = tl.load(pos_ptr + ktok, mask=jok, other=0)
         kpos = tl.minimum(tl.maximum(kpos, 0), max_pos - 1)
         k_new = _norm_rope(
-            qkv_ptr, ktok, (HQ + kvh) * D, jok, kpos, kw_ptr, cs_ptr, cs_stride, eps,
-            offs_d, D, HALF, qkv_stride,
+            qkv_ptr,
+            ktok,
+            (HQ + kvh) * D,
+            jok,
+            kpos,
+            kw_ptr,
+            cs_ptr,
+            cs_stride,
+            eps,
+            offs_d,
+            D,
+            HALF,
+            qkv_stride,
         )
         vrow = ktok.to(tl.int64) * qkv_stride + (HQ + HKV + kvh) * D
         v_new = tl.load(
@@ -206,7 +268,8 @@ def _drf_swa_attn_kernel(
                     kv_ptr + wbase[:, None] + offs_d[None, :], k_new, mask=wok[:, None]
                 )
                 tl.store(
-                    kv_ptr + wbase[:, None] + D + offs_d[None, :], v_new,
+                    kv_ptr + wbase[:, None] + D + offs_d[None, :],
+                    v_new,
                     mask=wok[:, None],
                 )
 
@@ -222,7 +285,9 @@ def _drf_swa_attn_kernel(
         gbase = (grp * NSPLIT).to(tl.int64)
         m_g = tl.full([M], float("-inf"), tl.float32)
         for s2 in tl.static_range(NSPLIT):
-            ms = tl.load(pml_ptr + (gbase + s2) * (2 * M) + offs_m, cache_modifier=".cg")
+            ms = tl.load(
+                pml_ptr + (gbase + s2) * (2 * M) + offs_m, cache_modifier=".cg"
+            )
             m_g = tl.maximum(m_g, ms)
         m_gs = tl.where(m_g == float("-inf"), 0.0, m_g)
         o = tl.zeros([M, D], tl.float32)
@@ -241,7 +306,8 @@ def _drf_swa_attn_kernel(
         o = o / lsum[:, None]
         orow = tok.to(tl.int64) * out_stride + (h0 + row_h) * D
         tl.store(
-            out_ptr + orow[:, None] + offs_d[None, :], o.to(tl.bfloat16),
+            out_ptr + orow[:, None] + offs_d[None, :],
+            o.to(tl.bfloat16),
             mask=row_ok[:, None],
         )
         tl.store(cnt_ptr + grp, 0)
@@ -263,14 +329,32 @@ class DraftSwaAttention:
     MAX_M = 16
 
     def __init__(
-        self, num_heads: int, num_kv_heads: int, head_dim: int, window: int,
-        eps: float, scale: float, device, *, max_reqs: int = 1,
-        block_n: int = 256, tiles: int = 1, hpc: int | None = None,
-        use_pdl: bool = True, early_trigger: bool = True, write_cache: bool = True,
-        num_warps: int = 4, num_stages: int = 1,
+        self,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        window: int,
+        eps: float,
+        scale: float,
+        device,
+        *,
+        max_reqs: int = 1,
+        block_n: int = 256,
+        tiles: int = 1,
+        hpc: int | None = None,
+        use_pdl: bool = True,
+        early_trigger: bool = True,
+        write_cache: bool = True,
+        num_warps: int = 4,
+        num_stages: int = 1,
         shared: "DraftSwaAttention | None" = None,
     ) -> None:
-        self.hq, self.hkv, self.d, self.window = num_heads, num_kv_heads, head_dim, window
+        self.hq, self.hkv, self.d, self.window = (
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            window,
+        )
         self.eps, self.scale = float(eps), float(scale)
         self.block_n, self.tiles = block_n, tiles
         self.hpc = hpc
@@ -288,10 +372,12 @@ class DraftSwaAttention:
         else:
             groups = max_reqs * num_heads
             m = self.MAX_M
-            self.po = torch.empty(groups * self.nsplit * m * head_dim,
-                                  dtype=torch.float32, device=device)
-            self.pml = torch.empty(groups * self.nsplit * 2 * m, dtype=torch.float32,
-                                   device=device)
+            self.po = torch.empty(
+                groups * self.nsplit * m * head_dim, dtype=torch.float32, device=device
+            )
+            self.pml = torch.empty(
+                groups * self.nsplit * 2 * m, dtype=torch.float32, device=device
+            )
             self.cnt = torch.zeros(groups, dtype=torch.int32, device=device)
 
     def config(self, n: int):
@@ -310,9 +396,22 @@ class DraftSwaAttention:
         hpc, m, np_, _ = self.config(n)
         return m <= self.MAX_M and np_ <= 16 and 1 <= num_reqs <= self.max_reqs
 
-    def __call__(self, qkv, positions, q_w, k_w, cos_sin, kv_cache, block_table,
-                 seq_lens, query_start_loc, slot_mapping, out, num_reqs: int,
-                 n: int):
+    def __call__(
+        self,
+        qkv,
+        positions,
+        q_w,
+        k_w,
+        cos_sin,
+        kv_cache,
+        block_table,
+        seq_lens,
+        query_start_loc,
+        slot_mapping,
+        out,
+        num_reqs: int,
+        n: int,
+    ):
         hpc, m, np_, nsplit = self.config(n)
         assert self.supports(num_reqs, n)
         # kv_cache [num_blocks, num_kv_heads, page, 2 * head_dim]
@@ -320,15 +419,47 @@ class DraftSwaAttention:
         assert sd == 1 and kv_cache.shape[-1] == 2 * self.d
         grid = (nsplit, self.hq // hpc, num_reqs)
         _drf_swa_attn_kernel[grid](
-            qkv, qkv.stride(0), positions, q_w, k_w, self.eps, cos_sin,
-            cos_sin.stride(0), cos_sin.shape[0], kv_cache, sb, sh, st, block_table,
-            block_table.stride(0), seq_lens, query_start_loc, slot_mapping, out,
-            out.stride(0), self.po, self.pml, self.cnt, self.scale * _LOG2E,
-            HQ=self.hq, HKV=self.hkv, D=self.d, N=n, NP=np_, HPC=hpc, M=m,
-            PAGE=kv_cache.shape[2], WINDOW=self.window, BLOCK_N=self.block_n,
-            TILES=self.tiles, NSPLIT=nsplit, USE_PDL=self.use_pdl,
-            WRITE_CACHE=self.write_cache, EARLY_TRIGGER=self.early_trigger,
-            num_warps=self.num_warps, num_stages=self.num_stages,
+            qkv,
+            qkv.stride(0),
+            positions,
+            q_w,
+            k_w,
+            self.eps,
+            cos_sin,
+            cos_sin.stride(0),
+            cos_sin.shape[0],
+            kv_cache,
+            sb,
+            sh,
+            st,
+            block_table,
+            block_table.stride(0),
+            seq_lens,
+            query_start_loc,
+            slot_mapping,
+            out,
+            out.stride(0),
+            self.po,
+            self.pml,
+            self.cnt,
+            self.scale * _LOG2E,
+            HQ=self.hq,
+            HKV=self.hkv,
+            D=self.d,
+            N=n,
+            NP=np_,
+            HPC=hpc,
+            M=m,
+            PAGE=kv_cache.shape[2],
+            WINDOW=self.window,
+            BLOCK_N=self.block_n,
+            TILES=self.tiles,
+            NSPLIT=nsplit,
+            USE_PDL=self.use_pdl,
+            WRITE_CACHE=self.write_cache,
+            EARLY_TRIGGER=self.early_trigger,
+            num_warps=self.num_warps,
+            num_stages=self.num_stages,
             launch_pdl=self.use_pdl,
         )
         return out

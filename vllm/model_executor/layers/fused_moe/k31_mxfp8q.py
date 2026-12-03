@@ -10,6 +10,7 @@ that on its first call per width and falls back otherwise.
 The UE8M0 rounding helper follows FlashInfer's quantization_cute_dsl_utils.float_to_ue8m0_fast
 (FlashInfer, Apache-2.0).
 """
+
 import functools
 import os
 
@@ -164,8 +165,14 @@ def _module():
     old = os.environ.get("TORCH_CUDA_ARCH_LIST")
     os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"  # cvt.e4m3x2 needs sm_89+
     try:
-        return load_inline(name="k31_mxfp8q_v1", cpp_sources=_CPP, cuda_sources=_CUDA,
-                           functions=["k31_mxfp8_quant"], extra_cuda_cflags=["-O3"], verbose=False)
+        return load_inline(
+            name="k31_mxfp8q_v1",
+            cpp_sources=_CPP,
+            cuda_sources=_CUDA,
+            functions=["k31_mxfp8_quant"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
     finally:
         if old is None:
             os.environ.pop("TORCH_CUDA_ARCH_LIST", None)

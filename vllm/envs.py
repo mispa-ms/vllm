@@ -1803,9 +1803,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens) when it is not 5. The per-batch policy tables are indexed by
     # multiples of 5 rows; rows that only q-token steps have take the entry of
     # the nearest multiple of 5. 0 (default): no remapped rows.
-    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(
-        os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")
-    ),
+    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")),
     # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
     # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection
     # in one SM100 GEMM launch (bitwise equal to the stock cuBLAS GEMMs +

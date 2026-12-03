@@ -54,6 +54,8 @@ class MxProjection:
 
     def engine(self, rows):
         return "mxfp8"
+
+
 from ..cutedsl.kda.prepared import PreparedKda
 from .providers import (
     Attention,
@@ -274,8 +276,11 @@ def _side_stream():
     import torch
 
     if not _SIDE:
-        _SIDE.append(torch.cuda.Stream(priority=int(_SIDE_PRIO)) if _SIDE_PRIO is not None
-                     else torch.cuda.Stream())
+        _SIDE.append(
+            torch.cuda.Stream(priority=int(_SIDE_PRIO))
+            if _SIDE_PRIO is not None
+            else torch.cuda.Stream()
+        )
     return _SIDE[0]
 
 
@@ -298,7 +303,13 @@ def _unswizzle_mxfp8_scale(flat, n, kc):
     kp = (kc + 3) // 4 * 4
     r = torch.arange(n, device=flat.device).view(-1, 1)
     c = torch.arange(kc, device=flat.device).view(1, -1)
-    off = (c % 4) + (c // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (r // 128) * (128 * kp)
+    off = (
+        (c % 4)
+        + (c // 4) * 512
+        + (r % 32) * 16
+        + ((r % 128) // 32) * 4
+        + (r // 128) * (128 * kp)
+    )
     return flat.reshape(-1)[off.reshape(-1)].view(n, kc)
 
 
@@ -322,7 +333,9 @@ class MxShard:
         w = linear.weight
         w_nk = w if tuple(w.shape) == (n, k) else w.t()
         assert tuple(w_nk.shape) == (n, k) and w_nk.dtype == torch.float8_e4m3fn
-        s2d = _unswizzle_mxfp8_scale(linear.weight_scale.data.view(torch.uint8), n, k // 32)
+        s2d = _unswizzle_mxfp8_scale(
+            linear.weight_scale.data.view(torch.uint8), n, k // 32
+        )
         if rows is not None:
             w_nk, s2d = w_nk[rows], s2d[rows]
         if cols is not None:
@@ -334,7 +347,9 @@ class MxShard:
         layer.weight_scale = nn.Parameter(s2d.contiguous(), requires_grad=False)
         layer.params_dtype = linear.params_dtype
         self.n, self.k = layer.weight.shape
-        self.kernel = type(kernel)(Mxfp8LinearLayerConfig(weight_shape=(self.n, self.k)))
+        self.kernel = type(kernel)(
+            Mxfp8LinearLayerConfig(weight_shape=(self.n, self.k))
+        )
         self.kernel.process_weights_after_loading(layer)
         self.layer = layer
 
@@ -371,7 +386,9 @@ class TpSharedMoe:
             part = inter // tp
             lo, hi = rank * part, (rank + 1) * part
             dev = se.gate_up_proj.weight.device
-            rows = torch.cat([torch.arange(lo, hi), torch.arange(inter + lo, inter + hi)]).to(dev)
+            rows = torch.cat(
+                [torch.arange(lo, hi), torch.arange(inter + lo, inter + hi)]
+            ).to(dev)
             self.mx_gate_up = MxShard(se.gate_up_proj, rows=rows)
             self.mx_down = MxShard(se.down_proj, cols=slice(lo, hi))
             self.gate = self.up = self.down = None
@@ -562,7 +579,9 @@ class TpSharedMoe:
         down = None
         if _DSTREAM:
             routed = self._routed(xs, x)
-        logits = torch.empty(s, moe.gate.weight.shape[0], device=xs.device, dtype=torch.float32)
+        logits = torch.empty(
+            s, moe.gate.weight.shape[0], device=xs.device, dtype=torch.float32
+        )
         self.sk_router.run(xs, logits)
         if _DSTREAM:
             # The down projection needs only xs: overlap it with top-k and pre-dispatch.
@@ -590,7 +609,9 @@ class TpSharedMoe:
                 if x is None:
                     moe.experts.k31_predispatch(weights, ids)
                 else:
-                    split = _PXS and moe.experts.k31_px_split_route(weights, ids, x.shape[0], self.fold.part)
+                    split = _PXS and moe.experts.k31_px_split_route(
+                        weights, ids, x.shape[0], self.fold.part
+                    )
                     if not split:
                         moe.experts.k31_predispatch(weights, ids, fold=True)
                 ev_p.record(pre)
@@ -607,7 +628,12 @@ class TpSharedMoe:
             if split:
                 moe.experts.k31_px_split_stage(routed)
             return routed, weights, ids
-        routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
+        routed = torch.empty(
+            s,
+            moe.routed_expert_down_proj.weight.shape[0],
+            device=xs.device,
+            dtype=xs.dtype,
+        )
         self.sk_down.run(xs, routed)
         return routed, weights, ids
 
@@ -677,9 +703,11 @@ def run_moe(layer, x, tpmoe, padded=None):
             new = shared.run(x).float()
             err = ((new - ref).norm() / ref.norm().clamp_min(1e-30)).item()
             peak = (new - ref).abs().max().item()
-            print(f"K31_HYB_TPMOE check layer {layer.layer_idx} rows {x.shape[0]} "
-                  f"rel {err:.3e} maxabs {peak:.3e} refmax {ref.abs().max().item():.3e}",
-                  flush=True)
+            print(
+                f"K31_HYB_TPMOE check layer {layer.layer_idx} rows {x.shape[0]} "
+                f"rel {err:.3e} maxabs {peak:.3e} refmax {ref.abs().max().item():.3e}",
+                flush=True,
+            )
             return new.to(x.dtype)
     if padded is not None and x.data_ptr() == padded.data_ptr():
         return shared.run(x, padded)
@@ -746,20 +774,30 @@ class HybridStep:
                     and mlp.routed_output_transform is not None
                     and output_rows(se.gate_up_proj) % (2 * runtime.tp) == 0
                     and (
-                        (se.gate_up_proj.weight.dtype == torch.bfloat16
-                         and se.down_proj.weight.dtype == torch.bfloat16)
-                        or (os.environ.get("VLLM_K31_HYB_TPMOE_MX", "1") == "1"
-                            and mxfp8_linear(se.gate_up_proj) and mxfp8_linear(se.down_proj)
-                            and (output_rows(se.gate_up_proj) // 2 // runtime.tp) % 32 == 0)
+                        (
+                            se.gate_up_proj.weight.dtype == torch.bfloat16
+                            and se.down_proj.weight.dtype == torch.bfloat16
+                        )
+                        or (
+                            os.environ.get("VLLM_K31_HYB_TPMOE_MX", "1") == "1"
+                            and mxfp8_linear(se.gate_up_proj)
+                            and mxfp8_linear(se.down_proj)
+                            and (output_rows(se.gate_up_proj) // 2 // runtime.tp) % 32
+                            == 0
+                        )
                     )
                 ):
                     shards = {-(-m // runtime.tp) for m in runtime.wide}
-                    self.tpmoe[layer.layer_idx] = TpSharedMoe(mlp, runtime.tp, rank, shards)
-            print(f"K31_HYB_TPMOE on: {len(self.tpmoe)} MoE layers, tp {runtime.tp} "
-                  f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}, "
-                  f"sk {sum(t.sk_down is not None for t in self.tpmoe.values())}, "
-                  f"m1 {sum(t.m1 for t in self.tpmoe.values())}, side prio {_SIDE_PRIO}",
-                  flush=True)
+                    self.tpmoe[layer.layer_idx] = TpSharedMoe(
+                        mlp, runtime.tp, rank, shards
+                    )
+            print(
+                f"K31_HYB_TPMOE on: {len(self.tpmoe)} MoE layers, tp {runtime.tp} "
+                f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}, "
+                f"sk {sum(t.sk_down is not None for t in self.tpmoe.values())}, "
+                f"m1 {sum(t.m1 for t in self.tpmoe.values())}, side prio {_SIDE_PRIO}",
+                flush=True,
+            )
         for layer in decoders:
             kind = attention_kind(layer.self_attn)
             if (

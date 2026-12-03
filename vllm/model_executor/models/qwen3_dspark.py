@@ -462,8 +462,11 @@ def _s31_init(model: "Qwen3DSparkForCausalLM", prefix: str) -> None:
         model._s31_fc = True
     if model._s31_mk:
         model.sample_sequential = types.MethodType(_s31_sample_sequential, model)
-    if model._s31_fc or model._s31_mk or backbone._s31_dg or (
-        backbone._s31_ar_key is not None
+    if (
+        model._s31_fc
+        or model._s31_mk
+        or backbone._s31_dg
+        or (backbone._s31_ar_key is not None)
     ):
         logger.info(
             "sol31 DSpark draft fast paths: fc column-parallel %s, fused Markov %s, "
@@ -759,13 +762,21 @@ def _drf_backbone_init(backbone: "Qwen3DSparkModel") -> None:
     max_reqs = int(getattr(cfg.scheduler_config, "max_num_seqs", 1) or 1)
     for attn in attns:
         attn._drf_key = len(_DRF_ATTN)
-        _DRF_ATTN.append({"attn": attn, "launcher": None, "max_reqs": max_reqs,
-                          "stock": 0, "fused": 0})
+        _DRF_ATTN.append(
+            {
+                "attn": attn,
+                "launcher": None,
+                "max_reqs": max_reqs,
+                "stock": 0,
+                "fused": 0,
+            }
+        )
         attn.forward = types.MethodType(_drf_attn_forward, attn)
     backbone._drf_attn = True
     logger.info(
         "drf DSpark draft attention: one launch per layer (%d layers, max %d requests)",
-        len(attns), max_reqs,
+        len(attns),
+        max_reqs,
     )
 
 
@@ -787,8 +798,13 @@ def _drf_after_loading(model: "Qwen3DSparkForCausalLM") -> None:
         if state["launcher"] is not None:
             continue
         launcher = DraftSwaAttention(
-            attn.num_heads, attn.num_kv_heads, attn.head_dim, attn.sliding_window,
-            attn.q_norm.variance_epsilon, attn.scaling, attn.qkv_proj.weight.device,
+            attn.num_heads,
+            attn.num_kv_heads,
+            attn.head_dim,
+            attn.sliding_window,
+            attn.q_norm.variance_epsilon,
+            attn.scaling,
+            attn.qkv_proj.weight.device,
             max_reqs=state["max_reqs"],
             block_n=int(os.environ.get("K31_DRF_ATTN_BLOCK", "256")),
             tiles=int(os.environ.get("K31_DRF_ATTN_TILES", "1")),
@@ -821,7 +837,9 @@ def _drf_attn_stock(attn, qkv, positions):
     return attn.attn(q, k, v)
 
 
-def _drf_attn_impl(qkv: torch.Tensor, positions: torch.Tensor, key: int) -> torch.Tensor:
+def _drf_attn_impl(
+    qkv: torch.Tensor, positions: torch.Tensor, key: int
+) -> torch.Tensor:
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
     state = _DRF_ATTN[key]
@@ -857,25 +875,43 @@ def _drf_attn_impl(qkv: torch.Tensor, positions: torch.Tensor, key: int) -> torc
     if not ok:
         state["stock"] += 1
         if state["stock"] in (1, 1000) and key == 0:
-            logger.info("drf DSpark draft attention: stock path (%d calls)", state["stock"])
+            logger.info(
+                "drf DSpark draft attention: stock path (%d calls)", state["stock"]
+            )
         return _drf_attn_stock(attn, qkv, positions)
     state["fused"] += 1
     if state["fused"] in (1, 1000, 100000) and key == 0:
         logger.info(
             "drf DSpark draft attention: fused launch (%d calls, %d requests x %d rows, "
-            "page %d)", state["fused"], num_reqs, n, kv_cache.shape[2],
+            "page %d)",
+            state["fused"],
+            num_reqs,
+            n,
+            kv_cache.shape[2],
         )
     out = torch.empty(num_tokens, attn.q_size, dtype=qkv.dtype, device=qkv.device)
     cos_sin = attn.rotary_emb._match_cos_sin_cache_dtype(qkv)
     launcher(
-        qkv, positions, attn.q_norm.weight, attn.k_norm.weight, cos_sin, kv_cache,
-        md.block_table, md.seq_lens, md.query_start_loc, slot_mapping, out,
-        num_reqs, n,
+        qkv,
+        positions,
+        attn.q_norm.weight,
+        attn.k_norm.weight,
+        cos_sin,
+        kv_cache,
+        md.block_table,
+        md.seq_lens,
+        md.query_start_loc,
+        slot_mapping,
+        out,
+        num_reqs,
+        n,
     )
     return out
 
 
-def _drf_attn_fake(qkv: torch.Tensor, positions: torch.Tensor, key: int) -> torch.Tensor:
+def _drf_attn_fake(
+    qkv: torch.Tensor, positions: torch.Tensor, key: int
+) -> torch.Tensor:
     attn = _DRF_ATTN[key]["attn"]
     return qkv.new_empty((qkv.shape[0], attn.q_size))
 
@@ -909,32 +945,48 @@ def _drf_tactic(n, k, tile):
         WarpSplitKTactic,
     )
 
-    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
 
     def tactic(m):
         t = warp_tactic(m, n, k, sms)
-        return WarpSplitKTactic(tile, t.token_tile, t.k_tile, t.stages, t.b_loader_warps)
+        return WarpSplitKTactic(
+            tile, t.token_tile, t.k_tile, t.stages, t.b_loader_warps
+        )
 
     return tactic
 
 
-def _drf_register_gemm(weight, *, norm=False, resid=False, act=False, eps=1e-5,
-                       tactic_fn=None, tile=16) -> int:
+def _drf_register_gemm(
+    weight, *, norm=False, resid=False, act=False, eps=1e-5, tactic_fn=None, tile=16
+) -> int:
     from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.drf_gemm import DrfGemm
 
     engine = None
     try:
-        engine = DrfGemm(weight, norm=norm, resid=resid, act=act, eps=eps,
-                         tactic_fn=tactic_fn)
+        engine = DrfGemm(
+            weight, norm=norm, resid=resid, act=act, eps=eps, tactic_fn=tactic_fn
+        )
     except Exception as exc:  # pragma: no cover - capability fallback
-        logger.warning("drf DSpark draft GEMM %s on torch fallback: %s",
-                       tuple(weight.shape), exc)
+        logger.warning(
+            "drf DSpark draft GEMM %s on torch fallback: %s", tuple(weight.shape), exc
+        )
     n = weight.shape[0]
-    _DRF_GEMMS.append({
-        "engine": engine, "weight": weight, "norm": norm, "resid": resid,
-        "act": act, "eps": float(eps), "n_out": n // 2 if act else n, "tile": tile,
-        "kernel": 0, "fallback": 0,
-    })
+    _DRF_GEMMS.append(
+        {
+            "engine": engine,
+            "weight": weight,
+            "norm": norm,
+            "resid": resid,
+            "act": act,
+            "eps": float(eps),
+            "n_out": n // 2 if act else n,
+            "tile": tile,
+            "kernel": 0,
+            "fallback": 0,
+        }
+    )
     return len(_DRF_GEMMS) - 1
 
 
@@ -972,8 +1024,14 @@ def _drf_gemm_impl(
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and x.data_ptr() % 32 == 0
-        and (not st["resid"] or (residual is not None and residual.is_contiguous()
-                                 and residual.data_ptr() % 32 == 0))
+        and (
+            not st["resid"]
+            or (
+                residual is not None
+                and residual.is_contiguous()
+                and residual.data_ptr() % 32 == 0
+            )
+        )
     ):
         out = torch.empty(m, st["n_out"], dtype=x.dtype, device=x.device)
         engine.run(x, out, residual if st["resid"] else None)
@@ -981,8 +1039,12 @@ def _drf_gemm_impl(
         return out
     st["fallback"] += 1
     if st["fallback"] in (1, 1000):
-        logger.info("drf DSpark draft GEMM %d: torch fallback (%d rows, %d calls)",
-                    key, m, st["fallback"])
+        logger.info(
+            "drf DSpark draft GEMM %d: torch fallback (%d rows, %d calls)",
+            key,
+            m,
+            st["fallback"],
+        )
     return _drf_gemm_fallback(st, x, residual)
 
 
@@ -1029,7 +1091,9 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
         w = getattr(linear, "weight", None)
         return (
             isinstance(inner, UnquantizedLinearMethod)
-            and w is not None and w.dtype == torch.bfloat16 and w.dim() == 2
+            and w is not None
+            and w.dtype == torch.bfloat16
+            and w.dim() == 2
             and getattr(linear, "bias", None) is None
         )
 
@@ -1038,16 +1102,24 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
     tile = int(os.environ.get("K31_DRF_ACT_TILE", "16" if tp >= 16 else "32"))
     rank0 = get_tensor_model_parallel_rank() == 0
     ok_act = all(
-        plain(layer.mlp.gate_up_proj) and plain(layer.mlp.down_proj)
+        plain(layer.mlp.gate_up_proj)
+        and plain(layer.mlp.down_proj)
         and type(layer.mlp.act_fn).__name__ == "SiluAndMul"
         and layer.mlp.gate_up_proj.weight.shape[0] % (2 * tile) == 0
         for layer in layers
     )
     ok_norm = (
-        want_norm and ok_act and tp > 1 and backbone._s31_ar_key is None
+        want_norm
+        and ok_act
+        and tp > 1
+        and backbone._s31_ar_key is None
         and getattr(backbone, "_fused_kv_weight", None) is not None
-        and all(plain(layer.self_attn.qkv_proj) and plain(layer.self_attn.o_proj)
-                and layer.input_layernorm.weight.shape[0] == 7168 for layer in layers)
+        and all(
+            plain(layer.self_attn.qkv_proj)
+            and plain(layer.self_attn.o_proj)
+            and layer.input_layernorm.weight.shape[0] == 7168
+            for layer in layers
+        )
     )
     if not ok_act:
         logger.info("drf DSpark draft GEMMs: layers not eligible, stock path")
@@ -1066,7 +1138,11 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
 
             w.copy_(permute_gate_up(w, tile))
         mlp._drf_gu_key = _drf_register_gemm(
-            w, norm=ok_norm, act=True, eps=eps, tactic_fn=_drf_tactic(*w.shape, tile),
+            w,
+            norm=ok_norm,
+            act=True,
+            eps=eps,
+            tactic_fn=_drf_tactic(*w.shape, tile),
             tile=tile,
         )
         mlp.forward = types.MethodType(_drf_mlp_forward, mlp)
@@ -1076,7 +1152,9 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
             with torch.no_grad():
                 wq.mul_(layer.input_layernorm.weight.to(wq.dtype)[None, :])
             attn._drf_qkv_key = _drf_register_gemm(
-                wq, norm=True, eps=layer.input_layernorm.variance_epsilon,
+                wq,
+                norm=True,
+                eps=layer.input_layernorm.variance_epsilon,
                 tactic_fn=_drf_tactic(*wq.shape, 16),
             )
             attn._drf_o_key = _drf_register_gemm(attn.o_proj.weight, resid=rank0)
@@ -1084,7 +1162,12 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
     backbone._drf_norm = ok_norm
     logger.info(
         "drf DSpark draft GEMMs: SiLU-mul in gate_up %s (tile %d), RMSNorm folded %s "
-        "(TP %d, rank0 residual %s)", True, tile, ok_norm, tp, rank0,
+        "(TP %d, rank0 residual %s)",
+        True,
+        tile,
+        ok_norm,
+        tp,
+        rank0,
     )
 
 

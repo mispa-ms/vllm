@@ -395,7 +395,12 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
                     )
                 )
             mapping.append(
-                ("experts.w2_input_scale", f"experts.{expert_id}.w2.input_scale", expert_id, "w2")
+                (
+                    "experts.w2_input_scale",
+                    f"experts.{expert_id}.w2.input_scale",
+                    expert_id,
+                    "w2",
+                )
             )
             if ckpt_scales:
                 # Checkpoint scales: the static dispatch scale comes from w1/w3 `input_scale`.
@@ -411,7 +416,9 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
     return mapping
 
 
-def _mega_moe_experts_nvfp4(quant_config: QuantizationConfig | None, prefix: str) -> bool:
+def _mega_moe_experts_nvfp4(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> bool:
     """Whether the routed experts at `prefix` run on the NVFP4 MegaMoE: the checkpoint's quant config
     lists them as NVFP4 (ModelOpt mixed precision). K31_NVFP4_MEGAMOE=1 / =0 overrides it."""
     env = os.environ.get("K31_NVFP4_MEGAMOE")
@@ -423,7 +430,9 @@ def _mega_moe_experts_nvfp4(quant_config: QuantizationConfig | None, prefix: str
 
 def kimi_k3_mega_moe_load_flags(model: nn.Module) -> tuple[bool, bool]:
     """(NVFP4 routed experts, checkpoint input scales) of the model's MegaMoE layers."""
-    experts = [m.experts for m in model.modules() if isinstance(m, KimiMoE) and m.use_mega_moe]
+    experts = [
+        m.experts for m in model.modules() if isinstance(m, KimiMoE) and m.use_mega_moe
+    ]
     return (
         any(e.weight_format.uses_nvfp4_api for e in experts),
         any(e.ckpt_scales for e in experts),
@@ -1636,8 +1645,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             # With EPLB on these layers (eplb_fi), physical replicas load their
             # logical expert's weights.
             fi_moe = next(
-                (m for m in self.modules()
-                 if isinstance(m, KimiMoE) and getattr(m, "eplb_fi", False)),
+                (
+                    m
+                    for m in self.modules()
+                    if isinstance(m, KimiMoE) and getattr(m, "eplb_fi", False)
+                ),
                 None,
             )
             expert_params_mapping = fused_moe_make_expert_params_mapping(
@@ -1671,7 +1683,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 mega_nvfp4
                 and not mega_ckpt_scales
                 and ".experts." in name
-                and (name.endswith(".w1.input_scale") or name.endswith(".w3.input_scale"))
+                and (
+                    name.endswith(".w1.input_scale") or name.endswith(".w3.input_scale")
+                )
             ):
                 continue  # not used by the NVFP4 MegaMoE (per-token dispatch scales)
             if experts_unpacked and name.endswith(".weight_packed"):

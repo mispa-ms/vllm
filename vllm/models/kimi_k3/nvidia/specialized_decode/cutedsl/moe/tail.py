@@ -678,7 +678,9 @@ class WaveMoeTail(MoeTail):
             if cutlass.const_expr(self.late):  # x * gamma; the RMS scales the lines
                 for g in cutlass.range_constexpr(n):
                     if lat:
-                        self.scale_words(xwords[g], gx, Float32(1.0), outs[g], warp, lane)
+                        self.scale_words(
+                            xwords[g], gx, Float32(1.0), outs[g], warp, lane
+                        )
                     else:  # K columns 224..255 of the x tiles
                         dst = self.x_chunk(outs[g], warp, lane)
                         store_shared_words(dst, (Uint32(0),) * 4)
@@ -1540,7 +1542,9 @@ class WaveMoeTailLate(WaveMoeTailExact):
             elif cutlass.const_expr(late == "s"):
                 base = weight.iterator + (tile0 + 8 * warp) * 3584 + 224 * q + 8 * lane
                 for i in cutlass.range_constexpr(8):
-                    ww = load_words(base + i * 3584, count=4, evict_first=True, mutable=True)
+                    ww = load_words(
+                        base + i * 3584, count=4, evict_first=True, mutable=True
+                    )
                     for k in cutlass.range_constexpr(4):
                         wf[8 * i + 2 * k] = bf16(ww[k])
                         wf[8 * i + 2 * k + 1] = bf16(ww[k], True)
@@ -1553,7 +1557,10 @@ class WaveMoeTailLate(WaveMoeTailExact):
             base = weight.iterator + (tile0 + 16 * (warp % 4) + gq) * 3584 + 224 * q
             base += 8 * tq
             fetch = lambda p: load_words(p, count=4, evict_first=True, mutable=True)
-            a = [[fetch(base + h * 8 * 3584 + 32 * k) for h in range(2)] for k in range(7)]
+            a = [
+                [fetch(base + h * 8 * 3584 + 32 * k) for h in range(2)]
+                for k in range(7)
+            ]
         # Lanes 0..27 of warp t poll token t's slice q; lanes 28..31 of the owner's
         # warp 0 its RS rows (as WaveMoeTailExact).
         xw = cute.make_rmem_tensor(4, Uint32)
@@ -1616,7 +1623,7 @@ class WaveMoeTailLate(WaveMoeTailExact):
 
     @cute.jit
     def slice_partials(self, wf, xs, cells, bar, ids):
-        """"s": the warp's 8 rows x the CTA's slice, lane chains of its 8 columns,
+        """ "s": the warp's 8 rows x the CTA's slice, lane chains of its 8 columns,
         reduced in two 4-row halves and pushed to each token's owner (CTA 2 t +
         warp // 4) as 4-row vectors at slice q."""
         lane, warp, q = ids
@@ -1648,7 +1655,7 @@ class WaveMoeTailLate(WaveMoeTailExact):
 
     @cute.jit
     def mma_partials(self, a, xs, stage, cells, bar, ids):
-        """"m": warp w (< 4) runs rows 16 w .. 16 w + 15 of the cluster tile over the
+        """ "m": warp w (< 4) runs rows 16 w .. 16 w + 15 of the cluster tile over the
         CTA's slice as two seven-step mma.sync chains (x [8 tokens, 224] as the B
         operand), stages [w, token, row] and pushes 4-row vectors to each token's
         owner (CTA 2 t + w // 2) at slice q."""

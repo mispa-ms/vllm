@@ -388,7 +388,9 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
                 a2 = tl.load(a2_scales + experts, mask=expert_mask, other=1.0)
                 tl.store(l2_alpha + experts, alpha * a2, mask=expert_mask)
             else:
-                tl.store(l2_alpha + experts, alpha * l2_activation_scale, mask=expert_mask)
+                tl.store(
+                    l2_alpha + experts, alpha * l2_activation_scale, mask=expert_mask
+                )
             if l1_alpha_out is not None:
                 # L1 alphas with the static input scale folded in
                 g1 = tl.load(l1_global_scale + experts, mask=expert_mask)
@@ -804,7 +806,9 @@ def prepare_megamoe_nvfp4_inputs(
         raise ValueError("l1_alpha_out has the wrong size.")
     static_x = static_x_scale is not None
     if static_x and not (static_x_scale > 0 and static_x_scale < float("inf")):
-        raise ValueError(f"static_x_scale must be finite and positive: {static_x_scale}")
+        raise ValueError(
+            f"static_x_scale must be finite and positive: {static_x_scale}"
+        )
     if a2_scales is not None and (not static_x or x_scales.numel() < num_local_experts):
         raise ValueError(
             "a2_scales needs static_x_scale and the whole x-scales buffer "

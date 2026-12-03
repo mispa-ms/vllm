@@ -350,7 +350,9 @@ class MoeTailWeights:
                 kw.update(late16=DR16_MODE)
                 logger.info_once(
                     "K31_DR16 MoE tail TP%d B%d: late-scaled up projection (mode %s)",
-                    tp, b, DR16_MODE,
+                    tp,
+                    b,
+                    DR16_MODE,
                 )
             if mode != "front" and tp == 8:  # T8T: only TP8 published tails
                 direct8 = direct(tp, b, twoshot)

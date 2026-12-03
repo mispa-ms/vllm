@@ -327,9 +327,11 @@ class KdaFlushF32:
                 conv_part = tid + THREADS * i
                 conv_safe = conv_part % (3 * K)
                 conv_channel = (conv_safe // K) * dim + head * K + conv_safe % K
-                conv_row = conv_base + (
-                    source * conv_block + Int64(conv_channel) * conv_dim
-                ) * conv_bytes
+                conv_row = (
+                    conv_base
+                    + (source * conv_block + Int64(conv_channel) * conv_dim)
+                    * conv_bytes
+                )
                 conv_rows.append(conv_row)
                 if conv_part < 3 * K:
                     for h in cutlass.range_constexpr(H):
@@ -337,7 +339,9 @@ class KdaFlushF32:
                         conv_ptr = cute.make_ptr(
                             self.conv_dtype, conv_at, cute.AddressSpace.gmem
                         )
-                        conv_taps[i, h] = cute.make_tensor(conv_ptr, cute.make_layout(1))[0]
+                        conv_taps[i, h] = cute.make_tensor(
+                            conv_ptr, cute.make_layout(1)
+                        )[0]
 
             corr_ptr = cute.make_ptr(
                 Float32, corr_addrs[layer], cute.AddressSpace.gmem, assumed_align=16
@@ -428,7 +432,9 @@ class KdaFlushF32:
 
 
 @cache
-def _flush_compiled(heads: int, window: int, history: int, arch: str, param_dtype, conv_dtype):
+def _flush_compiled(
+    heads: int, window: int, history: int, arch: str, param_dtype, conv_dtype
+):
     from cutlass.cute.runtime import make_fake_stream
 
     i32, i64 = torch.int32, torch.int64

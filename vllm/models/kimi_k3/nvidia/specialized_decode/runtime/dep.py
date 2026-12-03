@@ -298,22 +298,41 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _situ_mxfp8_kernel(gu_ptr, q_ptr, s_ptr, M, D: tl.constexpr, padded_sf_cols,
-                       inv_e4m3_max, beta: tl.constexpr, linear_beta: tl.constexpr,
-                       GROUPS: tl.constexpr):
+def _situ_mxfp8_kernel(
+    gu_ptr,
+    q_ptr,
+    s_ptr,
+    M,
+    D: tl.constexpr,
+    padded_sf_cols,
+    inv_e4m3_max,
+    beta: tl.constexpr,
+    linear_beta: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
     row = tl.program_id(0)
     gblk = tl.program_id(1)
     sf_col = gblk * GROUPS + tl.arange(0, GROUPS)
-    sf_off = (sf_col % 4) + (sf_col // 4) * 512 + (row % 32) * 16 \
-        + ((row % 128) // 32) * 4 + (row // 128) * (128 * padded_sf_cols)
+    sf_off = (
+        (sf_col % 4)
+        + (sf_col // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (row // 128) * (128 * padded_sf_cols)
+    )
     valid = row < M  # rows past M: the scale buffer's padding rows (zero scales)
     cols = gblk * GROUPS * 32 + tl.arange(0, GROUPS * 32)
-    g = tl.load(gu_ptr + row * (2 * D) + cols, mask=valid & (cols < D),
-                other=0.0).to(tl.float32)
-    u = tl.load(gu_ptr + row * (2 * D) + D + cols, mask=valid & (cols < D),
-                other=0.0).to(tl.float32)
-    gate = (0.5 * beta) * libdevice.tanh(g * (1.0 / beta)) \
+    g = tl.load(gu_ptr + row * (2 * D) + cols, mask=valid & (cols < D), other=0.0).to(
+        tl.float32
+    )
+    u = tl.load(
+        gu_ptr + row * (2 * D) + D + cols, mask=valid & (cols < D), other=0.0
+    ).to(tl.float32)
+    gate = (
+        (0.5 * beta)
+        * libdevice.tanh(g * (1.0 / beta))
         * (1.0 + libdevice.tanh(g * 0.5))
+    )
     up = linear_beta * libdevice.tanh(u * (1.0 / linear_beta))
     act = (gate * up).to(tl.bfloat16).to(tl.float32)
     a2 = tl.reshape(act, [GROUPS, 32])
@@ -325,8 +344,9 @@ def _situ_mxfp8_kernel(gu_ptr, q_ptr, s_ptr, M, D: tl.constexpr, padded_sf_cols,
     bump = tl.where((exp_b == 0) & (mant <= 0x400000), 0, bump)
     ue = tl.minimum(exp_b + bump, 254)
     ue = tl.where(norm <= 0.0, 0, ue)
-    inv = tl.where(ue == 0, 0.0,
-                   (tl.maximum(254 - ue, 0) << 23).to(tl.float32, bitcast=True))
+    inv = tl.where(
+        ue == 0, 0.0, (tl.maximum(254 - ue, 0) << 23).to(tl.float32, bitcast=True)
+    )
     y = tl.maximum(tl.minimum(a2 * inv[:, None], 448.0), -448.0)
     q = tl.reshape(y, [GROUPS * 32]).to(tl.float8e4nv)
     tl.store(q_ptr + row * D + cols, q, mask=valid & (cols < D))
@@ -341,21 +361,39 @@ def situ_mul_mxfp8(gate_up, beta, linear_beta, groups=8):
     q = torch.empty(m, d, dtype=torch.float8_e4m3fn, device=gate_up.device)
     s = torch.empty(padded_m * sf_cols, dtype=torch.uint8, device=gate_up.device)
     _situ_mxfp8_kernel[(padded_m, d // (32 * groups))](
-        gate_up, q, s, m, d, sf_cols, 1.0 / 448.0, beta, linear_beta, groups,
+        gate_up,
+        q,
+        s,
+        m,
+        d,
+        sf_cols,
+        1.0 / 448.0,
+        beta,
+        linear_beta,
+        groups,
         num_warps=4,
     )
     return q, s
 
 
 @triton.jit
-def _split_front_kernel(src_ptr, logits_ptr, latent_ptr, E: tl.constexpr,
-                        L: tl.constexpr, BLOCK: tl.constexpr):
+def _split_front_kernel(
+    src_ptr,
+    logits_ptr,
+    latent_ptr,
+    E: tl.constexpr,
+    L: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     v = tl.load(src_ptr + row * (E + L) + cols, mask=cols < E + L)
     tl.store(logits_ptr + row * E + cols, v, mask=cols < E)
-    tl.store(latent_ptr + row * L + (cols - E), v.to(tl.bfloat16),
-             mask=(cols >= E) & (cols < E + L))
+    tl.store(
+        latent_ptr + row * L + (cols - E),
+        v.to(tl.bfloat16),
+        mask=(cols >= E) & (cols < E + L),
+    )
 
 
 def pack_router_latent(moe):
@@ -367,7 +405,7 @@ def pack_router_latent(moe):
     gate, down = moe.gate.weight, moe.routed_expert_down_proj.weight
     packed = torch.cat([gate.data, down.data])
     gate.data = packed[: gate.shape[0]]
-    down.data = packed[gate.shape[0]:]
+    down.data = packed[gate.shape[0] :]
     moe.f1_front_weight = packed
     return packed
 
@@ -446,9 +484,13 @@ class DepMoeMx:
         wide_max = int(os.environ.get("K31_DEPMOE_MAX", str(FRONT_MAX)))
         self.wide_mode = os.environ.get("K31_DEPMOE_WIDE", "stock")
         if self.wide_mode not in ("stock", "splitk"):
-            raise ValueError(f"K31_DEPMOE_WIDE={self.wide_mode}: expected stock or splitk")
+            raise ValueError(
+                f"K31_DEPMOE_WIDE={self.wide_mode}: expected stock or splitk"
+            )
         wides = [b for b in batches if FRONT_MAX < b <= wide_max]
-        split_max = 128 if self.wide_mode == "splitk" else FRONT_MAX  # front_tactic's widest token tile
+        split_max = (
+            128 if self.wide_mode == "splitk" else FRONT_MAX
+        )  # front_tactic's widest token tile
         self.stock_rows = {b for b in wides if b > split_max}
         fronts = fronts + [b for b in wides if b <= split_max]
         gate_w, down_w = module.gate.weight, module.routed_expert_down_proj.weight
@@ -517,11 +559,17 @@ class DepMoeMx:
                 "K31 DepMoeMx front: rows %s, wide %s (stock-op rows %s), F1 rows %s, F3 %s, "
                 "F3v3 %s (stock act %s), hipri %s (priority %s), side_after %s, m1 %s, "
                 "side priority %s",
-                sorted(self.batches), self.wide_mode, sorted(self.stock_rows),
-                sorted(self.f1_rows), self.f3, self.f3v is not None,
+                sorted(self.batches),
+                self.wide_mode,
+                sorted(self.stock_rows),
+                sorted(self.f1_rows),
+                self.f3,
+                self.f3v is not None,
                 getattr(getattr(act, "_forward_method", None), "__name__", "?"),
-                self.hipri, self.hi.priority if self.hi is not None else None,
-                self.side_after, (self.m1, self.pre_stream.priority if self.m1 else None),
+                self.hipri,
+                self.hi.priority if self.hi is not None else None,
+                self.side_after,
+                (self.m1, self.pre_stream.priority if self.m1 else None),
                 self.side.priority,
             )
 
@@ -541,7 +589,9 @@ class DepMoeMx:
         gate_up, _ = se.gate_up_proj(x)
         q, s = situ_mul_mxfp8(gate_up, self.beta, self.linear_beta)
         qa = QuantizedActivation(
-            data=q, scale=s, orig_dtype=gate_up.dtype,
+            data=q,
+            scale=s,
+            orig_dtype=gate_up.dtype,
             orig_shape=torch.Size((gate_up.shape[0], q.shape[1])),
             quant_key=self.qkey,
         )
@@ -590,8 +640,15 @@ class DepMoeMx:
                     ev[2].record(front)
                     self._launch_side(x, main, ev, after=ev[2])
             topk_w, topk_ids = fused_grouped_topk(
-                x, logits, m.experts.top_k, m.moe_renormalize,
-                m.gate.e_score_correction_bias, 1, 1, "sigmoid", m.routed_scaling_factor,
+                x,
+                logits,
+                m.experts.top_k,
+                m.moe_renormalize,
+                m.gate.e_score_correction_bias,
+                1,
+                1,
+                "sigmoid",
+                m.routed_scaling_factor,
             )
             if self.m1:
                 ev_t, ev_p = self.pre_events

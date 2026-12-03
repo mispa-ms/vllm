@@ -232,7 +232,9 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                     x2, is_sf_swizzled_layout=True
                 )
 
-        output = _k31_tactic_mm(input_mxfp8, weight, input_scale, weight_scale, out_dtype)
+        output = _k31_tactic_mm(
+            input_mxfp8, weight, input_scale, weight_scale, out_dtype
+        )
         if output is None:
             output = vllm_flashinfer.mm_mxfp8(
                 input_mxfp8,
@@ -252,16 +254,20 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         return output.view(output_shape)
 
 
-# K31_MXFP8_TACTICS (default on in the Kimi K3 hybrid decode, VLLM_KIMI_K3_HYBRID_EP_MOE,
-# else off): fixed cute-dsl tactics for the Kimi K3.1 NVFP4
-# checkpoint's MXFP8 linears at decode rows, picked by timing every valid tactic with
-# cold weights (the untuned default and the autotuner, which profiles one hot weight,
-# pick slower ones there). Output equals the default tactic's bit for bit at the timed
-# rows. {(N, K): [(max rows, tactic), ...]}, applied for 33 <= rows <= 80.
-# K31_MXFP8_FASTQ (default as K31_MXFP8_TACTICS): decode-row activation quantization by k31_mxfp8q (the CuTe-DSL quantizer's
-# arithmetic, laid out over the real rows); checked bitwise against mxfp8_e4m3_quantize on the first eager call per
-# width, which falls back to the stock quantizer on any difference.
-_K31_HYB_DEFAULT = "1" if __import__("vllm.envs").envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
+# K31_MXFP8_TACTICS (default on in the Kimi K3 hybrid decode,
+# VLLM_KIMI_K3_HYBRID_EP_MOE, else off): fixed cute-dsl tactics for the Kimi K3.1
+# NVFP4 checkpoint's MXFP8 linears at decode rows, picked by timing every valid
+# tactic with cold weights (the untuned default and the autotuner, which profiles one
+# hot weight, pick slower ones there). Output equals the default tactic's bit for bit
+# at the timed rows. {(N, K): [(max rows, tactic), ...]}, applied for
+# 33 <= rows <= 80.
+# K31_MXFP8_FASTQ (default as K31_MXFP8_TACTICS): decode-row activation quantization
+# by k31_mxfp8q (the CuTe-DSL quantizer's arithmetic, laid out over the real rows);
+# checked bitwise against mxfp8_e4m3_quantize on the first eager call per width, which
+# falls back to the stock quantizer on any difference.
+_K31_HYB_DEFAULT = (
+    "1" if __import__("vllm.envs").envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
+)
 _K31_FASTQ = __import__("os").environ.get("K31_MXFP8_FASTQ", _K31_HYB_DEFAULT) == "1"
 _K31_FASTQ_OK: dict = {}
 
@@ -294,15 +300,21 @@ def _k31_fast_quant(x2):
 
 _K31_TACTICS = {
     (7168, 12288): [(80, ((256, 64), (2, 2), True, True, 1))],  # KDA o_proj
-    (49376, 7168): [(64, ((256, 64), (4, 1), True, False, 1)),  # KDA in_proj
-                    (80, ((256, 128), (2, 1), True, False, 1))],
-    (12288, 7168): [(64, ((256, 64), (2, 1), True, False, 1)),  # shared gate_up
-                    (80, ((256, 128), (2, 1), True, False, 1))],
+    (49376, 7168): [
+        (64, ((256, 64), (4, 1), True, False, 1)),  # KDA in_proj
+        (80, ((256, 128), (2, 1), True, False, 1)),
+    ],
+    (12288, 7168): [
+        (64, ((256, 64), (2, 1), True, False, 1)),  # shared gate_up
+        (80, ((256, 128), (2, 1), True, False, 1)),
+    ],
     (7168, 6144): [(80, ((128, 64), (1, 4), False, True, 1))],  # shared down
 }
-# Opt-in (K31_MXFP8_TACTICS_HYB=1): fixed tactics for the hybrid decode's TP8 MXFP8 shards at group rows, picked from
-# a cold-weight sweep of every valid tactic on GB300 (output bitwise equal to the default tactic at every swept row).
-# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the default.
+# Opt-in (K31_MXFP8_TACTICS_HYB=1): fixed tactics for the hybrid decode's TP8 MXFP8
+# shards at group rows, picked from a cold-weight sweep of every valid tactic on GB300
+# (output bitwise equal to the default tactic at every swept row).
+# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the
+# default.
 _K31_TACTICS_HYB = {
     # TP8 shared gate_up slice
     (1536, 7168): [(33, 288, ((256, 64), (2, 1), True, False, 1))],
@@ -310,20 +322,26 @@ _K31_TACTICS_HYB = {
     # The (1, 4) cluster tactic is valid only up to 126 rows; every group row
     # count (multiples of 6, 18-288) swept with cold weights, each pick bitwise
     # equal to the default tactic. Up to 32 rows the narrow swapped tiles apply.
-    (6288, 7168): [(18, 32, ((128, 16), (1, 1), True, False, 1)),
-                   (33, 126, ((128, 64), (1, 4), False, True, 1)),
-                   (127, 192, ((256, 64), (2, 1), True, False, 1)),
-                   (193, 252, ((256, 128), (2, 4), False, True, 1)),
-                   (253, 288, ((256, 128), (2, 1), True, False, 1))],
-    (7168, 1536): [(33, 60, ((128, 64), (1, 1), True, False, 1)),  # KDA o_proj TP8
-                   (61, 84, ((128, 64), (2, 1), True, False, 1)),
-                   (85, 126, ((128, 64), (1, 1), False, False, 1)),
-                   (127, 252, ((256, 128), (2, 1), False, False, 1)),
-                   (253, 288, ((256, 64), (4, 1), True, False, 1))],
+    (6288, 7168): [
+        (18, 32, ((128, 16), (1, 1), True, False, 1)),
+        (33, 126, ((128, 64), (1, 4), False, True, 1)),
+        (127, 192, ((256, 64), (2, 1), True, False, 1)),
+        (193, 252, ((256, 128), (2, 4), False, True, 1)),
+        (253, 288, ((256, 128), (2, 1), True, False, 1)),
+    ],
+    (7168, 1536): [
+        (33, 60, ((128, 64), (1, 1), True, False, 1)),  # KDA o_proj TP8
+        (61, 84, ((128, 64), (2, 1), True, False, 1)),
+        (85, 126, ((128, 64), (1, 1), False, False, 1)),
+        (127, 252, ((256, 128), (2, 1), False, False, 1)),
+        (253, 288, ((256, 64), (4, 1), True, False, 1)),
+    ],
     # TP8 shared down slice
-    (7168, 768): [(33, 95, ((128, 64), (1, 1), True, False, 1)),
-                  (96, 120, ((128, 64), (1, 1), False, False, 1)),
-                  (241, 288, ((128, 64), (1, 1), True, False, 1))],
+    (7168, 768): [
+        (33, 95, ((128, 64), (1, 1), True, False, 1)),
+        (96, 120, ((128, 64), (1, 1), False, False, 1)),
+        (241, 288, ((128, 64), (1, 1), True, False, 1)),
+    ],
 }
 _k31_cache: dict = {}
 
@@ -337,7 +355,11 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
     K, N = b.shape
     plan = _K31_TACTICS.get((N, K))
     if plan is None or not 33 <= m <= 80:
-        hyb = _K31_TACTICS_HYB.get((N, K)) if os.environ.get("K31_MXFP8_TACTICS_HYB", _K31_HYB_DEFAULT) == "1" else None
+        hyb = (
+            _K31_TACTICS_HYB.get((N, K))
+            if os.environ.get("K31_MXFP8_TACTICS_HYB", _K31_HYB_DEFAULT) == "1"
+            else None
+        )
         tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
         if tactic is None:
             return None
@@ -347,7 +369,9 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
     from flashinfer.utils import get_compute_capability
 
     out = torch.empty((m, N), device=a.device, dtype=out_dtype)
-    ws = gb._get_stream_cache_buf("mm_mxfp8_workspace", gb.DEFAULT_WORKSPACE_SIZE, a.device)
+    ws = gb._get_stream_cache_buf(
+        "mm_mxfp8_workspace", gb.DEFAULT_WORKSPACE_SIZE, a.device
+    )
     inputs = [a, b, a_descale, b_descale, out_dtype, out, ws]
     key = (N, K, m, out_dtype)
     runner = _k31_cache.get(key, 0)
@@ -365,8 +389,13 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
         from vllm.logger import init_logger
 
         init_logger(__name__).info(
-            "K31_MXFP8_TACTICS: N=%d K=%d rows=%d tactic=%s %s", N, K, m, tactic,
-            "used" if runner is not None else "not valid, default kept")
+            "K31_MXFP8_TACTICS: N=%d K=%d rows=%d tactic=%s %s",
+            N,
+            K,
+            m,
+            tactic,
+            "used" if runner is not None else "not valid, default kept",
+        )
     if runner is None:
         return None
     runner(inputs=inputs, tactic=tactic)

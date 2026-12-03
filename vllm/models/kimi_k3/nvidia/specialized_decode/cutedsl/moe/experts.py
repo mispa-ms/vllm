@@ -379,7 +379,9 @@ class ExpertsKernel(ExpertsGeometry):
         # is bit-identical to the static engine's. CTA stream rates vary by a few us
         # per call; claims let faster CTAs take more work, and FC2(A) behind FC1(B)
         # covers the last FC1 tiles. The grouped engine groups the routes itself.
-        self.claimed = claimed if (stream or capacity > 8) and 8 <= capacity <= 64 else 0
+        self.claimed = (
+            claimed if (stream or capacity > 8) and 8 <= capacity <= 64 else 0
+        )
         self.cut_grid = cut_grid or grid
         # Claimed grouped SMEM (byte offsets): the unit map [claim_cap] Int16, the FC2
         # unit rows ring [16, 8] Int16 and the routes: capacity <= 16, [256] Int32 in
@@ -1390,7 +1392,6 @@ class ExpertsKernel(ExpertsGeometry):
                 start += units[j]
             cute.arch.sync_threads()
 
-
     @cute.jit
     def claimed_units_wide(self, sm, ids, workspace, batch: Int32):
         """`claimed_units` for capacity > 16: a byte per (expert, token) over
@@ -1504,7 +1505,6 @@ class ExpertsKernel(ExpertsGeometry):
                         rows[row] = Int16(first + i)
             cute.arch.sync_warp()
 
-
     @cute.jit
     def unit_rows_wide(self, sm, batch: Int32, word: Int32, rows):
         """`unit_rows` for capacity > 16: routes hold expert | rank << 10, so each
@@ -1596,7 +1596,9 @@ class ExpertsKernel(ExpertsGeometry):
                     store_words(counter, (Uint32(4294967295),), scope="gpu")
             item = value + 1 + self.grid
             entry = (j & 1) * 8
-            rows = view(sm.iterator, self.off_misc + self.CLAIM_QUEUE + entry * 4 + 16, Int16, 8)
+            rows = view(
+                sm.iterator, self.off_misc + self.CLAIM_QUEUE + entry * 4 + 16, Int16, 8
+            )
             word, a, b = (Int32(0), Int32(0), Int32(0))
             if item < total:
                 word, a, b = self.decode(
@@ -1643,7 +1645,9 @@ class ExpertsKernel(ExpertsGeometry):
             if lane == 0:
                 for ks in cutlass.range_constexpr(min(self.stages, 14)):
                     work = (row, Int32(2 * ks), base + ks * 1024, Int32(1024))
-                    self.fetch(sm, maps.iterator, w13_scales, barriers, Int32(ks), *work)
+                    self.fetch(
+                        sm, maps.iterator, w13_scales, barriers, Int32(ks), *work
+                    )
             early = Int32(min(self.stages, 14))
         word, a, b = (Int32(0), Int32(0), Int32(0))
         if item < total:
@@ -2651,9 +2655,22 @@ class ExpertsKernel(ExpertsGeometry):
             self.claimed_units(sm, ids, workspace, Int32(0))
             if warp == 0:
                 units = view(sm.iterator, self.at_units, Int16, self.claim_cap)
-                rows = view(sm.iterator, self.off_misc + self.CLAIM_QUEUE + 16, Int16, 8)
+                rows = view(
+                    sm.iterator, self.off_misc + self.CLAIM_QUEUE + 16, Int16, 8
+                )
                 one = Int32(1)
-                self.decode(sm, Int32(0), one, Int32(self.tiles), Int32(self.tiles), one, one, units, Int32(0), rows)
+                self.decode(
+                    sm,
+                    Int32(0),
+                    one,
+                    Int32(self.tiles),
+                    Int32(self.tiles),
+                    one,
+                    one,
+                    units,
+                    Int32(0),
+                    rows,
+                )
         cute.arch.griddepcontrol_wait()
         counters = view(workspace.iterator, self.ws_counter, Int32, 160)
         if cutlass.const_expr(self.grouped):

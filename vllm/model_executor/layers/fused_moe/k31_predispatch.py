@@ -36,6 +36,7 @@ word into every destination instead of passing the before-pull barrier, with `kK
 `px_route_part` / `px_stage_part` (K31_PX=2) split the same launch into the routing CTA (right after the router
 top-k) and the staging CTAs (right after the latent down projection, on its stream); they share the arrival count.
 """
+
 import functools
 import os
 
@@ -45,34 +46,36 @@ _HEADER_MARK = "kK31PreWordIdx"
 _FOLD_MARK = "kK31FoldBit"
 FOLD_TP = 8
 
-_CPP = ("void k31_predispatch(torch::Tensor topk_idx, int64_t num_tokens, std::vector<int64_t> peers, int64_t rank, int64_t fold);\n"
-        "void k31_predispatch_route(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
-        "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
-        "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
-        "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
-        "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, int64_t fold);\n"
-        "void k31_fold_sumsq(torch::Tensor words, torch::Tensor out, int64_t rows, std::vector<int64_t> peers, "
-        "int64_t rank);\n"
-        "torch::Tensor k31_fold_epoch_word(std::vector<int64_t> peers, int64_t rank);\n"
-        "torch::Tensor k31_fold_words(torch::Tensor x_scales, int64_t reserve_bytes);\n"
-        "void k31_px_route(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
-        "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
-        "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
-        "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
-        "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, "
-        "torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, torch::Tensor x_scales, double static_x_scale, "
-        "torch::Tensor w2_global_scale, torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales, "
-        "torch::Tensor l1_global_scale, torch::Tensor l1_alpha_out);\n"
-        "void k31_px_route_part(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
-        "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
-        "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
-        "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
-        "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, "
-        "int64_t rows, int64_t slice, torch::Tensor x_scales, double static_x_scale, torch::Tensor w2_global_scale, "
-        "torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales, torch::Tensor l1_global_scale, "
-        "torch::Tensor l1_alpha_out);\n"
-        "void k31_px_stage_part(torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, double static_x_scale, "
-        "std::vector<int64_t> peers, int64_t rank);\n")
+_CPP = (
+    "void k31_predispatch(torch::Tensor topk_idx, int64_t num_tokens, std::vector<int64_t> peers, int64_t rank, int64_t fold);\n"
+    "void k31_predispatch_route(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
+    "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
+    "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
+    "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
+    "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, int64_t fold);\n"
+    "void k31_fold_sumsq(torch::Tensor words, torch::Tensor out, int64_t rows, std::vector<int64_t> peers, "
+    "int64_t rank);\n"
+    "torch::Tensor k31_fold_epoch_word(std::vector<int64_t> peers, int64_t rank);\n"
+    "torch::Tensor k31_fold_words(torch::Tensor x_scales, int64_t reserve_bytes);\n"
+    "void k31_px_route(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
+    "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
+    "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
+    "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
+    "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, "
+    "torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, torch::Tensor x_scales, double static_x_scale, "
+    "torch::Tensor w2_global_scale, torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales, "
+    "torch::Tensor l1_global_scale, torch::Tensor l1_alpha_out);\n"
+    "void k31_px_route_part(torch::Tensor topk_idx, torch::Tensor topk_weights_out, torch::Tensor ids, "
+    "torch::Tensor weights, c10::optional<torch::Tensor> padding, int64_t num_tokens, std::vector<int64_t> peers, "
+    "int64_t rank, c10::optional<torch::Tensor> eplb_map, c10::optional<torch::Tensor> eplb_replicas, "
+    "c10::optional<torch::Tensor> eplb_load, c10::optional<torch::Tensor> eplb_record, "
+    "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, "
+    "int64_t rows, int64_t slice, torch::Tensor x_scales, double static_x_scale, torch::Tensor w2_global_scale, "
+    "torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales, torch::Tensor l1_global_scale, "
+    "torch::Tensor l1_alpha_out);\n"
+    "void k31_px_stage_part(torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, double static_x_scale, "
+    "std::vector<int64_t> peers, int64_t rank);\n"
+)
 
 _CUDA = r"""
 #include <torch/extension.h>
@@ -740,7 +743,9 @@ def _include_dir() -> str:
 
 def header_supports_m1() -> bool:
     """Whether the loaded DeepGEMM package has the patched (pre-dispatch aware) NVFP4 MegaMoE header."""
-    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
     try:
         with open(path) as f:
             return _HEADER_MARK in f.read()
@@ -750,8 +755,13 @@ def header_supports_m1() -> bool:
 
 @functools.cache
 def _module(ranks: int, experts: int, topk: int, maxt: int, sms: int):
-    src = (_CUDA.replace("@RANKS@", str(ranks)).replace("@EXPERTS@", str(experts)).replace("@TOPK@", str(topk))
-           .replace("@MAXT@", str(maxt)).replace("@SMS@", str(sms)))
+    src = (
+        _CUDA.replace("@RANKS@", str(ranks))
+        .replace("@EXPERTS@", str(experts))
+        .replace("@TOPK@", str(topk))
+        .replace("@MAXT@", str(maxt))
+        .replace("@SMS@", str(sms))
+    )
     inc = _include_dir()
     # Build for this GPU only (the image's arch list includes targets older than some PTX the headers carry)
     major, minor = torch.cuda.get_device_capability()
@@ -773,12 +783,27 @@ def _load(src, inc, ranks, experts, topk, maxt, sms):
         name=f"k31_mega_predispatch_pxs_r{ranks}_e{experts}_k{topk}_t{maxt}_s{sms}",
         cpp_sources=_CPP,
         cuda_sources=src,
-        functions=["k31_predispatch", "k31_predispatch_route", "k31_fold_sumsq", "k31_fold_epoch_word",
-                   "k31_fold_words", "k31_px_route", "k31_px_route_part", "k31_px_stage_part"],
+        functions=[
+            "k31_predispatch",
+            "k31_predispatch_route",
+            "k31_fold_sumsq",
+            "k31_fold_epoch_word",
+            "k31_fold_words",
+            "k31_px_route",
+            "k31_px_route_part",
+            "k31_px_stage_part",
+        ],
         extra_include_paths=[inc],
-        extra_cuda_cflags=["-O3", "-std=c++20", "--expt-relaxed-constexpr", "--expt-extended-lambda",
-                           "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
-                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_HALF2_OPERATORS__"],
+        extra_cuda_cflags=[
+            "-O3",
+            "-std=c++20",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_HALF_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_HALF2_OPERATORS__",
+        ],
         extra_cflags=["-O2", "-std=c++20"],
         verbose=False,
     )
@@ -786,7 +811,9 @@ def _load(src, inc, ranks, experts, topk, maxt, sms):
 
 def header_supports_fold() -> bool:
     """Whether the loaded DeepGEMM package has the fold NVFP4 MegaMoE header."""
-    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
     try:
         with open(path) as f:
             return _FOLD_MARK in f.read()
@@ -796,21 +823,34 @@ def header_supports_fold() -> bool:
 
 def _check_fold(symm_buffer, num_tokens: int) -> None:
     ranks = symm_buffer.group.size()
-    assert ranks % FOLD_TP == 0 and 0 < num_tokens <= symm_buffer.num_max_tokens_per_rank, (
+    assert (
+        ranks % FOLD_TP == 0 and 0 < num_tokens <= symm_buffer.num_max_tokens_per_rank
+    ), (
         f"fold needs EP ranks in TP groups of {FOLD_TP} and {num_tokens} tokens within the "
-        f"{symm_buffer.num_max_tokens_per_rank}-token buffer")
+        f"{symm_buffer.num_max_tokens_per_rank}-token buffer"
+    )
 
 
 def predispatch(symm_buffer, num_tokens: int, fold: bool = False) -> None:
     """Launch the early dispatch kernel on the current stream for this rank's `num_tokens` staged top-k ids."""
     dg = _dg()
     ranks = symm_buffer.group.size()
-    mod = _module(ranks, symm_buffer.num_experts, symm_buffer.num_topk, symm_buffer.num_max_tokens_per_rank,
-                  dg.get_num_sms())
+    mod = _module(
+        ranks,
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
     if fold:
         _check_fold(symm_buffer, num_tokens)
-    mod.k31_predispatch(symm_buffer.topk_idx, num_tokens, list(symm_buffer.handle.buffer_ptrs),
-                        symm_buffer.group.rank(), int(bool(fold)))
+    mod.k31_predispatch(
+        symm_buffer.topk_idx,
+        num_tokens,
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+        int(bool(fold)),
+    )
 
 
 def fold_sumsq(symm_buffer, rows: int, out=None):
@@ -821,13 +861,25 @@ def fold_sumsq(symm_buffer, rows: int, out=None):
 
     dg = _dg()
     ranks = symm_buffer.group.size()
-    mod = _module(ranks, symm_buffer.num_experts, symm_buffer.num_topk, symm_buffer.num_max_tokens_per_rank,
-                  dg.get_num_sms())
-    assert fold_sumsq_ok(symm_buffer, rows // FOLD_TP), "no room for the tagged sums at this chunk"
+    mod = _module(
+        ranks,
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
+    assert fold_sumsq_ok(symm_buffer, rows // FOLD_TP), (
+        "no room for the tagged sums at this chunk"
+    )
     if out is None:
         out = torch.empty(rows, dtype=torch.float32, device=symm_buffer.topk_idx.device)
-    mod.k31_fold_sumsq(_fold_words(symm_buffer, mod), out, rows, list(symm_buffer.handle.buffer_ptrs),
-                       symm_buffer.group.rank())
+    mod.k31_fold_sumsq(
+        _fold_words(symm_buffer, mod),
+        out,
+        rows,
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+    )
     return out
 
 
@@ -841,7 +893,10 @@ def fold_sumsq_ok(symm_buffer, chunk: int) -> bool:
     free, so its combine publishes the tagged sums of squares (as the fold header's k31_publish)."""
     hidden_bytes = symm_buffer.x.shape[1] * 2 * 2  # BF16 combine row
     maxt = symm_buffer.num_max_tokens_per_rank
-    return 0 < chunk and chunk * hidden_bytes + _sumsq_reserve(symm_buffer) <= maxt * hidden_bytes
+    return (
+        0 < chunk
+        and chunk * hidden_bytes + _sumsq_reserve(symm_buffer) <= maxt * hidden_bytes
+    )
 
 
 def _fold_words(symm_buffer, mod):
@@ -867,14 +922,28 @@ def fold_sumsq_tags(symm_buffer):
     Host-synchronizing on first use: call outside CUDA graph capture."""
     dg = _dg()
     ranks = symm_buffer.group.size()
-    mod = _module(ranks, symm_buffer.num_experts, symm_buffer.num_topk, symm_buffer.num_max_tokens_per_rank,
-                  dg.get_num_sms())
-    epoch = mod.k31_fold_epoch_word(list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank())
+    mod = _module(
+        ranks,
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
+    epoch = mod.k31_fold_epoch_word(
+        list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank()
+    )
     return _fold_words(symm_buffer, mod), epoch
 
 
-def predispatch_route(symm_buffer, topk_ids, topk_weights, is_padding, num_tokens: int, eplb_args=None,
-                      fold: bool = False) -> bool:
+def predispatch_route(
+    symm_buffer,
+    topk_ids,
+    topk_weights,
+    is_padding,
+    num_tokens: int,
+    eplb_args=None,
+    fold: bool = False,
+) -> bool:
     """The route stage (and, given `eplb_args` as prepare_megamoe's _eplb_kernel_args returns them, its EPLB
     map and load record) and the early dispatch of this launch in one kernel on the current stream.
 
@@ -883,36 +952,82 @@ def predispatch_route(symm_buffer, topk_ids, topk_weights, is_padding, num_token
     import torch
 
     t = num_tokens
-    if (topk_ids.dtype not in (torch.int32, torch.int64) or topk_weights.dtype != torch.float32
-            or tuple(topk_ids.shape) != (t, symm_buffer.num_topk) or topk_weights.shape != topk_ids.shape
-            or not topk_ids.is_contiguous() or not topk_weights.is_contiguous()):
+    if (
+        topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_weights.dtype != torch.float32
+        or tuple(topk_ids.shape) != (t, symm_buffer.num_topk)
+        or topk_weights.shape != topk_ids.shape
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+    ):
         return False
     idx_out, w_out = symm_buffer.topk_idx[:t], symm_buffer.topk_weights[:t]
-    if (idx_out.dtype != torch.int64 or w_out.dtype != torch.float32 or not idx_out.is_contiguous()
-            or not w_out.is_contiguous()):
+    if (
+        idx_out.dtype != torch.int64
+        or w_out.dtype != torch.float32
+        or not idx_out.is_contiguous()
+        or not w_out.is_contiguous()
+    ):
         return False
-    if is_padding is not None and (is_padding.dtype != torch.bool or not is_padding.is_contiguous()):
+    if is_padding is not None and (
+        is_padding.dtype != torch.bool or not is_padding.is_contiguous()
+    ):
         return False
     if fold:
         _check_fold(symm_buffer, num_tokens)
     dg = _dg()
     ranks = symm_buffer.group.size()
-    mod = _module(ranks, symm_buffer.num_experts, symm_buffer.num_topk, symm_buffer.num_max_tokens_per_rank,
-                  dg.get_num_sms())
+    mod = _module(
+        ranks,
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
     mapping = replicas = load = record = unpadded = None
     num_logical = map_stride = num_physical = 0
     if eplb_args is not None and eplb_args[0] is not None:
-        mapping, replicas, load, record, unpadded, num_logical, map_stride, num_physical = eplb_args
+        (
+            mapping,
+            replicas,
+            load,
+            record,
+            unpadded,
+            num_logical,
+            map_stride,
+            num_physical,
+        ) = eplb_args
         ints = (torch.int64, torch.int32, torch.uint8, torch.bool)
-        if (mapping.dtype not in ints or replicas.dtype not in ints or load.dtype not in (torch.int64, torch.int32)
-                or record.dtype not in ints or (unpadded is not None and unpadded.dtype not in ints)
-                or not mapping.is_contiguous() or not replicas.is_contiguous() or not load.is_contiguous()):
+        if (
+            mapping.dtype not in ints
+            or replicas.dtype not in ints
+            or load.dtype not in (torch.int64, torch.int32)
+            or record.dtype not in ints
+            or (unpadded is not None and unpadded.dtype not in ints)
+            or not mapping.is_contiguous()
+            or not replicas.is_contiguous()
+            or not load.is_contiguous()
+        ):
             return False
-    mod.k31_predispatch_route(idx_out, w_out, topk_ids, topk_weights,
-                              None if is_padding is None else is_padding[:t], t,
-                              list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank(),
-                              mapping, replicas, load, record, unpadded,
-                              int(num_logical), int(map_stride), int(num_physical), int(bool(fold)))
+    mod.k31_predispatch_route(
+        idx_out,
+        w_out,
+        topk_ids,
+        topk_weights,
+        None if is_padding is None else is_padding[:t],
+        t,
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+        mapping,
+        replicas,
+        load,
+        record,
+        unpadded,
+        int(num_logical),
+        int(map_stride),
+        int(num_physical),
+        int(bool(fold)),
+    )
     return True
 
 
@@ -920,7 +1035,9 @@ def predispatch_route(symm_buffer, topk_ids, topk_weights, is_padding, num_token
 def header_supports_situ() -> bool:
     """Whether the loaded DeepGEMM package has the Kimi K3 NVFP4 MegaMoE header (SiTU epilogue and static input
     scales, build option VLLM_K31_NVFP4_SITU_PATCH)."""
-    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
     try:
         with open(path) as f:
             return "nvfp4_situ_sigmoid_f32x2" in f.read()
@@ -931,7 +1048,9 @@ def header_supports_situ() -> bool:
 @functools.cache
 def header_supports_px() -> bool:
     """Whether the loaded DeepGEMM package has the staged-launch NVFP4 MegaMoE header."""
-    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
     try:
         with open(path) as f:
             return "kK31PxBit" in f.read()
@@ -939,8 +1058,21 @@ def header_supports_px() -> bool:
         return False
 
 
-def px_route(symm_buffer, topk_ids, topk_weights, is_padding, num_tokens: int, xk, static_x_scale, w2_global_scale,
-             l2_alpha, a2_scales, l1_global_scale, l1_alpha_out, eplb_args=None) -> bool:
+def px_route(
+    symm_buffer,
+    topk_ids,
+    topk_weights,
+    is_padding,
+    num_tokens: int,
+    xk,
+    static_x_scale,
+    w2_global_scale,
+    l2_alpha,
+    a2_scales,
+    l1_global_scale,
+    l1_alpha_out,
+    eplb_args=None,
+) -> bool:
     """K31_PX=1: predispatch_route(fold=True) and k31_fold.quantize_slice(xk, ...) in one kernel on the current
     stream, released to every destination by one input-ready word (needs the staged-launch header). `xk`: [8 * num_tokens,
     hidden / 8] BF16, this rank's latent column slice of every group row. Returns False (nothing launched) when the
@@ -948,84 +1080,209 @@ def px_route(symm_buffer, topk_ids, topk_weights, is_padding, num_tokens: int, x
     import torch
 
     t = num_tokens
-    if (topk_ids.dtype not in (torch.int32, torch.int64) or topk_weights.dtype != torch.float32
-            or tuple(topk_ids.shape) != (t, symm_buffer.num_topk) or topk_weights.shape != topk_ids.shape
-            or not topk_ids.is_contiguous() or not topk_weights.is_contiguous()):
+    if (
+        topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_weights.dtype != torch.float32
+        or tuple(topk_ids.shape) != (t, symm_buffer.num_topk)
+        or topk_weights.shape != topk_ids.shape
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+    ):
         return False
     idx_out, w_out = symm_buffer.topk_idx[:t], symm_buffer.topk_weights[:t]
-    if (idx_out.dtype != torch.int64 or w_out.dtype != torch.float32 or not idx_out.is_contiguous()
-            or not w_out.is_contiguous()):
+    if (
+        idx_out.dtype != torch.int64
+        or w_out.dtype != torch.float32
+        or not idx_out.is_contiguous()
+        or not w_out.is_contiguous()
+    ):
         return False
-    if is_padding is not None and (is_padding.dtype != torch.bool or not is_padding.is_contiguous()):
+    if is_padding is not None and (
+        is_padding.dtype != torch.bool or not is_padding.is_contiguous()
+    ):
         return False
-    if (xk.dtype != torch.bfloat16 or xk.dim() != 2 or xk.stride(1) != 1 or xk.shape[0] != FOLD_TP * t
-            or xk.shape[1] % 64 != 0 or xk.stride(0) % 8 != 0 or xk.data_ptr() % 16 != 0):
+    if (
+        xk.dtype != torch.bfloat16
+        or xk.dim() != 2
+        or xk.stride(1) != 1
+        or xk.shape[0] != FOLD_TP * t
+        or xk.shape[1] % 64 != 0
+        or xk.stride(0) % 8 != 0
+        or xk.data_ptr() % 16 != 0
+    ):
         return False
     _check_fold(symm_buffer, num_tokens)
     dg = _dg()
     ranks = symm_buffer.group.size()
-    mod = _module(ranks, symm_buffer.num_experts, symm_buffer.num_topk, symm_buffer.num_max_tokens_per_rank,
-                  dg.get_num_sms())
+    mod = _module(
+        ranks,
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
     mapping = replicas = load = record = unpadded = None
     num_logical = map_stride = num_physical = 0
     if eplb_args is not None and eplb_args[0] is not None:
-        mapping, replicas, load, record, unpadded, num_logical, map_stride, num_physical = eplb_args
+        (
+            mapping,
+            replicas,
+            load,
+            record,
+            unpadded,
+            num_logical,
+            map_stride,
+            num_physical,
+        ) = eplb_args
         ints = (torch.int64, torch.int32, torch.uint8, torch.bool)
-        if (mapping.dtype not in ints or replicas.dtype not in ints or load.dtype not in (torch.int64, torch.int32)
-                or record.dtype not in ints or (unpadded is not None and unpadded.dtype not in ints)
-                or not mapping.is_contiguous() or not replicas.is_contiguous() or not load.is_contiguous()):
+        if (
+            mapping.dtype not in ints
+            or replicas.dtype not in ints
+            or load.dtype not in (torch.int64, torch.int32)
+            or record.dtype not in ints
+            or (unpadded is not None and unpadded.dtype not in ints)
+            or not mapping.is_contiguous()
+            or not replicas.is_contiguous()
+            or not load.is_contiguous()
+        ):
             return False
-    mod.k31_px_route(idx_out, w_out, topk_ids, topk_weights,
-                     None if is_padding is None else is_padding[:t], t,
-                     list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank(),
-                     mapping, replicas, load, record, unpadded,
-                     int(num_logical), int(map_stride), int(num_physical),
-                     xk, symm_buffer.x, symm_buffer.x_sf, symm_buffer.x_scales, float(static_x_scale),
-                     w2_global_scale, l2_alpha, a2_scales, l1_global_scale, l1_alpha_out)
+    mod.k31_px_route(
+        idx_out,
+        w_out,
+        topk_ids,
+        topk_weights,
+        None if is_padding is None else is_padding[:t],
+        t,
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+        mapping,
+        replicas,
+        load,
+        record,
+        unpadded,
+        int(num_logical),
+        int(map_stride),
+        int(num_physical),
+        xk,
+        symm_buffer.x,
+        symm_buffer.x_sf,
+        symm_buffer.x_scales,
+        float(static_x_scale),
+        w2_global_scale,
+        l2_alpha,
+        a2_scales,
+        l1_global_scale,
+        l1_alpha_out,
+    )
     return True
 
 
-def px_route_part(symm_buffer, topk_ids, topk_weights, is_padding, num_tokens: int, rows: int, slice_: int,
-                  static_x_scale, w2_global_scale, l2_alpha, a2_scales, l1_global_scale, l1_alpha_out,
-                  eplb_args=None) -> bool:
+def px_route_part(
+    symm_buffer,
+    topk_ids,
+    topk_weights,
+    is_padding,
+    num_tokens: int,
+    rows: int,
+    slice_: int,
+    static_x_scale,
+    w2_global_scale,
+    l2_alpha,
+    a2_scales,
+    l1_global_scale,
+    l1_alpha_out,
+    eplb_args=None,
+) -> bool:
     """K31_PX=2: the routing CTA of a staged launch (call right after the router top-k); px_stage_part(xk) must
     follow for the same launch. Returns False (nothing launched) when the inputs do not have the layout the kernel
     takes; then launch neither part."""
     import torch
 
     t = num_tokens
-    if (topk_ids.dtype not in (torch.int32, torch.int64) or topk_weights.dtype != torch.float32
-            or tuple(topk_ids.shape) != (t, symm_buffer.num_topk) or topk_weights.shape != topk_ids.shape
-            or not topk_ids.is_contiguous() or not topk_weights.is_contiguous()):
+    if (
+        topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_weights.dtype != torch.float32
+        or tuple(topk_ids.shape) != (t, symm_buffer.num_topk)
+        or topk_weights.shape != topk_ids.shape
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+    ):
         return False
     idx_out, w_out = symm_buffer.topk_idx[:t], symm_buffer.topk_weights[:t]
-    if (idx_out.dtype != torch.int64 or w_out.dtype != torch.float32 or not idx_out.is_contiguous()
-            or not w_out.is_contiguous()):
+    if (
+        idx_out.dtype != torch.int64
+        or w_out.dtype != torch.float32
+        or not idx_out.is_contiguous()
+        or not w_out.is_contiguous()
+    ):
         return False
-    if is_padding is not None and (is_padding.dtype != torch.bool or not is_padding.is_contiguous()):
+    if is_padding is not None and (
+        is_padding.dtype != torch.bool or not is_padding.is_contiguous()
+    ):
         return False
     if rows != FOLD_TP * t or slice_ % 64 != 0:
         return False
     _check_fold(symm_buffer, num_tokens)
     dg = _dg()
-    mod = _module(symm_buffer.group.size(), symm_buffer.num_experts, symm_buffer.num_topk,
-                  symm_buffer.num_max_tokens_per_rank, dg.get_num_sms())
+    mod = _module(
+        symm_buffer.group.size(),
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
     mapping = replicas = load = record = unpadded = None
     num_logical = map_stride = num_physical = 0
     if eplb_args is not None and eplb_args[0] is not None:
-        mapping, replicas, load, record, unpadded, num_logical, map_stride, num_physical = eplb_args
+        (
+            mapping,
+            replicas,
+            load,
+            record,
+            unpadded,
+            num_logical,
+            map_stride,
+            num_physical,
+        ) = eplb_args
         ints = (torch.int64, torch.int32, torch.uint8, torch.bool)
-        if (mapping.dtype not in ints or replicas.dtype not in ints or load.dtype not in (torch.int64, torch.int32)
-                or record.dtype not in ints or (unpadded is not None and unpadded.dtype not in ints)
-                or not mapping.is_contiguous() or not replicas.is_contiguous() or not load.is_contiguous()):
+        if (
+            mapping.dtype not in ints
+            or replicas.dtype not in ints
+            or load.dtype not in (torch.int64, torch.int32)
+            or record.dtype not in ints
+            or (unpadded is not None and unpadded.dtype not in ints)
+            or not mapping.is_contiguous()
+            or not replicas.is_contiguous()
+            or not load.is_contiguous()
+        ):
             return False
-    mod.k31_px_route_part(idx_out, w_out, topk_ids, topk_weights,
-                          None if is_padding is None else is_padding[:t], t,
-                          list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank(),
-                          mapping, replicas, load, record, unpadded,
-                          int(num_logical), int(map_stride), int(num_physical), int(rows), int(slice_),
-                          symm_buffer.x_scales, float(static_x_scale), w2_global_scale, l2_alpha, a2_scales,
-                          l1_global_scale, l1_alpha_out)
+    mod.k31_px_route_part(
+        idx_out,
+        w_out,
+        topk_ids,
+        topk_weights,
+        None if is_padding is None else is_padding[:t],
+        t,
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+        mapping,
+        replicas,
+        load,
+        record,
+        unpadded,
+        int(num_logical),
+        int(map_stride),
+        int(num_physical),
+        int(rows),
+        int(slice_),
+        symm_buffer.x_scales,
+        float(static_x_scale),
+        w2_global_scale,
+        l2_alpha,
+        a2_scales,
+        l1_global_scale,
+        l1_alpha_out,
+    )
     return True
 
 
@@ -1033,7 +1290,18 @@ def px_stage_part(symm_buffer, xk, static_x_scale) -> None:
     """K31_PX=2: the staging CTAs of the staged launch whose routing px_route_part launched (call after the latent
     down projection that writes `xk`, [8 * num_tokens, hidden / 8] BF16, on its stream)."""
     dg = _dg()
-    mod = _module(symm_buffer.group.size(), symm_buffer.num_experts, symm_buffer.num_topk,
-                  symm_buffer.num_max_tokens_per_rank, dg.get_num_sms())
-    mod.k31_px_stage_part(xk, symm_buffer.x, symm_buffer.x_sf, float(static_x_scale),
-                          list(symm_buffer.handle.buffer_ptrs), symm_buffer.group.rank())
+    mod = _module(
+        symm_buffer.group.size(),
+        symm_buffer.num_experts,
+        symm_buffer.num_topk,
+        symm_buffer.num_max_tokens_per_rank,
+        dg.get_num_sms(),
+    )
+    mod.k31_px_stage_part(
+        xk,
+        symm_buffer.x,
+        symm_buffer.x_sf,
+        float(static_x_scale),
+        list(symm_buffer.handle.buffer_ptrs),
+        symm_buffer.group.rank(),
+    )

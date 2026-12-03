@@ -1746,7 +1746,9 @@ class Scheduler(SchedulerInterface):
                         remaining,
                         cur + token_budget,
                         cur + input_budget - draft_slots,
-                        self.max_model_len - computed - self.num_sampled_tokens_per_step,
+                        self.max_model_len
+                        - computed
+                        - self.num_sampled_tokens_per_step,
                     )
                     if want <= cur:
                         continue

@@ -96,7 +96,9 @@ class KDARecoverSSMDeferred:
             return False
         contexts = [p.context for p in peers]
         slots = [p.state_indices for p in peers]
-        if not sdec_commit.flush_merged(contexts, slots, self.record_rows, self.pending):
+        if not sdec_commit.flush_merged(
+            contexts, slots, self.record_rows, self.pending
+        ):
             return False
         for p in peers:
             p.flushed = True

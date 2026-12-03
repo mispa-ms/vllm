@@ -13,6 +13,7 @@ equal to the stock pair; shared_forward_supported() compares them on a probe bat
 The UE8M0, inverse-scale, FP8 conversion and swizzled scale-index helpers follow FlashInfer's
 CuTe-DSL quantization utilities (FlashInfer, Apache-2.0).
 """
+
 import functools
 import logging
 
@@ -20,7 +21,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_CPP = ("std::vector<torch::Tensor> k31_situ_mxfp8(torch::Tensor gate_up, double beta, double linear_beta);\n")
+_CPP = "std::vector<torch::Tensor> k31_situ_mxfp8(torch::Tensor gate_up, double beta, double linear_beta);\n"
 
 _CUDA = r"""
 #include <torch/extension.h>
@@ -216,7 +217,9 @@ def _load(load_inline):
     )
 
 
-def situ_mxfp8(gate_up: torch.Tensor, beta: float, linear_beta: float) -> tuple[torch.Tensor, torch.Tensor]:
+def situ_mxfp8(
+    gate_up: torch.Tensor, beta: float, linear_beta: float
+) -> tuple[torch.Tensor, torch.Tensor]:
     """E4M3 values [m, d] (float8_e4m3fn) and 128x4-swizzled UE8M0 scales (uint8, padded rows zero) of
     situ_and_mul(gate_up), as mxfp8_e4m3_quantize(situ_and_mul(gate_up), is_sf_swizzled_layout=True)."""
     q, sf = _module().k31_situ_mxfp8(gate_up, float(beta), float(linear_beta))
@@ -240,13 +243,21 @@ def shared_forward_supported(se) -> bool:
     try:
         hidden = se.gate_up_proj.input_size
         g = torch.Generator(device="cuda").manual_seed(31)
-        x = (torch.randn(60, hidden, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
-        ok = torch.equal(se(x).view(torch.int16), shared_forward(se, x).view(torch.int16))
+        x = (torch.randn(60, hidden, device="cuda", generator=g) * 0.5).to(
+            torch.bfloat16
+        )
+        ok = torch.equal(
+            se(x).view(torch.int16), shared_forward(se, x).view(torch.int16)
+        )
     except Exception as e:  # noqa: BLE001
-        logger.warning("K31_F3 off: probe failed (%s: %s)", type(e).__name__, str(e)[:200])
+        logger.warning(
+            "K31_F3 off: probe failed (%s: %s)", type(e).__name__, str(e)[:200]
+        )
         return False
     if not ok:
-        logger.warning("K31_F3 off: fused shared expert output differs from the stock module")
+        logger.warning(
+            "K31_F3 off: fused shared expert output differs from the stock module"
+        )
     else:
         logger.info("K31_F3 on: fused SiTU + MXFP8 shared expert (probe bitwise equal)")
     return ok
@@ -255,13 +266,20 @@ def shared_forward_supported(se) -> bool:
 def shared_forward(se, x: torch.Tensor) -> torch.Tensor:
     """KimiMLP.forward for a DEP decode shared expert with the SiTU-and-mul and the down projection's MXFP8
     activation quantization in one kernel (same values as the stock module)."""
-    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, get_input_quant_key
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+        get_input_quant_key,
+    )
 
     gate_up, _ = se.gate_up_proj(x)
     act = se.act_fn
     linear_beta = -1.0 if act.linear_beta is None else act.linear_beta
     q, sf = situ_mxfp8(gate_up, act.beta, linear_beta)
-    qa = QuantizedActivation(data=q, scale=sf, orig_dtype=gate_up.dtype,
-                             orig_shape=torch.Size((gate_up.shape[0], gate_up.shape[1] // 2)),
-                             quant_key=get_input_quant_key(se.down_proj))
+    qa = QuantizedActivation(
+        data=q,
+        scale=sf,
+        orig_dtype=gate_up.dtype,
+        orig_shape=torch.Size((gate_up.shape[0], gate_up.shape[1] // 2)),
+        quant_key=get_input_quant_key(se.down_proj),
+    )
     return se.down_proj.quant_method.apply(se.down_proj, qa)
