@@ -405,7 +405,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 # variable still wins): the fused context projection and Markov sampling, the decode
 # GEMM, the all-reduce + RMSNorm, the gate_up + SiLU-and-mul epilogue (bit-identical)
 # and the one-launch attention block (same math, the attention splits merged in another
-# order; GSM8K at TP8 x DCP8, k = 5: 97.80% vs 97.88%). K31_DRF_NORM stays opt-in.
+# order; GSM8K at TP8 x DCP8, k = 5: 97.80% vs 97.88%). K31_DRF_NORM (the RMSNorm
+# weights folded into the next GEMM's BF16 weights: same math, not the same bits) is
+# on by default with it at TP16 only.
 _S31_LOW_LATENCY = (
     "K31_S31FC",
     "K31_S31MK",
@@ -1073,16 +1075,20 @@ def _drf_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
-    backbone = model.model
-    want_norm = _s31_on("K31_DRF_NORM")
-    want_act = _s31_on("K31_DRF_ACT") or want_norm
-    backbone._drf_norm = False
-    if not (want_norm or want_act):
-        return
+    import vllm.envs as envs
     from vllm.distributed import (
         get_tensor_model_parallel_rank,
         get_tensor_model_parallel_world_size,
     )
+
+    backbone = model.model
+    tp16 = get_tensor_model_parallel_world_size() == 16
+    norm_on = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE and tp16
+    want_norm = os.environ.get("K31_DRF_NORM", "1" if norm_on else "0") not in ("", "0")
+    want_act = _s31_on("K31_DRF_ACT") or want_norm
+    backbone._drf_norm = False
+    if not (want_norm or want_act):
+        return
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     def plain(linear):

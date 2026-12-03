@@ -121,8 +121,9 @@ def pub8(tp, batch):
 # K31_DR16=1: TP16 published 8-row tails (`PUB8`, one request at k = 7) run
 # WaveMoeTailLate: the up projection starts on x * gamma before the RMS exchange and
 # the owners scale the sums by the inverse RMS (not the same bits as
-# normalize-first). K31_DR16_MODE picks its variant ("p", "s", "m"). Default off.
-DR16 = {16: "8:1" if _on("K31_DR16") else ""}
+# normalize-first). K31_DR16_MODE picks its variant ("p", "s", "m"). Default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+DR16 = {16: "8:1" if _ll("K31_DR16") else ""}
 DR16_MODE = os.environ.get("K31_DR16_MODE", "s")
 
 
