@@ -44,6 +44,22 @@ _DECODE: dict[str, str] = {
     "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "600",
 }
 
+# A decode pool that runs the DEP layout (TP1 attention, experts sharded over the
+# data-parallel ranks): the MoE step's served path. NVFP4 MegaMoE routed experts with
+# pre-dispatch, the MXFP8 shared expert on its own stream with the fused SiTU + MXFP8
+# front (each enabled only where its init probe or capability check passes) and the
+# MXFP8 projection quantizer / tactics. Applied only to processes with the DEP layout,
+# so hybrid and TP decode pools keep their behaviour.
+_DEP_DECODE: dict[str, str] = {
+    "K31_NVFP4_DEPMOE": "1",
+    "K31_M1": "1",
+    "K31_DEPMOE_F3": "1",
+    "K31_F3": "1",
+    "K31_DEPMOE_SIDE_PRIO": "-2",
+    "K31_MXFP8_FASTQ": "1",
+    "K31_MXFP8_TACTICS": "1",
+}
+
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
 
 
@@ -72,6 +88,15 @@ def pd_role(vllm_config: "VllmConfig") -> str:
     return ""
 
 
+def _dep_layout(vllm_config: "VllmConfig") -> bool:
+    pc = vllm_config.parallel_config
+    return (
+        pc.tensor_parallel_size == 1
+        and pc.data_parallel_size > 1
+        and bool(pc.enable_expert_parallel)
+    )
+
+
 def apply(vllm_config: "VllmConfig") -> None:
     """Fill in the serving defaults for this engine's P/D role."""
     if not envs.VLLM_K31_SERVED_DEFAULTS:
@@ -88,6 +113,8 @@ def apply(vllm_config: "VllmConfig") -> None:
         **_COMMON,
         **(_PREFILL if role == "prefill" else _DECODE),
     }
+    if role == "decode" and _dep_layout(vllm_config):
+        table.update(_DEP_DECODE)
     applied = {k: v for k, v in table.items() if k not in os.environ}
     os.environ.update(applied)
     kept = sorted(set(table) - set(applied))
