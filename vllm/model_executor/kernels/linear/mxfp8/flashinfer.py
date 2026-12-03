@@ -237,7 +237,12 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                 )
 
         output = _k31_tactic_mm(
-            input_mxfp8, weight, input_scale, weight_scale, out_dtype
+            input_mxfp8,
+            weight,
+            input_scale,
+            weight_scale,
+            out_dtype,
+            dep=getattr(layer, "dep_decode", False),
         )
         if output is None:
             output = vllm_flashinfer.mm_mxfp8(
@@ -349,10 +354,33 @@ _K31_TACTICS_HYB = {
         (241, 288, ((128, 64), (1, 1), True, False, 1)),
     ],
 }
+# The DEP (TP1) decode step's shared expert above the 80-row cap of _K31_TACTICS (DEP
+# decode rows B x (1 + draft tokens) up to 288), for the linears the DEP decode build
+# tags (`layer.dep_decode`): fixed cute-dsl tactics from a cold-weight sweep of every
+# valid tactic on GB300 at 78-288 rows, each output bitwise equal to the default
+# tactic's. us default -> tactic:
+#   gate_up 12288x7168: 96-120 rows 18.8-19.0 -> 17.9; 144-240 rows 27.8-28.5 ->
+#     19.5-19.9; 288 rows 27.9 -> 26.7
+#   down 7168x6144: 96-120 rows 13.1-13.3 -> 10.3-10.4; 144-240 rows 13.1-13.2 ->
+#     11.4-11.6; 288 rows 21.9 -> 14.4
+# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the
+# default.
+_K31_TACTICS_DEP = {
+    (12288, 7168): [
+        (81, 128, ((256, 128), (2, 1), True, False, 1)),  # shared gate_up
+        (129, 240, ((256, 192), (2, 1), False, False, 1)),
+        (241, 288, ((128, 256), (1, 1), False, False, 1)),
+    ],
+    (7168, 6144): [
+        (81, 128, ((128, 64), (1, 4), False, True, 1)),  # shared down
+        (129, 240, ((256, 128), (2, 4), False, True, 1)),
+        (241, 288, ((256, 192), (2, 1), True, False, 1)),
+    ],
+}
 _k31_cache: dict = {}
 
 
-def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
+def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype, dep=False):
     import os
 
     if os.environ.get("K31_MXFP8_TACTICS", _K31_HYB_DEFAULT) != "1":
@@ -367,6 +395,13 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
             else None
         )
         tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
+        if tactic is None and dep:
+            plan_dep = _K31_TACTICS_DEP.get((N, K))
+            tactic = (
+                next((t for lo, hi, t in plan_dep if lo <= m <= hi), None)
+                if plan_dep
+                else None
+            )
         if tactic is None:
             return None
     else:

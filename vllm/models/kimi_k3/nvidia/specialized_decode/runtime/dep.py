@@ -535,6 +535,13 @@ class DepMoeMx:
         from ..cutedsl.moe.ep.layer import FRONT_MAX, front_tactic
 
         self.module = module
+        # The shared expert's MXFP8 linears run at DEP decode rows: their FlashInfer
+        # kernel takes the DEP tactic table there (flashinfer.py, _K31_TACTICS_DEP).
+        for linear in (
+            module.shared_experts.gate_up_proj,
+            module.shared_experts.down_proj,
+        ):
+            linear.dep_decode = True
         self.side = side_stream or torch.cuda.Stream()
         # Opt-in: K31_DEPMOE_SIDE_PRIO=<p> runs the shared expert on its own stream at priority p
         # (negative = higher), so the side work finishes before MegaMoE takes the SMs.
