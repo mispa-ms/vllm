@@ -230,6 +230,23 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
     const auto workspace = layout::Workspace(sym_buffer.get_base_ptr(), kNumRanks, kNumExperts,
                                              kNumMaxTokensPerRank, kNumTopk, 0);
     const uint32_t thread_idx = threadIdx.x;
+#ifdef K2_LAZY_END
+    // Lazy end barrier (header K2_LAZY_END_BARRIER): the previous MegaMoE launch only
+    // signalled its cleanup arrival; every rank's arrival must be visible before this
+    // rank's first remote write
+    if (thread_idx == 0) {
+        const uint32_t counter = *workspace.get_nvl_barrier_counter_ptr();
+        if (counter > 0) {
+            const uint32_t prev = (counter - 1) & 3;
+            const int target = (prev >> 1) ? 0 : static_cast<int>(kNumRanks);
+            const auto sig = workspace.get_nvl_barrier_signal_ptr(prev & 1);
+            comm::wait_until([&]() { return ptx::ld_acq_sys(sig) == target; }, [&]() {
+                printf("K31 pre-dispatch lazy end-barrier timeout: rank=%u\n",
+                       sym_buffer.rank_idx); });
+        }
+    }
+    __syncthreads();
+#endif
     if constexpr (kPx) {
         if (px.mode == 2 or (px.mode == 0 and blockIdx.x != 0)) {
             k31_px_stage(px, px.mode == 2 ? blockIdx.x : blockIdx.x - 1, thread_idx);
@@ -776,11 +793,29 @@ def _module(ranks: int, experts: int, topk: int, maxt: int, sms: int):
             os.environ["TORCH_CUDA_ARCH_LIST"] = old
 
 
+def header_lazy_end() -> bool:
+    """Whether the loaded NVFP4 MegaMoE header ends launches with an arrive-only
+    cleanup barrier (the pre-dispatch kernel must then wait for that arrival before
+    its first remote write)."""
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        with open(path) as f:
+            return "K2_LAZY_END_BARRIER" in f.read()
+    except OSError:
+        return False
+
+
 def _load(src, inc, ranks, experts, topk, maxt, sms):
     from torch.utils.cpp_extension import load_inline
 
+    lazy = header_lazy_end()
     return load_inline(
-        name=f"k31_mega_predispatch_pxs_r{ranks}_e{experts}_k{topk}_t{maxt}_s{sms}",
+        name=(
+            f"k31_mega_predispatch_pxs{'l' if lazy else ''}"
+            f"_r{ranks}_e{experts}_k{topk}_t{maxt}_s{sms}"
+        ),
         cpp_sources=_CPP,
         cuda_sources=src,
         functions=[
@@ -794,7 +829,8 @@ def _load(src, inc, ranks, experts, topk, maxt, sms):
             "k31_px_stage_part",
         ],
         extra_include_paths=[inc],
-        extra_cuda_cflags=[
+        extra_cuda_cflags=(["-DK2_LAZY_END=1"] if lazy else [])
+        + [
             "-O3",
             "-std=c++20",
             "--expt-relaxed-constexpr",
