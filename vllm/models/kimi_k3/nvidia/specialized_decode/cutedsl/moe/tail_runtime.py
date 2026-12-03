@@ -22,7 +22,7 @@ from cutlass.cute.runtime import make_fake_stream
 from vllm.logger import init_logger
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table, low_latency
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency
 from ..common.twoshot import TwoShot
 from ..oproj.prepared import OprojMailbox
 from .tail import MoeTail, WaveMoeTail, WaveMoeTailExact, WaveMoeTailLate
@@ -417,3 +417,15 @@ class PreparedTail:
         if consume(out) is not out:
             raise RuntimeError("The tail output must be consumed from its mailbox ring")
         return out
+
+
+# K31_TP16_TAIL: TP16 published 5-8 row MoE tails (all MoE layers but the first) run
+# tail_tp16.FastTail7, bitwise equal to WaveMoeTailExact; with K31_DR16 these layers
+# take the normalize-first tail instead of the late-scaled one. Default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+if tp16_low_latency("K31_TP16_TAIL"):
+    import sys as _sys
+
+    from . import tail_tp16_runtime as _tp16_tail
+
+    _tp16_tail.install(_sys.modules[__name__])

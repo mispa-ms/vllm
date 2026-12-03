@@ -76,6 +76,7 @@ _DEP_DECODE: dict[str, str] = {
 # (K31_TP16_*). Any P/D role.
 _TP16_LOW_LATENCY: dict[str, str] = {
     "K31_TP16_INDEXER": "1",
+    "K31_TP16_TAIL": "1",
 }
 
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
