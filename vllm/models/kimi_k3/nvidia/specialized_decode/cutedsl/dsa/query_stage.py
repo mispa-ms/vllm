@@ -22,6 +22,7 @@ import vllm.envs as envs
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from ..common.host import fake, prepare_shared_carveout, stream, to_cute
+from ..common.policy import tp16_low_latency
 from ..gemm.projection import PreparedProjection, weight_map
 from ..mla.query import MlaQuery
 from ..mla.query_wide import MlaAbsorb, MlaQuant, absorb_bmm, fi_heads, split_query
@@ -329,6 +330,14 @@ def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16):
     return cute.compile(index, *i_args, make_fake_stream())
 
 
+# K31_TP16_INDEXER: the TP16 x DCP16 8-row indexer chain (IndexFront here, the
+# scorer / select / merge in IndexerStage.merge_rows) from indexer_tp16, bitwise
+# equal to the default chain. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+_TP16_INDEXER = tp16_low_latency("K31_TP16_INDEXER")
+if _TP16_INDEXER:
+    from .indexer_tp16 import glue as _tp16_glue
+
+
 class QueryStage:
     """One layer's query stage. `scratch`: the shared rows (BF16 query, q_c,
     indexer projection, FP8 indexer query, head weights); `fp8`: a per-tensor FP8
@@ -380,6 +389,9 @@ class QueryStage:
             self.q_rows = q_rows_buffer(device, max(pitches), q_b.shape[0])
             if any(absorb_bmm(self.heads, b) for b in split):
                 absorb_rows(device, max(pitches), self.heads)
+        if _TP16_INDEXER:
+            eps = wrapper.q_a_layernorm.variance_epsilon
+            _tp16_glue.register_query_stage(self, eps, knorm.eps)
 
     def run_query(self, kernel, projected, cache, slots, publish=()):
         """MlaQuery: query rows, the KV insert at `slots` and q_c (`publish`:
@@ -420,6 +432,12 @@ class QueryStage:
         """The fused index front: the FP8 indexer query and head weights straight
         from the packed rows (`normalized`: from the q_c rows), and the key into
         the indexer cache."""
+        if (
+            _TP16_INDEXER
+            and not normalized
+            and _tp16_glue.try_front(self, projected, index_slots)
+        ):
+            return
         batch, s = projected.shape[0], stream(self.device)
         rows = to_cute(self.q_fp8[:batch]), to_cute(self.head_w[:batch], 4)
         key = to_cute(self.indexer.k_cache.kv_cache), to_cute(index_slots[:batch], 8)

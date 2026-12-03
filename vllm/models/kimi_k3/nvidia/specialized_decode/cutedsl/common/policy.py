@@ -14,6 +14,13 @@ def low_latency(name, on="1", off="0"):
     return os.environ.get(name, on if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else off)
 
 
+def tp16_low_latency(name):
+    """Whether the TP16 decode lever `name` is on. vllm/k31_served_defaults.py sets
+    the K31_TP16_* levers for TP16 engines with VLLM_KIMI_K3_LOW_LATENCY_DECODE before
+    the engine and worker processes import these modules."""
+    return os.environ.get(name, "0") not in ("", "0")
+
+
 def _remap_rows():
     """VLLM_KIMI_K3_VERIFY_ROWS=6 (K31_S30K overrides it; verify rows per request at
     k = 5): the rows of 6-token verify batches up to 64 that no k = 4 batch has

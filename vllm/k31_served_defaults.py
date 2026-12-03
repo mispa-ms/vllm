@@ -71,6 +71,13 @@ _DEP_DECODE: dict[str, str] = {
     "K31_MXFP8_TACTICS": "1",
 }
 
+# A TP16 engine with VLLM_KIMI_K3_LOW_LATENCY_DECODE (one request per TP16 x DCP16
+# engine, 8 verify rows at k = 7): the specialized decode's TP16 kernels
+# (K31_TP16_*). Any P/D role.
+_TP16_LOW_LATENCY: dict[str, str] = {
+    "K31_TP16_INDEXER": "1",
+}
+
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
 
 
@@ -126,6 +133,17 @@ def _low_latency_verify_rows(vllm_config: "VllmConfig") -> None:
     logger.info_once("Kimi K3 low-latency decode: VLLM_KIMI_K3_VERIFY_ROWS=%d", 1 + k)
 
 
+def _tp16_low_latency(vllm_config: "VllmConfig") -> None:
+    if not envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+        return
+    if vllm_config.parallel_config.tensor_parallel_size != 16:
+        return
+    applied = {k: v for k, v in _TP16_LOW_LATENCY.items() if k not in os.environ}
+    os.environ.update(applied)
+    if applied:
+        logger.info_once("Kimi K3 TP16 low-latency decode: %s", " ".join(applied))
+
+
 def apply(vllm_config: "VllmConfig") -> None:
     """Fill in the serving defaults for this engine's P/D role."""
     if not envs.VLLM_K31_SERVED_DEFAULTS:
@@ -135,6 +153,7 @@ def apply(vllm_config: "VllmConfig") -> None:
     if not any(a in _KIMI_K3_ARCHS for a in archs):
         return
     _low_latency_verify_rows(vllm_config)
+    _tp16_low_latency(vllm_config)
     role = pd_role(vllm_config)
     if role not in ("prefill", "decode"):
         return
