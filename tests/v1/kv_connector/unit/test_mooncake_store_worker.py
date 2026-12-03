@@ -3723,6 +3723,10 @@ def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "get_pp_group", MagicMock())
 
     def gather_prefixes(output, local, **kwargs):
+        if local[0] is None or isinstance(local[0], str):
+            # The Store layout agreement: every stage plans the same geometry.
+            output[:] = [local] * len(output)
+            return
         for pp_rank in range(len(output)):
             output[pp_rank] = tuple(
                 tuple(
@@ -3828,6 +3832,17 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         ),
     )
 
+    # The stages plan every group with the same Store geometry.
+    monkeypatch.setattr(
+        worker, "get_pp_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, local, *, group: output.__setitem__(
+            slice(None), [local] * len(output)
+        ),
+    )
     stages = []
     # Build both stage-local schemas before simulating the startup collective.
     with patch.object(worker.MooncakeStoreWorker, "_init_lookup_key_prefixes"):
@@ -3909,6 +3924,199 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
             tuple(prefix for groups in stage_prefixes for prefix in groups[g])
             for g in range(2)
         )
+
+
+def _build_pp_stages_with_empty_group(tmp_path, monkeypatch):
+    """Two PP stages: group 0 has layers on both stages, group 1 (a
+    drafter's groups) only on the last. Blocks of 64
+    tokens, Store chunks of 16, prefix hashes every 16 tokens. Each stage's
+    startup collectives see every stage's contribution."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=1)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "localhost:50051",
+            },
+        ),
+    )
+    pp_group = SimpleNamespace(cpu_group=object())
+    monkeypatch.setattr(worker, "get_pp_group", lambda: pp_group)
+    spec = AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=None)
+    layer_names = ((["pp0_g0"], []), (["pp1_g0"], ["pp1_g1"]))
+
+    def build(pp_rank: int):
+        kv_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(names, spec)
+                if names
+                # A group with no layers on this stage, as projected onto it.
+                else replace(
+                    make_kv_cache_group(["unused"], spec),
+                    kv_cache_specs={},
+                    unprojected_specs=(spec,),
+                )
+                for names in layer_names[pp_rank]
+            ],
+        )
+        vllm_config = _make_vllm_config(
+            extra_config={"store_tp_size": 1, "store_chunk_size": 16},
+            rank=pp_rank,
+            pipeline_parallel_size=2,
+            prefix_match_unit=16,
+            disable_hybrid_kv_cache_manager=False,
+        )
+        vllm_config.cache_config.block_size = 64
+        return worker.MooncakeStoreWorker(vllm_config, kv_config)
+
+    # The layout collective: a first pass records each stage's contribution.
+    contributions: list[object] = [None, None]
+    building = {"rank": 0}
+
+    def record(output, local, *, group):
+        assert group is pp_group.cpu_group
+        contributions[building["rank"]] = local
+        output[:] = [local] * len(output)
+
+    with patch.object(worker.MooncakeStoreWorker, "_init_lookup_key_prefixes"):
+        monkeypatch.setattr(torch.distributed, "all_gather_object", record)
+        for pp_rank in range(2):
+            building["rank"] = pp_rank
+            build(pp_rank)
+
+        def replay(output, local, *, group):
+            output[:] = contributions
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", replay)
+        stages = [build(pp_rank) for pp_rank in range(2)]
+
+    stage_prefixes = []
+    for stage in stages:
+        local: list[object] = []
+
+        def keep(output, local_prefixes, *, group, _local=local):
+            _local.append(local_prefixes)
+            output[:] = [local_prefixes] * len(output)
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", keep)
+        stage._init_lookup_key_prefixes()
+        stage_prefixes.append(local[0])
+
+    def gather_prefixes(output, local, *, group):
+        output[:] = stage_prefixes
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_prefixes)
+    for stage in stages:
+        stage._init_lookup_key_prefixes()
+    return store, stages
+
+
+def _stage_get_keys(stage, block_hashes, token_len, tail_key_boundaries):
+    """Keys the stage's real load path GETs for a hit of `token_len`."""
+    store = MagicMock()
+    thread = mooncake_store_worker.KVCacheStoreRecvingThread(
+        store_service=mooncake_store_worker.MooncakeStoreService(store),
+        token_databases=stage.token_dbs,
+        block_size=stage.block_size,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        coord=stage.coord,
+        group_participates=stage._group_store_participates(),
+        is_hma_required=True,
+    )
+    thread.request_queue = _TestRequestQueue()
+    for db in stage.token_dbs:
+        db.store_layout.prepare_values = lambda chunks, block_ids, shard_ids: (
+            [[0x1000]] * len(chunks),
+            [[16]] * len(chunks),
+            [0] * len(chunks),
+        )
+    store.batch_get_into_multi_buffers.side_effect = lambda keys, *_: [16] * len(keys)
+    thread._handle_request(
+        ReqMeta(
+            req_id="req",
+            token_len_chunk=token_len,
+            block_ids=tuple(list(range(1, 4)) for _ in stage.token_dbs),
+            block_hashes=block_hashes,
+            num_prompt_tokens=len(block_hashes) * 16,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=token_len,
+                can_load=True,
+                token_len=token_len,
+                tail_key_boundaries=tail_key_boundaries,
+                num_request_tokens=len(block_hashes) * 16,
+            ),
+        )
+    )
+    calls = store.batch_get_into_multi_buffers.call_args_list
+    return [key for call in calls for key in call.args[0]]
+
+
+def _stage_put_keys(stage, block_hashes, token_len):
+    """Keys the stage stores for a computed prefix of `token_len` tokens."""
+    keys = set()
+    for db, participates in zip(
+        stage.token_dbs, stage._group_store_participates(), strict=True
+    ):
+        if not participates:
+            continue
+        for _, _, block_hash in db.process_tokens(token_len, block_hashes):
+            keys.update(
+                db.store_layout.key_for(shard_id, block_hash)
+                for shard_id in db.store_layout.local_shard_ids
+            )
+    return keys
+
+
+@pytest.mark.cpu_test
+def test_pp_lookup_hit_is_servable_by_every_stage(tmp_path, monkeypatch):
+    """Under PP every stage keys per Store chunk, also for groups without local
+    layers, so the lookup on stage 0 checks every chunk the stages' GETs read:
+    after one intermediate chunk of the last stage is evicted, the hit stops
+    before it and no GET misses."""
+    store, stages = _build_pp_stages_with_empty_group(tmp_path, monkeypatch)
+    formats = [
+        {
+            db.metadata.store_namespace.split("@store_format:")[1].split("@")[0]
+            for db in stage.token_dbs
+        }
+        for stage in stages
+    ]
+    assert formats == [{"attention_head_major"}, {"attention_head_major"}]
+    assert stages[0]._group_store_participates() == [True, False]
+
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(9)]
+    present = set()
+    for stage in stages:
+        present |= _stage_put_keys(stage, hashes, 128)
+    # Eviction drops one intermediate chunk (tokens 80-96) of block 1 on the
+    # last stage, in group 0.
+    last_db = stages[1].token_dbs[0]
+    evicted = last_db.store_layout.key_for(
+        last_db.store_layout.local_shard_ids[0], hashes[5]
+    )
+    assert evicted in present
+    present.discard(evicted)
+    store.batch_is_exist.side_effect = lambda keys: [int(k in present) for k in keys]
+
+    hit = stages[0].lookup(144, hashes)
+    gets = [
+        _stage_get_keys(stage, hashes, hit.hit_length, hit.tail_key_boundaries)
+        for stage in stages
+    ]
+    assert hit.hit_length == 64
+    assert [
+        key for stage_gets in gets for key in stage_gets if key not in present
+    ] == []
 
 
 def test_save_decode_cache_keeps_transfer_path_enabled(tmp_path, monkeypatch):

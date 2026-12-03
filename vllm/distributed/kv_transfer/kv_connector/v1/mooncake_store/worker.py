@@ -235,6 +235,16 @@ def _resolve_attention_store_chunk(
     return attention_specs, logical_tp_size, store_shard_count, store_chunk_size
 
 
+def _stand_in_group(group: KVCacheGroup) -> KVCacheGroup | None:
+    """A one-layer stand-in for a group with no layers on this PP stage, so
+    the stage plans the group's Store geometry as the stages holding it do.
+    None when the group has no spec to stand in."""
+    specs = group.distinct_specs
+    if not specs:
+        return None
+    return replace(group, kv_cache_specs={"no_local_layers": specs[0]})
+
+
 def _rotate_list(values: list[_T], offset: int) -> list[_T]:
     return values[offset:] + values[:offset]
 
@@ -2035,6 +2045,9 @@ class MooncakeStoreWorker:
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
+        # Under PP, a stage without layers of a cache group plans the group's
+        # Store geometry as the stages holding it do (see _agree_pp_store_layout).
+        self._pp_uniform_store = self.pp_size > 1
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
@@ -2132,11 +2145,21 @@ class MooncakeStoreWorker:
                 if not group.prefix_cacheable:
                     plans.append(None)
                     continue
-                plan = self._make_store_group_plan(
-                    group,
-                    requested_store_tp_size,
-                    store_layout_cls,
-                    replication_factor,
+                plan_group = (
+                    _stand_in_group(group)
+                    if getattr(self, "_pp_uniform_store", False)
+                    and not group.layer_names
+                    else group
+                )
+                plan = (
+                    None
+                    if plan_group is None
+                    else self._make_store_group_plan(
+                        plan_group,
+                        requested_store_tp_size,
+                        store_layout_cls,
+                        replication_factor,
+                    )
                 )
                 if plan is None:
                     fallback_reason = (
@@ -2144,6 +2167,9 @@ class MooncakeStoreWorker:
                     )
                     break
                 plans.append(plan)
+
+        if getattr(self, "_pp_uniform_store", False):
+            fallback_reason = self._agree_pp_store_layout(fallback_reason, plans)
 
         if fallback_reason is None:
             if store_layout_cls is TokenMajorStoreLayout:
@@ -2173,6 +2199,66 @@ class MooncakeStoreWorker:
             store_namespace,
         )
         return None, store_namespace, None
+
+    def _agree_pp_store_layout(
+        self,
+        local_reason: str | None,
+        plans: Sequence[_StoreGroupPlan | None],
+    ) -> str | None:
+        """Every PP stage keeps the Store layout only if all stages
+        plan every group with the same chunk geometry; otherwise all fall back
+        to the rank-local namespace together (whose chunk is the group's block
+        on every stage). Collective over the PP group; every stage calls it."""
+        geometry = (
+            None
+            if local_reason is not None
+            else tuple(
+                None
+                if plan is None
+                else (
+                    plan.layout_cls.__name__,
+                    plan.store_chunk_size or plan.local_block_size,
+                    plan.local_block_size,
+                )
+                for plan in plans
+            )
+        )
+        gathered: list[Any] = [None] * self.pp_size
+        torch.distributed.all_gather_object(
+            gathered,
+            (local_reason, geometry),
+            group=get_pp_group().cpu_group,
+        )
+        for stage, (reason, _) in enumerate(gathered):
+            if reason is not None:
+                return local_reason or (
+                    f"PP-uniform Store layout: PP stage {stage} falls back ({reason})"
+                )
+        if len({stage_geometry for _, stage_geometry in gathered}) > 1:
+            return "PP-uniform Store layout: PP stages disagree on chunk geometry"
+        logger.info(
+            "Mooncake store PP-uniform layout: PP stage %d keeps the Store layout "
+            "for %d groups (%d without local layers, not stored by this stage)",
+            self.pp_rank,
+            sum(plan is not None for plan in plans),
+            sum(
+                1
+                for group in self._kv_cache_groups
+                if group.prefix_cacheable and not group.layer_names
+            ),
+        )
+        return None
+
+    def _group_store_participates(self) -> list[bool]:
+        """Groups this rank stores and loads: prefix-cacheable, and under PP
+        also holding layers on this stage (a stage without them would store
+        whole unused rows under the group, and its keys would not match the
+        stages that hold the group)."""
+        pp_uniform = getattr(self, "_pp_uniform_store", False)
+        return [
+            group.prefix_cacheable and (not pp_uniform or bool(group.layer_names))
+            for group in self._kv_cache_groups
+        ]
 
     def _build_token_databases(
         self,
@@ -2351,10 +2437,14 @@ class MooncakeStoreWorker:
                 for shard_rank in range(self.tp_size // factor)
             )
 
+        participates = self._group_store_participates()
         self._lookup_key_prefixes = tuple(
             db.store_layout.lookup_key_prefixes(
                 rank_namespaces(self._group_tp_replication_factors[g_idx])
             )
+            # A group this stage never stores adds no keys to a hit.
+            if participates[g_idx] or not getattr(self, "_pp_uniform_store", False)
+            else ()
             for g_idx, db in enumerate(self.token_dbs)
         )
         if self.pp_size > 1:
@@ -2431,9 +2521,16 @@ class MooncakeStoreWorker:
                         )
                     else:
                         self._device_regions[base_addr] = region_len
+            participates = self._group_store_participates()
             for group_id, (group, db) in enumerate(
                 zip(self._kv_cache_groups, self.token_dbs, strict=True)
             ):
+                if (
+                    getattr(self, "_pp_uniform_store", False)
+                    and not participates[group_id]
+                ):
+                    # No local layers: this stage never moves the group.
+                    continue
                 group_views = [
                     cache_by_layer[name]
                     for name in group.layer_names
@@ -2577,9 +2674,7 @@ class MooncakeStoreWorker:
                 enable_group_semantics=self.enable_group_semantics,
                 supports_group_ids=self._supports_group_ids,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=[
-                    group.prefix_cacheable for group in self._kv_cache_groups
-                ],
+                group_participates=self._group_store_participates(),
                 store_ttls=self._store_ttls,
             )
             self.kv_send_thread.start()
@@ -2597,9 +2692,7 @@ class MooncakeStoreWorker:
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=[
-                    group.prefix_cacheable for group in self._kv_cache_groups
-                ],
+                group_participates=self._group_store_participates(),
                 is_hma_required=self._is_hma_required,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
