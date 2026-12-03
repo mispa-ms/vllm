@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
+import os
+
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -242,7 +246,9 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                 input_scale,
                 weight_scale,
                 out_dtype=out_dtype,
-                backend="cute-dsl",
+                backend=_k31_prefill_backend(
+                    input_mxfp8, weight, input_scale, weight_scale, out_dtype, N, K
+                ),
             )
         if padded_n != N:
             output = output[:, :N].contiguous()
@@ -400,6 +406,80 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
         return None
     runner(inputs=inputs, tactic=tactic)
     return out
+
+
+# Kimi K3 P/D prefill engines (VLLM_PD_ROLE=prefill; K31_MXFP8_PREFILL_BACKEND=auto
+# or cute-dsl overrides): the TP1 prefill shapes of the Kimi K3 MXFP8 linears (KDA
+# in_proj, KDA o_proj / shared expert down, shared expert gate_up) from 512 rows run
+# on FlashInfer's cuDNN or CUTLASS mm_mxfp8 backends (same operands, FP32
+# accumulation). Eager calls take cuDNN for the larger GEMMs (KDA in_proj from 2048
+# rows, any shape from 8192 rows), where its host-side plan cost is hidden, else
+# CUTLASS. cuDNN cannot build a plan under stream capture: the first eager call of a
+# shape builds the plans of every row bucket up to its rows, and a captured call
+# takes cuDNN only where that plan exists, else cute-dsl.
+_K31_PF_NK = frozenset({(49376, 7168), (7168, 12288), (12288, 7168), (7168, 6144)})
+_K31_PF_MIN_ROWS = 512
+_K31_CUDNN_PLANS: set = set()  # (N, K, row bucket) with a built plan
+_K31_CUDNN_SEEN: set = set()  # (N, K, rows) of the eager calls that built them
+
+
+@functools.cache
+def _k31_prefill_auto() -> bool:
+    default = "auto" if envs.VLLM_PD_ROLE == "prefill" else "cute-dsl"
+    return os.environ.get("K31_MXFP8_PREFILL_BACKEND", default) == "auto"
+
+
+def _k31_cudnn_bucket(m: int):
+    # FlashInfer's cuDNN plan cache key for m rows; None (no cuDNN under capture)
+    # if this FlashInfer has no such helper.
+    try:
+        from flashinfer.gemm.gemm_base import (
+            _MM_MXFP8_TUNING_CONFIG,
+            _effective_cache_m,
+        )
+
+        return _effective_cache_m(_MM_MXFP8_TUNING_CONFIG, m)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _k31_build_cudnn_plans(a, b, a_descale, b_descale, out_dtype, n: int, k: int):
+    rows = a.shape[0]
+    if (n, k, rows) in _K31_CUDNN_SEEN:
+        return
+    _K31_CUDNN_SEEN.add((n, k, rows))
+    # Swizzled scales are contiguous per 128-row tile.
+    sf_tile = a_descale.numel() // -(-rows // 128)
+    for m in range(_K31_PF_MIN_ROWS, rows + 1, 128):
+        bucket = _k31_cudnn_bucket(m)
+        if bucket is None or (n, k, bucket) in _K31_CUDNN_PLANS:
+            continue
+        try:
+            vllm_flashinfer.mm_mxfp8(
+                a[:m],
+                b,
+                a_descale[: m // 128 * sf_tile],
+                b_descale,
+                out_dtype=out_dtype,
+                backend="cudnn",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning_once(
+                "cuDNN MXFP8 plan N=%d K=%d M=%d failed: %s", n, k, m, repr(e)[:200]
+            )
+            return
+        _K31_CUDNN_PLANS.add((n, k, bucket))
+
+
+def _k31_prefill_backend(a, b, a_descale, b_descale, out_dtype, n: int, k: int):
+    rows = a.shape[0]
+    if rows < _K31_PF_MIN_ROWS or (n, k) not in _K31_PF_NK or not _k31_prefill_auto():
+        return "cute-dsl"
+    if torch.cuda.is_current_stream_capturing():
+        cudnn = (n, k, _k31_cudnn_bucket(rows)) in _K31_CUDNN_PLANS
+        return "cudnn" if cudnn else "cute-dsl"
+    _k31_build_cudnn_plans(a, b, a_descale, b_descale, out_dtype, n, k)
+    return "cudnn" if rows >= 8192 or (n == 49376 and rows >= 2048) else "cutlass"
 
 
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
