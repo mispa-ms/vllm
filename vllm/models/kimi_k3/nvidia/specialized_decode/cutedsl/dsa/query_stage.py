@@ -232,14 +232,15 @@ def compile_norm(batch, heads, pitch):
 
 
 @cache
-def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64):
+def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64, max_ctas=32):
     """QueryWait of one batch of rows under DCP (else None; `cap`: the q mailbox
-    rows). Shared by every DSA layer: the mailbox is a launch argument."""
+    rows; `max_ctas`: its CTA cap, QueryWait). Shared by every DSA layer: the
+    mailbox is a launch argument."""
     if not dcp:
         return None
     q_bytes = 1 if fp8 else 2
     mailbox = fake((cap, q_heads, 576 * q_bytes), None, torch.uint8)
-    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes)
+    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes, max_ctas)
     return cute.compile(wait, mailbox, make_fake_stream())
 
 

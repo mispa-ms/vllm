@@ -235,11 +235,14 @@ class QueryWait:
     chunk is the sentinel. It first waits for the MlaQuery before it, so the KV
     insert is complete too when the main stream joins."""
 
-    def __init__(self, batch, gathered, q_heads, q_bytes):
+    def __init__(self, batch, gathered, q_heads, q_bytes, max_ctas=32):
         self.row = 36 * q_bytes  # 16 B chunks per head row
         self.token, self.q_heads = gathered * self.row, q_heads
         self.chunks = batch * self.token
-        self.ctas = min(32, -(-self.chunks // (256 * 8)))
+        # `max_ctas`: 32 beside the indexer (fork: it spins while the main stream
+        # scores); in stream order (wait) it runs alone, so more CTAs read the
+        # landed mailbox faster.
+        self.ctas = min(max_ctas, -(-self.chunks // (256 * 8)))
 
     @cute.jit
     def __call__(self, *args):

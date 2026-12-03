@@ -52,6 +52,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 import vllm.envs as envs
 from vllm.cute_utils import recast_val
+from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import index_planes, packed_row_words
 
 from ..common.host import (
     dynamic_fake,
@@ -451,6 +452,10 @@ def score_epilogue(q: int) -> tuple[int, int]:
     At q = 8 (256 MMA columns a tile) one accumulator whose rows two warpgroups
     split hides the per-row BF16 head-sum chains; smaller q keep the
     double-buffered accumulators, faster there."""
+    if q == 6:
+        # DSpark k = 5 verify: two accumulators, each split over two warpgroups
+        # (3 rows each); measured faster at q = 6, same logits bit for bit.
+        return (2, 2)
     return (1, 2) if q == 8 else (EPI_GROUPS, EPI_SPLIT)
 
 
@@ -2161,10 +2166,14 @@ class IndexerLocalTopk:
         exchange: int = 0,
         clusters: int = 1,
         split_from: int | None = None,
+        planes: int = 1,
     ):
         assert n % 32 == 0 and n < 1 << LOCAL_ABOVE_BITS and pitch % 512 == 0
         assert clusters == 1 or (exchange > 0 and 1 < clusters <= CLUSTER_MAX)
         self.rows, self.n, self.pitch = rows, n, pitch
+        # B' bit planes (dcp_topk_merge.index_planes): plane p carries bit 16 + p of
+        # a key's local index, words n + p * n / 32 + j // 32.
+        self.planes = planes
         # exchange (W > 0): also push each row's B' words into every rank's
         # TopkExchange slot (topk_exchange.py) for ExchangeMerge.
         self.exchange = exchange
@@ -2204,7 +2213,7 @@ class IndexerLocalTopk:
         """The row's B' words (staged in shared memory by this CTA: `staged`
         the n key words, `plane` the bit-plane words) -> every rank's exchange
         slot [epoch parity, rank, row] as LL pairs (topk_exchange.ll_push)."""
-        words = self.n + self.n // 32
+        words = self.n + self.planes * (self.n // 32)
         pairs = (words + 1) // 2
         cute.arch.sync_threads()
         ep = epoch[row] + Int32(1)
@@ -2241,12 +2250,14 @@ class IndexerLocalTopk:
                 st_cluster_u32(staged.iterator + slot, 0, value)
             else:
                 staged[slot] = value
-        if (index >> 16) != 0:
-            bit = Uint32(1) << Uint32(slot % 32)
-            if cutlass.const_expr(remote):
-                or_cluster_u32(bit_plane.iterator + slot // 32, 0, bit)
-            else:
-                shared_or(bit_plane.iterator + slot // 32, bit)
+        for p in cutlass.range_constexpr(self.planes):
+            if ((index >> (16 + p)) & 1) != 0:
+                bit = Uint32(1) << Uint32(slot % 32)
+                at = p * (self.n // 32) + slot // 32
+                if cutlass.const_expr(remote):
+                    or_cluster_u32(bit_plane.iterator + at, 0, bit)
+                else:
+                    shared_or(bit_plane.iterator + at, bit)
 
     @cute.jit
     def candidate(self, step: cutlass.Constexpr[int], key, index, state, smem, args):
@@ -2321,7 +2332,8 @@ class IndexerLocalTopk:
         tops = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         low_hist = smem.allocate_tensor(Uint32, cute.make_layout(LOW), 16)
-        plane = smem.allocate_tensor(Uint32, cute.make_layout(N // 32), 16)
+        plane_words = self.planes * (N // 32)
+        plane = smem.allocate_tensor(Uint32, cute.make_layout(plane_words), 16)
         staged = plane  # (unused without exchange)
         if cutlass.const_expr(self.exchange > 0):
             # The row's key words for the push (zero when unwritten).
@@ -2340,7 +2352,7 @@ class IndexerLocalTopk:
             hist[b] = Uint32(0)
         if tid < LOW:
             low_hist[tid] = Uint32(0)
-        if tid < N // 32:
+        if tid < plane_words:
             plane[tid] = Uint32(0)
         if cutlass.const_expr(self.exchange > 0):  # noqa: SIM102
             if tid < N:
@@ -2396,19 +2408,23 @@ class IndexerLocalTopk:
             # Every key, in key order (zero words past the count).
             for j in cutlass.range(tid, N, SELECT_THREADS, unroll=1):
                 word = Uint32(0)
-                high = False
+                index = Int32(0)
                 if j < length:
                     key = order16(load_u16(address + Int64(j) * 2))
                     word = (key << Uint32(16)) | (Uint32(0xFFFF) - Uint32(j & 0xFFFF))
-                    high = (j >> 16) != 0
+                    index = j
                 out[row, j] = Int32(word)
-                bits = cute.arch.vote_ballot_sync(high)
-                if lane == 0:
-                    out[row, N + j // 32] = Int32(bits)
                 if cutlass.const_expr(self.exchange > 0):
                     staged[j] = word
+                for p in cutlass.range_constexpr(self.planes):
+                    high = ((index >> (16 + p)) & 1) != 0
+                    bits = cute.arch.vote_ballot_sync(high)
+                    at = p * (N // 32) + j // 32
                     if lane == 0:
-                        plane[j // 32] = recast_val(bits, Uint32)
+                        out[row, N + at] = Int32(bits)
+                    if cutlass.const_expr(self.exchange > 0):  # noqa: SIM102
+                        if lane == 0:
+                            plane[at] = recast_val(bits, Uint32)
             if tid == 0:
                 valid[row] = cutlass.max(length, Int32(0))
         else:
@@ -2578,7 +2594,7 @@ class IndexerLocalTopk:
                 cand_index,
             )
         cute.arch.sync_threads()
-        if tid < N // 32:
+        if tid < self.planes * (N // 32):
             out[row, N + tid] = Int32(plane[tid])
         if tid == 0:
             valid[row] = Int32(N)
@@ -2759,7 +2775,7 @@ class IndexerLocalTopk:
             cute.arch.cluster_arrive()  # release: the words staged in CTA 0
             cute.arch.cluster_wait()  # acquire; no CTA reads a peer after this
             if crank == 0:
-                if tid < N // 32:
+                if tid < self.planes * (N // 32):
                     out[row, N + tid] = Int32(plane[tid])
                 if tid == 0:
                     valid[row] = Int32(N)
@@ -2845,7 +2861,7 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
         )
         pitch = -(-max_local_len // 512) * 512
         capacity = max_rows * pitch
-        width, fill = local_topk + local_topk // 32, 0
+        width, fill = packed_row_words(local_topk), 0
     else:
         # Request-compact rows: at most every row a whole context (requests
         # may share their prefix blocks, so the cache size does not bound
@@ -2909,6 +2925,7 @@ def compile_indexer(
     page=PAGE,
     fp4=False,
     exchange=0,
+    planes=1,
 ):
     """The score and select kernels of one (rows, q) for an indexer cache layout
     (every DSA layer's is the same). DCP (`pitch`): DeepGEMM-layout logits and,
@@ -2943,12 +2960,14 @@ def compile_indexer(
         if pitch:
             if not packed:
                 return score_kernel, None
-            width = topk + topk // 32
+            width = packed_row_words(topk, planes)
             out = fake((rows, width), (width, 1), torch.int32, 4)
             valid = fake((rows,), (1,), torch.int32, 4)
             clusters = local_cluster(exchange, rows) if exchange else 1
             split = local_split(exchange, rows) if exchange else None
-            local = IndexerLocalTopk(rows, topk, pitch, exchange, clusters, split)
+            local = IndexerLocalTopk(
+                rows, topk, pitch, exchange, clusters, split, planes=planes
+            )
             peers = dynamic_fake(1, torch.int64)
             epoch = dynamic_fake(1, torch.int32)
             xargs = peers, epoch, Int32(0), Int32(1)
@@ -2995,6 +3014,8 @@ class FusedIndexer:
         self.indexer, self.device, self.page = indexer, device, page
         self.topk = local_topk or indexer.topk_tokens
         self.packed = packed and local_topk > 0
+        # The B' rows' bit planes (the merge's, dcp_topk_merge.index_planes).
+        self.planes = index_planes()
         self.fp4 = is_fp4_cache(cache)
         blocks, unit = cache.shape[0], cache.stride(0)
         row = FP4_ROW if self.fp4 else DIM  # key bytes per token
@@ -3048,7 +3069,9 @@ class FusedIndexer:
         packed = self.packs(rows)
         args += (self.device.index, self.ids is not None, self.pitch, packed)
         release = (rows, q) not in self.hold
-        return compile_indexer(*args, release=release, page=self.page, fp4=self.fp4)
+        return compile_indexer(
+            *args, release=release, page=self.page, fp4=self.fp4, planes=self.planes
+        )
 
     def exchanges(self, rows):
         """DCP: whether `run_exchange` serves `rows` rows (the exchange and
@@ -3076,7 +3099,9 @@ class FusedIndexer:
         args: tuple = rows, q, self.topk, self.ctas, keys, scales, logits, tops
         args += (self.device.index, False, self.pitch, True)
         world = self.exchange.world
-        _, local = compile_indexer(*args, page=self.page, fp4=self.fp4, exchange=world)
+        _, local = compile_indexer(
+            *args, page=self.page, fp4=self.fp4, exchange=world, planes=self.planes
+        )
         topk = self.indexer.topk_tokens
         merge = ExchangeMerge(
             self.exchange, self.workspace, rows, topk, self.page, emit_ids
