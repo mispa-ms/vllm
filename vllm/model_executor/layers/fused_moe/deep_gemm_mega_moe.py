@@ -234,6 +234,48 @@ MEGA_MOE_FP8_BLOCK_SM90 = replace(
 )
 
 
+_DEP_DECODE_BLOCK_M_DONE = False
+
+
+def _dep_decode_block_m(
+    vllm_config: VllmConfig, weight_format: MegaMoEWeightFormat
+) -> None:
+    """NVFP4 MegaMoE BLOCK_M 128 on every rank of a DEP decode instance.
+
+    DeepGEMM's host picks the NVFP4 MegaMoE BLOCK_M per launch from the mean tokens
+    per expert, but under DEP every rank waits for the busiest one, whose hot experts
+    spill into a second M block. One fixed BLOCK_M of 128 on every rank was never slower
+    on a DEP28 decode step (up to about 1 ms per step faster) and is bitwise the same
+    (row results do not depend on the M tiling). Applies once per process, before any
+    DeepGEMM call reads the knob, when the instance is a P/D decode pool (kv_consumer,
+    or VLLM_PD_ROLE=decode) with DEP MoE (attention TP 1, data parallel > 1)
+    and the environment sets no MegaMoE tile itself (DG_NVFP4_MOE_BLOCK_M /
+    DG_NVFP4_MOE_BLOCK_K win).
+    """
+    global _DEP_DECODE_BLOCK_M_DONE
+    if _DEP_DECODE_BLOCK_M_DONE:
+        return
+    _DEP_DECODE_BLOCK_M_DONE = True
+    if not weight_format.uses_nvfp4_api:
+        return
+    if any(k in os.environ for k in ("DG_NVFP4_MOE_BLOCK_M", "DG_NVFP4_MOE_BLOCK_K")):
+        return
+    from vllm.k31_served_defaults import pd_role
+
+    parallel = vllm_config.parallel_config
+    if (
+        pd_role(vllm_config) != "decode"
+        or parallel.tensor_parallel_size != 1
+        or parallel.data_parallel_size <= 1
+    ):
+        return
+    os.environ["DG_NVFP4_MOE_BLOCK_M"] = "128"
+    logger.info(
+        "DEP decode (TP 1, DP %d): NVFP4 MegaMoE BLOCK_M 128 on every rank",
+        parallel.data_parallel_size,
+    )
+
+
 def check_deep_gemm_mega_moe_supported(
     device: torch.device,
     hidden_size: int,
@@ -347,6 +389,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        _dep_decode_block_m(vllm_config, weight_format)
         device = torch.get_default_device()
         if device.type != current_platform.device_type:  # meta under ipc_cache
             device = torch.device(
