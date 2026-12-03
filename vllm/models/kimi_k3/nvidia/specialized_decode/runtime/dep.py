@@ -236,7 +236,9 @@ class DepKda:
         policies = {b: (pitch, 0) for b in batches}
         if q > 1:
             policies.update({(b // q, q): (pitch, 0) for b in batches if b % q == 0})
-        self.core = PreparedKda(attention, policies, is_conv_state_dim_first())
+        self.core = PreparedKda(
+            attention, policies, is_conv_state_dim_first(), persistent_scan=True
+        )
         device, cap = runtime.device, max(batches)
         if "dep.kda.projected" not in runtime.buffers:
             runtime.buffers["dep.kda.projected"] = torch.empty(

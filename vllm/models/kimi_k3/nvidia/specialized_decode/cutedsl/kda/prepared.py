@@ -19,6 +19,7 @@ from . import fused_ws, specialized
 from .fused import KdaFused
 from .fused_ws import KdaFusedWS
 from .kernel import KdaSplit, KdaSplitB
+from .persistent import KdaSplitPS
 from .specialized import KdaWS
 from .split_ws import KdaSplitWS, KdaSplitWSGlobal
 from .stream import KdaStream
@@ -215,7 +216,17 @@ def stream_ctas(items, device):
     return -(-items // per)
 
 
-def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False):
+def core(
+    specs,
+    heads,
+    gate_mode,
+    has_bias,
+    device,
+    tokens,
+    record,
+    fused=False,
+    persistent=False,
+):
     """The KDA core for a step shape: KdaWS, KdaStream, KdaWide or KdaSplit by the
     per-kind (request, head) item thresholds above (DEP's 96-head RecoverSSM
     verify takes KdaStream below KdaWS: TP1 R1 split / wide / stream 14.3 / 13.0 /
@@ -234,6 +245,13 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
                 per = max(2, -(-items // sms))
                 ctas = -(-items // per)
                 mode = gate_mode % 2
+                if persistent:
+                    # The DEP build (every head on one rank): KdaSplitWSGlobal's
+                    # prep and a persistent pipelined scan, one CTA per SM (every
+                    # output bitwise equal to KdaFusedWS).
+                    return KdaSplitPS(
+                        heads, tokens, mode, has_bias, *streamed, items, rq, sms
+                    )
                 if KDA_SPLIT:
                     cls = (
                         KdaSplitWSGlobal if items in SPLIT_GLOBAL_ITEMS else KdaSplitWS
@@ -274,11 +292,21 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
 
 @cache
 def executable(
-    specs, heads, gate_mode, has_bias, device, tokens=1, record=False, fused=False
+    specs,
+    heads,
+    gate_mode,
+    has_bias,
+    device,
+    tokens=1,
+    record=False,
+    fused=False,
+    persistent=False,
 ):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
-    kernel = core(specs, heads, gate_mode, has_bias, device, tokens, record, fused)
+    kernel = core(
+        specs, heads, gate_mode, has_bias, device, tokens, record, fused, persistent
+    )
     with torch.accelerator.device_index(device):
         if not isinstance(kernel, KdaSplitWS):
             return cute.compile(
@@ -317,7 +345,10 @@ def decode_conv_weight(weight):
 
 
 class PreparedKda:
-    def __init__(self, attention, policies, conv_dim_first):
+    """`persistent_scan`: the deferred RecoverSSM verify steps that would run
+    KdaFusedWS run KdaSplitPS (set by the DEP build, which holds every head)."""
+
+    def __init__(self, attention, policies, conv_dim_first, persistent_scan=False):
         bias, dt = attention.conv1d.bias, attention.dt_bias
         self.heads = attention.A_log.numel()
         self.dim, self.has_bias = self.heads * 128, bias is not None
@@ -336,6 +367,7 @@ class PreparedKda:
         self.lower_bound = attention.gate_lower_bound
         self.fused = False  # set by prepare_caches (deferred_supported)
         self.flushes = set()  # deferred steps that fold the replays first (keys)
+        self.persistent_scan = persistent_scan
 
     @torch.no_grad()
     def process_weights_after_loading(self, attention):
@@ -388,6 +420,7 @@ class PreparedKda:
                 *(self.heads, mode, self.has_bias, self.device.index, tokens),
                 record,
                 fused,
+                self.persistent_scan,
             )
         return self
 
