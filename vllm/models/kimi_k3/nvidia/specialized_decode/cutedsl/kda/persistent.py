@@ -17,7 +17,9 @@ memory) followed by a persistent scan instead of one scan CTA per item:
   four rows per key chunk (each operand load feeds four rows instead of two);
 - a tail warpgroup (thread = channel) runs item j's q x q solve, gated RMSNorm,
   corrections and outputs while the scan group works on item j + 1 (the dots
-  are double-buffered and handed over by mbarrier).
+  are double-buffered and handed over by mbarrier);
+- with QUANT_OUT, the tail stages the BF16 outputs in shared memory and producer
+  warps 1-3 write their MXFP8 codes and scales (see outquant).
 
 Every per-row and per-channel operation is KdaSplitWS's (the same instructions in
 the same order per value): outputs, checkpoints, corrections and records are
@@ -25,13 +27,15 @@ bitwise equal to KdaSplitWS / KdaFusedWS."""
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
 from ..common.primitives import (
     add_rn,
     alloc,
     at,
+    bits_float,
     copy_g2s,
+    float_bits,
     fma,
     fma2,
     launch,
@@ -43,6 +47,13 @@ from ..common.primitives import (
 from .fused import a_index, b_index
 from .fused_ws import COPY_BYTES, PAGE_BYTES, K, load_shared_f32x4
 from .kernel import reciprocal, sqrt_approx, triton_sigmoid
+from .outquant import (
+    bf16x2_e4m3x2,
+    mx_scale,
+    padded_cols,
+    scale_index,
+    store_global_u32x2,
+)
 from .specialized import (
     fence_async_shared,
     set_max_registers,
@@ -55,6 +66,7 @@ from .split_ws import (
     GROUP_THREADS,
     LANES,
     PREP_THREADS,
+    QUANT_ARG,
     ROWS,
     KdaSplitWS,
     store_shared_f32x4,
@@ -73,6 +85,7 @@ SCAN_REGISTERS = (  # 208: the rest of the 64K registers
     * 8
 )
 TAIL_BARRIER = 4  # named barrier of the tail warpgroup
+OQ_THREADS = 96  # producer warps 1-3: the output quant (QUANT_OUT)
 
 
 def dot_rows(tokens):
@@ -204,11 +217,17 @@ class KdaSplitPS(KdaSplitWS):
         raws = alloc(smem, Uint8, (Bn, self.block_bytes), align=128)
         dots = alloc(smem, Float32, (2, K, 2 * T + 1))
         out_sums = alloc(smem, Float32, (2, 8, 4))
-        bars = alloc(smem, cutlass.Uint64, 2 * P + 2 * Bn + 4, align=8).iterator
+        bars = alloc(smem, cutlass.Uint64, 2 * P + 2 * Bn + 8, align=8).iterator
         ckpt = alloc(smem, Int32, (P,))  # the page slot holds a checkpoint to store
+        oq_s, oq_info = None, None
+        if cutlass.const_expr(self.QUANT_OUT):
+            # Each item's staged BF16 outputs (two buffers) and (first row, head).
+            oq_s = alloc(smem, BFloat16, (2, T, K), align=16)
+            oq_info = alloc(smem, Int32, (2, 2))
         page_full, page_empty = bars, bars + P
         blk_full, blk_empty = bars + 2 * P, bars + 2 * P + Bn
-        dots_full, dots_empty = bars + 2 * P + 2 * Bn, bars + 2 * P + 2 * Bn + 2
+        out_full, out_empty = bars + 2 * P + 2 * Bn, bars + 2 * P + 2 * Bn + 2
+        dots_full, dots_empty = bars + 2 * P + 2 * Bn + 4, bars + 2 * P + 2 * Bn + 6
         if tid == 0:
             for i in cutlass.range_constexpr(P):
                 cute.arch.mbarrier_init(page_full + i, 1)
@@ -217,6 +236,8 @@ class KdaSplitPS(KdaSplitWS):
                 cute.arch.mbarrier_init(blk_full + i, 1)
                 cute.arch.mbarrier_init(blk_empty + i, TAIL_THREADS)
             for i in cutlass.range_constexpr(2):
+                cute.arch.mbarrier_init(out_full + i, TAIL_THREADS)
+                cute.arch.mbarrier_init(out_empty + i, OQ_THREADS)
                 cute.arch.mbarrier_init(dots_full + i, GROUP_THREADS)
                 cute.arch.mbarrier_init(dots_empty + i, TAIL_THREADS)
             cute.arch.mbarrier_init_fence()
@@ -258,14 +279,22 @@ class KdaSplitPS(KdaSplitWS):
                     wait(page_empty + j % P, (j // P) % 2, scope="cta")
                     self.ckpt_store(args, pages, ckpt, j, first, stride)
                 wait_bulk_all()
+            if cutlass.const_expr(self.QUANT_OUT):  # noqa: SIM102
+                if tid >= 32:
+                    self.quant_items(
+                        args, tid - 32, count, oq_s, oq_info, out_full, out_empty
+                    )
         else:
             if tid >= PS_THREADS:
                 set_max_registers(TAIL_REGISTERS, increase=False)
                 # The tail overwrites the records the prep reads.
                 cute.arch.griddepcontrol_wait()
+                oq = None
+                if cutlass.const_expr(self.QUANT_OUT):
+                    oq = (oq_s, oq_info, out_full, out_empty)
                 self.tail_items(
                     args, tid - PS_THREADS, count, raws, dots, out_sums, blk_empty,
-                    dots_full, dots_empty,
+                    dots_full, dots_empty, oq,
                 )  # fmt: skip
             else:
                 set_max_registers(SCAN_REGISTERS, increase=True)
@@ -382,18 +411,22 @@ class KdaSplitPS(KdaSplitWS):
     @cute.jit
     def tail_items(
         self, args, p, count, raws, dots_all, out_sums_all, blk_empty, dots_full,
-        dots_empty,
+        dots_empty, oq=None,
     ):  # fmt: skip
         """Per item (tail thread p = channel c), once the scan group has handed over
         its 2q row dots: the q x q substitution and the gated RMSNorm with all q
         tokens on one thread (KdaSplitWS's per-value operations in the same order;
         the 32-channel squared sums over the same warp lanes), the corrections and
-        the outputs; then the dots buffer and the block back."""
+        the outputs (with `oq`: staged for the output quant); then the dots
+        buffer, the staged outputs and the block back."""
         output, corrections, eps = args[10], args[18], args[15]
         T: cutlass.Constexpr = self.tokens
         Bn: cutlass.Constexpr = self.BLOCKS
         c, lane, w = p, p % 32, p // 32
         nw = args[12][c]
+        oq_s, oq_info, out_full, out_empty = None, None, None, None
+        if cutlass.const_expr(oq is not None):
+            oq_s, oq_info, out_full, out_empty = oq
         dots = dots_all[0, None, None]
         out_sums = out_sums_all[0, None, None]
         for j in cutlass.range(count, unroll=1):
@@ -403,6 +436,17 @@ class KdaSplitPS(KdaSplitWS):
             ops = self.block_views(at(raws, j % Bn, 0))
             xv_s, kp_s, dn_s, u_s, v_s, g_s, beta_s, pr_s, meta = ops
             b = 0
+            oq_slot = None
+            if cutlass.const_expr(oq is not None):
+                # The producer warps have quantized item j - 2 out of this buffer.
+                if j >= 2:
+                    wait(out_empty + j % 2, (j // 2 - 1) % 2, scope="cta")
+                if p == 0:
+                    oq_info[j % 2, 0] = Int32(-1)
+                    if meta[b, 0] != 0:
+                        oq_info[j % 2, 0] = meta[b, 3]
+                    oq_info[j % 2, 1] = meta[b, 2]
+                oq_slot = oq_s[j % 2, None, None]
             if meta[b, 0] != 0:
                 head, token, rec = meta[b, 2], meta[b, 3], meta[b, 5]
                 us_new = zeros(T, Float32)
@@ -430,10 +474,64 @@ class KdaSplitPS(KdaSplitWS):
                     rstd = reciprocal(sqrt_approx(variance))
                     sigmoid_gate = triton_sigmoid(Float32(g_s[b, t, c]))
                     result = outs[t] * rstd * nw * sigmoid_gate
-                    output[token + t, head * K + c] = BFloat16(result)
+                    if cutlass.const_expr(oq is None):
+                        output[token + t, head * K + c] = BFloat16(result)
+                    else:
+                        oq_slot[t, c] = BFloat16(result)
             # Every tail thread is past its reads of the dots and the block.
             cute.arch.mbarrier_arrive(dots_empty + j % 2)
+            if cutlass.const_expr(oq is not None):
+                cute.arch.mbarrier_arrive(out_full + j % 2)  # outputs staged
             cute.arch.mbarrier_arrive(blk_empty + j % Bn)
+
+    @cute.jit
+    def quant_items(self, args, p, count, oq_s, oq_info, out_full, out_empty):
+        """The output quant (producer warps 1-3, thread p < 96): per item, once the
+        tail has staged its BF16 outputs, eight values per thread (one 16-byte
+        shared load), four threads per 32-value block (fmax over the eight
+        magnitudes, then xor-shuffles 1 and 2), the block's E8M0 scale and inverse,
+        four bf16x2 -> e4m3x2 conversions and one 8-byte code store; thread 4 k
+        writes the scale. Then the staging buffer back to the tail."""
+        output = args[10]
+        codes, scales = args[QUANT_ARG], args[QUANT_ARG + 1]
+        T: cutlass.Constexpr = self.tokens
+        PASSES: cutlass.Constexpr = -(-(T * K) // (8 * OQ_THREADS))
+        cols: cutlass.Constexpr = padded_cols(output.shape[1])
+        for j in cutlass.range(count, unroll=1):
+            wait(out_full + j % 2, (j // 2) % 2, scope="cta")
+            row0, head = oq_info[j % 2, 0], oq_info[j % 2, 1]
+            if row0 >= 0:
+                for k in cutlass.range_constexpr(PASSES):
+                    unit = p + OQ_THREADS * k  # 8-value unit: token unit // 16
+                    t, c0 = unit // 16, 8 * (unit % 16)
+                    valid = unit < T * 16
+                    # Every lane runs the block shuffles (full mask): past the last
+                    # unit a lane reads token 0 and stores nothing.
+                    if unit >= T * 16:
+                        t = Int32(0)
+                    words = load_shared_f32x4(at(oq_s, j % 2, t, c0))
+                    amax = Float32(0)
+                    for i in cutlass.range_constexpr(4):
+                        w = Uint32(float_bits(words[i]))
+                        lo = bits_float(w << 16)
+                        hi = bits_float(w & 0xFFFF0000)
+                        amax = cute.arch.fmax(amax, abs(lo))
+                        amax = cute.arch.fmax(amax, abs(hi))
+                    amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1))
+                    amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 2))
+                    e, inv = mx_scale(amax)
+                    pair = [bf16x2_e4m3x2(float_bits(words[i]), inv) for i in range(4)]
+                    lo_word = (pair[0] & 0xFFFF) | (pair[1] << 16)
+                    hi_word = (pair[2] & 0xFFFF) | (pair[3] << 16)
+                    if valid:
+                        store_global_u32x2(
+                            at(codes, row0 + t, head * K + c0), lo_word, hi_word
+                        )
+                    if valid:  # noqa: SIM102
+                        if unit % 4 == 0:
+                            idx = scale_index(row0 + t, head * 4 + c0 // 32, cols)
+                            scales[idx] = Uint8(e)
+            cute.arch.mbarrier_arrive(out_empty + j % 2)
 
     @cute.jit
     def replay(

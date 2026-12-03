@@ -56,6 +56,7 @@ from ..common.primitives import (
 from .fused import a_index, b_index, pair_count
 from .fused_ws import COPY_BYTES, META, PAGE_BYTES, K, KdaFusedWS, load_shared_f32x4
 from .kernel import mul_rn, reciprocal, sqrt_approx, triton_exp, triton_sigmoid
+from .outquant import padded_cols, scale_index
 from .specialized import fence_async_shared, load_shared_u32x2, store_bulk, sync_threads
 from .wide import load_weight_bf16x4
 
@@ -67,6 +68,9 @@ load_weight_u32x4 = partial(load_words, count=4, cache_policy="nc", word_type="u
 ROWS, LANES, CHUNKS = 4, 8, 4
 PREP_THREADS, GROUP_THREADS = 128, 256
 SCAN_MIN_BLOCKS = 2
+# Kernel operand of the MXFP8 output's codes (QUANT_OUT; the scales at + 1): the
+# last two operands, after the operand-block workspace.
+QUANT_ARG = -2
 
 
 @asm()
@@ -139,6 +143,9 @@ class KdaSplitWS(KdaFusedWS):
     #   after it, so the wait does not first wait on the A_log load.
     SMEM_DECAYS = PREP_BULK = NORMD = FBFRAG = A_EXP_AFTER_WAIT = False
     FAS_PAD = CPF = 0
+    # The MXFP8 output (E4M3 codes + 128x4-swizzled E8M0 scales, see outquant)
+    # instead of the BF16 one: set on KdaSplitPS instances before compiling.
+    QUANT_OUT = False
 
     def __init__(
         self, heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq
@@ -589,7 +596,16 @@ class KdaSplitWS(KdaFusedWS):
             if p == 0:
                 meta[blk, 0] = 0
             for t in cutlass.range_constexpr(T):
-                output[token + t, head * K + c] = BFloat16(0)
+                if cutlass.const_expr(self.QUANT_OUT):
+                    # A padded row's codes and scales (quantized zeros).
+                    codes, scales = args[QUANT_ARG], args[QUANT_ARG + 1]
+                    codes[token + t, head * K + c] = Uint8(0)
+                    if c % 32 == 0:
+                        cols: cutlass.Constexpr = padded_cols(output.shape[1])
+                        idx = scale_index(token + t, head * 4 + c // 32, cols)
+                        scales[idx] = Uint8(0)
+                else:
+                    output[token + t, head * K + c] = BFloat16(0)
 
     # ------------------------------------------------------------------ scan kernel
     @cute.kernel

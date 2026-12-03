@@ -19,6 +19,7 @@ from . import fused_ws, specialized
 from .fused import KdaFused
 from .fused_ws import KdaFusedWS
 from .kernel import KdaSplit, KdaSplitB
+from .outquant import scale_bytes
 from .persistent import KdaSplitPS
 from .specialized import KdaWS
 from .split_ws import KdaSplitWS, KdaSplitWSGlobal
@@ -301,18 +302,41 @@ def executable(
     record=False,
     fused=False,
     persistent=False,
+    quant=False,
 ):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
     kernel = core(
         specs, heads, gate_mode, has_bias, device, tokens, record, fused, persistent
     )
+    # `quant`: KdaSplitPS writes the output as MXFP8 (E4M3 codes [rows, dim] and
+    # 128x4-swizzled E8M0 scales, two operands after the workspace) instead of
+    # BF16; other kernels leave the quantization to the consumer.
+    quant = quant and isinstance(kernel, KdaSplitPS)
     with torch.accelerator.device_index(device):
         if not isinstance(kernel, KdaSplitWS):
             return cute.compile(
                 kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
             )
         blocks = split_workspace(device, kernel.items, kernel.block_bytes)
+        if quant:
+            kernel.QUANT_OUT = True
+            rows, dim = specs[10][0]
+            exe = cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], fake(*layout(blocks)),
+                fake((rows, dim), (dim, 1), torch.uint8),
+                fake((scale_bytes(rows, dim),), None, torch.uint8),
+                make_fake_stream(),
+            )  # fmt: skip
+            view = to_cute(blocks, 16)
+
+            def run(*tensors):  # (..., codes, scales, stream): the workspace first
+                return exe(*tensors[:-3], view, *tensors[-3:])
+
+            run.workspace = blocks  # type: ignore[attr-defined]
+            run.fbfrag = kernel.FBFRAG  # type: ignore[attr-defined]
+            run.quant = True  # type: ignore[attr-defined]
+            return run
         exe = cute.compile(
             kernel, *args[:13], *scalars, *args[13:], fake(*layout(blocks)),
             make_fake_stream(),
@@ -387,6 +411,10 @@ class PreparedKda:
         self.flushes = set()  # deferred steps that fold the replays first (keys)
         self.persistent_scan = persistent_scan
         self.fb_frag = None  # F_B in fragment order, when a kernel reads it
+        # The consumer (o_proj) takes the MXFP8 output (set before prepare_caches),
+        # and the verify step keys whose kernel writes it.
+        self.quant_out = False
+        self.quant_keys: set = set()
 
     @torch.no_grad()
     def process_weights_after_loading(self, attention):
@@ -413,6 +441,7 @@ class PreparedKda:
     def prepare_caches(self, caches):
         """Policy keys: a batch, or (requests, tokens) for verify steps."""
         self.flushes = set()
+        self.quant_keys = set()
         self.fused = bool(self.records) and deferred_supported(
             self.backend, caches[1], self.lower_bound
         )
@@ -442,16 +471,28 @@ class PreparedKda:
                 record,
                 fused,
                 self.persistent_scan,
+                self.quant_out and record,
             )
+            if getattr(self.kernels[key], "quant", False):
+                self.quant_keys.add(key)
             if getattr(self.kernels[key], "fbfrag", False) and self.fb_frag is None:
                 self.fb_frag = fb_fragments(self.weights[2])
         return self
 
-    def run(self, projected, out, *, caches, slots, accepted=None, q=1, deferred=None):
+    def quantizes(self, rows, q):
+        """Whether the verify step of `rows` rows (`q` per request) writes the
+        MXFP8 output instead of `out` (`run` then needs `quant`)."""
+        return (rows // q, q) in self.quant_keys
+
+    def run(
+        self, projected, out, *, caches, slots, accepted=None, q=1, deferred=None,
+        quant=None,
+    ):  # fmt: skip
         """`accepted` [>= B] (verify steps of `q` tokens): `slots` is [>= B, q]
         contiguous, or [>= B, 1] (the checkpoints) under RecoverSSM. `deferred`
         (the KDA metadata's `recoverssm_deferred`): the record rows [>= B] and
-        pending counts of a deferred RecoverSSM step."""
+        pending counts of a deferred RecoverSSM step. `quant`: the (codes, scales)
+        of the MXFP8 output, for the steps `quantizes` reports."""
         batch = projected.shape[0]
         key, rows = batch, batch
         extra: tuple = ()
@@ -469,5 +510,8 @@ class PreparedKda:
         if getattr(self.kernels[key], "fbfrag", False):  # F_B (operand 13) reordered
             tensors = (*tensors[:13], self.fb_frag, *tensors[14:])
         views = tuple(to_cute(t, 16) for t in tensors)
+        if key in self.quant_keys:
+            assert quant is not None, "this KDA core writes the MXFP8 output"
+            views += tuple(to_cute(t, 16) for t in quant)
         self.kernels[key](*views[:13], *self.scalars, *views[13:], stream(self.device))
         return out

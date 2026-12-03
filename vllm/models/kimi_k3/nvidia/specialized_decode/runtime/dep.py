@@ -207,10 +207,39 @@ class DepAttention:
         return self.output.run(local, x.new_empty((b, x.shape[1])))
 
 
+def _flashinfer_mx_key(linear):
+    """The pre-quantized input key of an MXFP8 linear served by FlashInfer's
+    kernels (E4M3 codes with 128x4-swizzled E8M0 scales), else None."""
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutedslMxfp8LinearKernel,
+        FlashInferCutlassMxfp8LinearKernel,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+    flashinfer = (
+        FlashInferCutedslMxfp8LinearKernel,
+        FlashInferCutlassMxfp8LinearKernel,
+    )
+    key = get_input_quant_key(linear)
+    if key != kMxfp8Dynamic or not isinstance(kernel, flashinfer):
+        return None
+    return key
+
+
 class DepKda:
     """One KDA layer's attention at TP1: the input projection, the prepared KDA
     core (96 heads) and o_proj for `runtime.wide` rows: q = 1 decode steps and
-    uniform verify steps of `runtime.q` tokens per request."""
+    uniform verify steps of `runtime.q` tokens per request.
+
+    With an MXFP8 o_proj on FlashInfer's kernels, the verify steps whose core is
+    KdaSplitPS write o_proj's MXFP8 input (E4M3 codes and swizzled E8M0 scales,
+    bitwise the linear's own quantizer's) instead of the BF16 output, and o_proj
+    takes it as a QuantizedActivation: one quantize kernel and one BF16 round
+    trip less per layer. Other steps keep the linear's quantizer."""
 
     def __init__(self, decoder, runtime):
         from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -249,6 +278,29 @@ class DepKda:
             )
         self.projected = runtime.buffers["dep.kda.projected"]
         self.local = runtime.buffers["dep.kda.local"]
+        self.oq = None
+        if q > 1 and self.output.mx is not None:
+            self.oq = _flashinfer_mx_key(attention.o_proj)
+        if self.oq is not None:
+            from ..cutedsl.kda.outquant import scale_bytes
+
+            self.core.quant_out = True
+            dim = self.core.dim
+            if "dep.kda.oq.codes" not in runtime.buffers:
+                runtime.buffers["dep.kda.oq.codes"] = torch.empty(
+                    cap, dim, dtype=torch.uint8, device=device
+                )
+                # One zeroed scale buffer per batch: only its real rows are ever
+                # written, so the swizzle's padding rows stay 0 (as the quantizer's).
+                runtime.buffers["dep.kda.oq.scales"] = {
+                    b: torch.zeros(
+                        scale_bytes(b, dim), dtype=torch.uint8, device=device
+                    )
+                    for b in batches
+                    if b % q == 0
+                }
+            self.oq_codes = runtime.buffers["dep.kda.oq.codes"]
+            self.oq_scales = runtime.buffers["dep.kda.oq.scales"]
 
     def prepare_layout(self, caches):
         self.core.prepare_caches(caches)
@@ -259,6 +311,9 @@ class DepKda:
         projected = self.projection.run(x, self.projected[:b])
         local = self.local[:b]
         if q > 1:  # uniform q-token verify rows
+            quant = None
+            if self.oq is not None and self.core.quantizes(b, q):
+                quant = (self.oq_codes[:b], self.oq_scales[b])
             self.core.run(
                 projected,
                 local,
@@ -267,7 +322,21 @@ class DepKda:
                 accepted=metadata.num_accepted_tokens,
                 q=q,
                 deferred=getattr(metadata, "recoverssm_deferred", None),
+                quant=quant,
             )
+            if quant is not None:
+                from vllm.model_executor.layers.fusion.quant_activation import (
+                    QuantizedActivation,
+                )
+
+                qa = QuantizedActivation(
+                    data=quant[0].view(torch.float8_e4m3fn),
+                    scale=quant[1],
+                    orig_dtype=torch.bfloat16,
+                    orig_shape=local.shape,
+                    quant_key=self.oq,
+                )
+                return self.output.run(qa, x.new_empty((b, x.shape[1])))
         else:
             slots = metadata.non_spec_state_indices_tensor
             self.core.run(projected, local, caches=caches, slots=slots)
