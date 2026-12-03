@@ -5079,6 +5079,11 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
+    # __init__ reads these from the Mooncake extra config; none is set here.
+    worker._store_ttls = (
+        mooncake_store_worker._K31_SHORT_TAIL_TTL_S,
+        mooncake_store_worker._K31_ALIGNED_STATE_TTL_S,
+    )
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
