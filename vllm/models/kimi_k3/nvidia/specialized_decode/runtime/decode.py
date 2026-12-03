@@ -269,6 +269,7 @@ class SpecializedDecode:
         to the KV cache dtype's DEP_ROWS rows runs `run_wide` with the DEP_KINDS
         attention layers specialized at TP1 (runtime.dep.DepAttention), the rest
         stock."""
+        from ..cutedsl.gemm.k7 import dep_gemms
         from .dep import (
             DEP_KINDS,
             DEP_ROWS,
@@ -291,14 +292,16 @@ class SpecializedDecode:
             return
         providers = {"dsa": DepAttention, "kda": DepKda}
         side = None  # the DEP MoE layers' side stream (one per rank)
-        for layer in self.layers:
-            kind = attention_kind(layer.self_attn)
-            if kind in DEP_KINDS:
-                self.attention[layer.layer_idx] = providers[kind](layer, self)
-            if layer.is_moe_layer and dep_moe_supported(layer.mlp):
-                side = side or torch.cuda.Stream()
-                moe = DepMoe(layer.mlp, self.wide, side)
-                self.wide_moe[layer.layer_idx] = moe
+        # The GEMMs prepared here take the DEP split-K engine tables (k7).
+        with dep_gemms():
+            for layer in self.layers:
+                kind = attention_kind(layer.self_attn)
+                if kind in DEP_KINDS:
+                    self.attention[layer.layer_idx] = providers[kind](layer, self)
+                if layer.is_moe_layer and dep_moe_supported(layer.mlp):
+                    side = side or torch.cuda.Stream()
+                    moe = DepMoe(layer.mlp, self.wide, side)
+                    self.wide_moe[layer.layer_idx] = moe
 
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized

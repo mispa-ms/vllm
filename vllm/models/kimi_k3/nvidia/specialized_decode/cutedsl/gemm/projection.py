@@ -14,6 +14,7 @@ from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
 from ..common.host import architecture, tensor_maps, to_cute
 from ..common.host import stream as current_stream
+from . import k7
 from .splitk import SplitKGemm, SplitKPushGemm, SplitKTactic
 
 
@@ -76,7 +77,9 @@ def weight_map(weight, rows):
 
 
 class PreparedProjection:
-    """Split-K projection with a per-batch tactic table and caller-owned outputs."""
+    """Split-K projection with a per-batch tactic table and caller-owned outputs.
+    Prepared inside the DEP decode build (`k7.dep_gemms()`), a batch whose weight
+    shape and row count `k7.BF_TABLE` covers runs that engine instead."""
 
     def __init__(self, weight, policies, *, output_dtype=torch.bfloat16):
         if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
@@ -94,12 +97,23 @@ class PreparedProjection:
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
         self.weight_view = matrix_view(weight)
-        self.kernels, self.extra, self.maps = {}, {}, {}
+        self.kernels, self.extra, self.maps, self.vendor = {}, {}, {}, {}
 
     def prepare(self):
         arch, dtype = architecture(self.device), self.output_dtype
+        n, k = self.weight.shape
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
+                vendor = k7.bf_vendor(self.weight, batch, dtype)
+                if vendor is not None:
+                    self.vendor[batch] = vendor
+                    self.kernels[batch] = None
+                    continue
+                t7 = k7.bf_policy(n, k, batch)
+                if t7 is not None:
+                    self.kernels[batch] = k7.compile_bf(t7, dtype, arch)
+                    self.extra[batch] = self.weight_map(t7.mma_m)
+                    continue
                 code = compile_projection(tactic, dtype, arch)
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
@@ -119,6 +133,9 @@ class PreparedProjection:
                 f"projection input {tuple(x.shape)}: prepared batches "
                 f"{sorted(self.kernels)}, K {self.weight.shape[1]}"
             )
+        if b in self.vendor:
+            self.vendor[b](x, out)
+            return out
         code, extra = self.kernels[b], self.extra[b]
         code(self.weight_view, matrix_view(x), y, y, *extra, stream)
         return out

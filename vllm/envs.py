@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT: bool = True
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_KIMI_K3_DEP_SPLITK_GEMMS: bool = True
     VLLM_MLA_FUSED_Q_QUANT_PAD: bool = False
     VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
     VLLM_MLA_FUSED_Q_ABSORB: bool = False
@@ -1858,6 +1859,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Kimi K3 specialized decode at DEP (TP1 attention + EP MoE): the BF16
+    # projections the DEP step prepares (DSA input projection, q_b / wq_b and
+    # o_proj, MoE router and latent down projection) run on the engine measured
+    # per weight shape and row count: a cluster split-K CuTe DSL GEMM with all
+    # of the step's rows in one token tile, cuBLAS, or the default split-K
+    # kernel. FP32 accumulation throughout; only the split-K summation order
+    # differs. 0 keeps the default kernels.
+    "VLLM_KIMI_K3_DEP_SPLITK_GEMMS": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
+    ),
     # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
     # build the padded fp8 query in one kernel instead of a RoPE copy, the
     # static fp8 quant and a head-padding copy. Bitwise identical; off by
