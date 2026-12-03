@@ -28,12 +28,14 @@ import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 
 from ..common.primitives import (
+    add_rn,
     alloc,
     at,
     copy_g2s,
     fma,
     fma2,
     launch,
+    prefetch_bytes,
     wait,
     warp_sum,
     zeros,
@@ -88,6 +90,10 @@ class KdaSplitPS(KdaSplitWS):
     # Ring depths: the tail warpgroup holds item j's operand block while the scan
     # group works on item j + 1, so the block ring is one slot deeper.
     PAGES, BLOCKS = 2, 3
+    # The producer also prefetches into L2 the state page of the item PF_AHEAD past
+    # the one it loads: with two page slots an SM has about one page in flight,
+    # which caps the scan's state bandwidth. A hint only.
+    PF_AHEAD = 1
 
     def __init__(
         self, heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq,
@@ -96,7 +102,11 @@ class KdaSplitPS(KdaSplitWS):
         super().__init__(
             heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq
         )
-        self.ctas = min(sms, items)
+        # As few CTAs as give each the same item count (ceil(items / sms) rounds):
+        # no last round where a few SMs stream alone while the rest idle. Launch
+        # shape only.
+        rounds = -(-items // sms)
+        self.ctas = min(sms, -(-items // rounds))
 
     @cute.jit
     def __call__(self, *args):
@@ -129,6 +139,19 @@ class KdaSplitPS(KdaSplitWS):
                 )
         else:
             cute.arch.mbarrier_arrive_and_expect_tx(full, 0)
+
+    @cute.jit
+    def page_prefetch(self, args, j, first, stride, count):
+        """Item j's state page into L2 (no bytes for a padded row)."""
+        if j < count:
+            item = first + j * stride
+            head, request = item % self.heads, item // self.heads
+            slot = Int32(args[8][request, 0])
+            if slot > 0:
+                source = args[9][Int64(slot), None, None, None]
+                for i in cutlass.range_constexpr(PAGE_BYTES // COPY_BYTES):
+                    rows: cutlass.Constexpr = COPY_BYTES // (K * 4)
+                    prefetch_bytes(at(source, head, i * rows, 0), COPY_BYTES)
 
     @cute.jit
     def block_load(self, args, raws, blk_full, j, first, stride):
@@ -203,6 +226,8 @@ class KdaSplitPS(KdaSplitWS):
                     ahead = count
                 for j in cutlass.range(ahead, unroll=1):
                     self.page_load(args, pages, page_full, j, first, stride)
+                for d in cutlass.range_constexpr(self.PF_AHEAD):
+                    self.page_prefetch(args, P + d, first, stride, count)
                 cute.arch.griddepcontrol_wait()
                 ahead_b = Int32(Bn)
                 if count < Bn:
@@ -215,6 +240,7 @@ class KdaSplitPS(KdaSplitWS):
                     wait(page_empty + j % P, (j // P - 1) % 2, scope="cta")
                     self.ckpt_store(args, pages, ckpt, j - P, first, stride)
                     self.page_load(args, pages, page_full, j, first, stride)
+                    self.page_prefetch(args, j + self.PF_AHEAD, first, stride, count)
                     jb = j + (Bn - P)
                     if jb < count:
                         wait(blk_empty + jb % Bn, (jb // Bn - 1) % 2, scope="cta")
@@ -284,30 +310,13 @@ class KdaSplitPS(KdaSplitWS):
                 cute.arch.mbarrier_arrive(page_empty + pslot)
             if meta[b, 0] != 0:
                 n = meta[b, 4]
-                # Replay: S_n = S_0 D_n + sum_t u_t (kn_t P_t), kept when n > 0.
-                u = cute.make_rmem_tensor((ROWS, RQ), Float32)
-                for r in cutlass.range_constexpr(ROWS):
-                    for t in cutlass.range_constexpr(RQ):
-                        u[r, t] = u_s[b, t, base_row + 32 * r]
-                for c in cutlass.range_constexpr(CHUNKS):
-                    key = 4 * (lane_in + LANES * c)
-                    d4 = load_shared_f32x4(at(dn_s, b, key))
-                    final = zeros((ROWS, 4), Float32)
-                    for t in cutlass.range_constexpr(RQ):
-                        self.replay_term(u, kp_s, b, t, key, final)
-                    for r in cutlass.range_constexpr(ROWS):
-                        for pp in cutlass.range_constexpr(2):
-                            pair = fma2(
-                                (history[r, c, 2 * pp], history[r, c, 2 * pp + 1]),
-                                (d4[2 * pp], d4[2 * pp + 1]),
-                                (final[r, 2 * pp], final[r, 2 * pp + 1]),
-                            )
-                            history[r, c, 2 * pp], history[r, c, 2 * pp + 1] = pair
-                        if n > 0:
-                            store_shared_f32x4(
-                                page + (base_row + 32 * r) * K + key,
-                                [history[r, c, e] for e in range(4)],
-                            )
+                # Replay: S_n = S_0 D_n + sum_t u_t (kn_t P_t), kept when n > 0, as
+                # one straight-line body per pending count n.
+                for k in cutlass.range_constexpr(RQ + 1):
+                    if n == k:
+                        self.replay(
+                            k, RQ, u_s, kp_s, dn_s, b, base_row, lane_in, history, page
+                        )
                 # The checkpoint is in the slot: hand it to the producer.
                 if t_g == 0:
                     ckpt[pslot] = Int32(n > 0)
@@ -420,6 +429,44 @@ class KdaSplitPS(KdaSplitWS):
             # Every tail thread is past its reads of the dots and the block.
             cute.arch.mbarrier_arrive(dots_empty + j % 2)
             cute.arch.mbarrier_arrive(blk_empty + j % Bn)
+
+    @cute.jit
+    def replay(
+        self, k: cutlass.Constexpr, RQ: cutlass.Constexpr, u_s, kp_s, dn_s, b,
+        base_row, lane_in, history, page,
+    ):  # fmt: skip
+        """The replay of an item with exactly k pending tokens: u and kn P for t < k,
+        KdaSplitWS's FMA pairs per term, then one + 0.0 for the RQ - k skipped terms
+        (the prep zeroes u and kn P past n, so each adds (+0) x (+0): bitwise), the
+        decay FMA and, when k > 0, the checkpoint into the page slot."""
+        u = cute.make_rmem_tensor((ROWS, max(k, 1)), Float32)
+        for r in cutlass.range_constexpr(ROWS):
+            for t in cutlass.range_constexpr(k):
+                u[r, t] = u_s[b, t, base_row + 32 * r]
+        for c in cutlass.range_constexpr(CHUNKS):
+            key = 4 * (lane_in + LANES * c)
+            d4 = load_shared_f32x4(at(dn_s, b, key))
+            final = zeros((ROWS, 4), Float32)
+            for t in cutlass.range_constexpr(k):
+                self.replay_term(u, kp_s, b, t, key, final)
+            if cutlass.const_expr(k < RQ):
+                for r in cutlass.range_constexpr(ROWS):
+                    for e in cutlass.range_constexpr(4):
+                        # inline PTX: no nsz fold of x + 0.0
+                        final[r, e] = add_rn(final[r, e], Float32(0.0))
+            for r in cutlass.range_constexpr(ROWS):
+                for pp in cutlass.range_constexpr(2):
+                    pair = fma2(
+                        (history[r, c, 2 * pp], history[r, c, 2 * pp + 1]),
+                        (d4[2 * pp], d4[2 * pp + 1]),
+                        (final[r, 2 * pp], final[r, 2 * pp + 1]),
+                    )
+                    history[r, c, 2 * pp], history[r, c, 2 * pp + 1] = pair
+                if cutlass.const_expr(k > 0):
+                    store_shared_f32x4(
+                        page + (base_row + 32 * r) * K + key,
+                        [history[r, c, e] for e in range(4)],
+                    )
 
     @cute.jit
     def replay_term(self, u, kp_s, b, t, key, final):
