@@ -97,6 +97,22 @@ def _dep_layout(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _low_latency_verify_rows(vllm_config: "VllmConfig") -> None:
+    """With VLLM_KIMI_K3_LOW_LATENCY_DECODE and no VLLM_KIMI_K3_VERIFY_ROWS set:
+    verify rows per request = 1 + the speculative tokens, so the per-batch tables
+    also serve the verify batches of k != 4 (e.g. 24 and 36 rows at k = 5)."""
+    if "VLLM_KIMI_K3_VERIFY_ROWS" in os.environ:
+        return
+    if not envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+        return
+    spec = vllm_config.speculative_config
+    k = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
+    if not k:
+        return
+    os.environ["VLLM_KIMI_K3_VERIFY_ROWS"] = str(1 + k)
+    logger.info_once("Kimi K3 low-latency decode: VLLM_KIMI_K3_VERIFY_ROWS=%d", 1 + k)
+
+
 def apply(vllm_config: "VllmConfig") -> None:
     """Fill in the serving defaults for this engine's P/D role."""
     if not envs.VLLM_K31_SERVED_DEFAULTS:
@@ -105,6 +121,7 @@ def apply(vllm_config: "VllmConfig") -> None:
     archs = (getattr(model_config, "architectures", None) or []) if model_config else []
     if not any(a in _KIMI_K3_ARCHS for a in archs):
         return
+    _low_latency_verify_rows(vllm_config)
     role = pd_role(vllm_config)
     if role not in ("prefill", "decode"):
         return
