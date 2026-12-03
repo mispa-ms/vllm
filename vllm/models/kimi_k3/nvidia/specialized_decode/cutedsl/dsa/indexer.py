@@ -587,6 +587,11 @@ class IndexerScore:
         self.pitch, self.fp4, self.f32 = pitch, fp4, f32
         self.w_bytes = 4 if f32 else 2  # head weight bytes
         self.prefetch = SCORE_PREFETCH and pitch > 0
+        if f32:
+            # The producer issues its first item's page ids and old-key tiles (whole
+            # tiles before the first verify row's own key, which DsaIndex inserts)
+            # before its PDL wait: issue order only.
+            self.prefetch = True
         # K31_SCO (DCP, MXFP4): the tile schedule, SCO_STAGES key stages.
         self.sco = SCO and pitch > 0 and fp4
         # FP8 keys on block-scaled MMA (kind::mxf8f6f4): the epilogue reads no key
