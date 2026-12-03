@@ -1842,7 +1842,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # through FlashInfer's CuTe DSL KDA prefill kernel, which keeps the FP32
     # recurrent state, instead of FlashKDA. Same recurrence; the outputs and
     # states are not bitwise equal to FlashKDA. Graph capture and checkpoint
-    # offsets that are not multiples of 32 keep FlashKDA.
+    # offsets that are not multiples of 32 keep FlashKDA. On for Kimi K3 P/D
+    # prefill engines (vllm/k31_served_defaults.py).
     "VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL", "0"))
     ),

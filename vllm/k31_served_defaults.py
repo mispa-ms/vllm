@@ -44,6 +44,8 @@ _PREFILL: dict[str, str] = {
     "VLLM_MLA_FUSED_Q_ABSORB": "1",
     "VLLM_MLA_FUSED_OUTPUT_GATE": "1",
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "2048",  # fewer indexer logits chunks
+    # FP32-state KDA prefill: same recurrence, not bitwise equal to FlashKDA.
+    "VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL": "1",
 }
 
 _DECODE: dict[str, str] = {
