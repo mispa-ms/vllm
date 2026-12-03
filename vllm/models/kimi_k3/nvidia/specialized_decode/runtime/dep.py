@@ -523,7 +523,7 @@ class DepMoeMx:
             accumulated into the shared output (cuBLAS addmm: one rounding, as stock)
 
     Precision is the stock module's (the split-K GEMMs as in EpMoeLayer); batches
-    above FRONT_MAX run the stock module."""
+    above K31_DEPMOE_MAX (default 288) run the stock module."""
 
     def __init__(self, module, batches, side_stream):
         from vllm.logger import init_logger
@@ -563,18 +563,20 @@ class DepMoeMx:
         self.side_after = os.environ.get("K31_DEPMOE_SIDE_AFTER") == "1"
         self.hi = torch.cuda.Stream(priority=-10) if self.hipri else None
         fronts = [b for b in batches if b <= FRONT_MAX]
-        # Opt-in: K31_DEPMOE_MAX=<rows> lets DepMoeMx also take the
-        # batches above FRONT_MAX up to <rows> (unset: FRONT_MAX, unchanged). Their router
-        # and latent down run per K31_DEPMOE_WIDE:
-        #   stock  (default) the stock module's own gate (FP32 logits) and
+        # K31_DEPMOE_MAX=<rows> (default 288, the DEP decode rows B x (1 + draft
+        # tokens) it serves) lets DepMoeMx also take the batches above FRONT_MAX up to
+        # <rows>. Their router and latent down run per K31_DEPMOE_WIDE:
+        #   splitk (default) the split-K tactics of front_tactic (128-token tile, up
+        #          to 128 rows; with K31_DEPMOE_F1=1 the packed F1 front), the same
+        #          math as stock; at 129-192 rows the K7 split-K GEMMs where
+        #          k7.BF_TABLE covers both (VLLM_KIMI_K3_DEP_SPLITK_GEMMS); other rows
+        #          up to <rows> take the stock kernels as in `stock`;
+        #   stock  the stock module's own gate (FP32 logits) and
         #          routed_expert_down_proj: the stock kernels on the same inputs, so the
-        #          layer output equals the stock module's at these rows;
-        #   splitk the split-K tactics of front_tactic (128-token tile, up to 128 rows;
-        #          with K31_DEPMOE_F1=1 the packed F1 front), the same math as stock;
-        #          rows above 128 (up to <rows>) take the stock kernels as in `stock`.
+        #          layer output equals the stock module's at these rows.
         # The shared expert (side stream), MegaMoE, RMSNorm and up addmm are unchanged.
-        wide_max = int(os.environ.get("K31_DEPMOE_MAX", str(FRONT_MAX)))
-        self.wide_mode = os.environ.get("K31_DEPMOE_WIDE", "stock")
+        wide_max = int(os.environ.get("K31_DEPMOE_MAX", "288"))
+        self.wide_mode = os.environ.get("K31_DEPMOE_WIDE", "splitk")
         if self.wide_mode not in ("stock", "splitk"):
             raise ValueError(
                 f"K31_DEPMOE_WIDE={self.wide_mode}: expected stock or splitk"
@@ -583,15 +585,30 @@ class DepMoeMx:
         split_max = (
             128 if self.wide_mode == "splitk" else FRONT_MAX
         )  # front_tactic's widest token tile
-        self.stock_rows = {b for b in wides if b > split_max}
-        fronts = fronts + [b for b in wides if b <= split_max]
         gate_w, down_w = module.gate.weight, module.routed_expert_down_proj.weight
+        # 129-192 rows on K7: the router (896 x 7168, FP32 out) and the latent down
+        # (3584 x 7168) replace the stock cuBLAS GEMMs (and the router's separate
+        # split-K reduce kernel); their front_tactic placeholders below are not
+        # compiled while K7 covers the rows.
+        k7_wide = set()
+        if self.wide_mode == "splitk":
+            from ..cutedsl.gemm.k7 import bf_policy
+
+            k7_wide = {
+                b for b in wides
+                if 128 < b <= 192
+                and bf_policy(*gate_w.shape, b) is not None
+                and bf_policy(*down_w.shape, b) is not None
+            }  # fmt: skip
+        self.stock_rows = {b for b in wides if b > split_max and b not in k7_wide}
+        fronts = fronts + [b for b in wides if b <= split_max or b in k7_wide]
         f1 = (
             os.environ.get("K31_DEPMOE_F1") == "1"
             and gate_w.dtype == down_w.dtype == torch.bfloat16
             and gate_w.shape[1] == down_w.shape[1]
         )
-        self.f1_rows = {b for b in fronts if b > 32} if f1 else set()
+        # (F1's packed front_tactic: up to 128 rows)
+        self.f1_rows = {b for b in fronts if 32 < b <= 128} if f1 else set()
         if self.f1_rows:
             packed = pack_router_latent(module)
             self.front = PreparedProjection(
@@ -600,9 +617,13 @@ class DepMoeMx:
                 output_dtype=torch.float32,
             ).prepare()
             gate_w, down_w = module.gate.weight, module.routed_expert_down_proj.weight
-        router = {b: front_tactic(b, split=4 if b <= 32 else 2) for b in fronts}
+        router = {
+            b: front_tactic(min(b, 128), split=4 if b <= 32 else 2) for b in fronts
+        }
         down = {
-            b: front_tactic(b, split=int(os.environ.get("K31_DEPMOE_DOWN_SPLIT", "2")))
+            b: front_tactic(
+                min(b, 128), split=int(os.environ.get("K31_DEPMOE_DOWN_SPLIT", "2"))
+            )
             for b in fronts
         }
         self.router = PreparedProjection(

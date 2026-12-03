@@ -211,8 +211,10 @@ def bf_tactic(m, split):
 # 5% faster). Shapes at TP1: the DSA input projection (14560 x 7168), q_b
 # (18432 x 1536), the indexer query projection (4096 x 1536), o_proj (7168 x 12288),
 # the MoE router (896 x 7168, FP32 output) and latent down projection (3584 x 7168).
+# The router's widest timed bin (120 rows: K7 split 8 8.1 us vs cuBLAS 13.3) also
+# serves DepMoeMx's 121-192-row front.
 BF_TABLE: dict = {
-    (896, 7168): [(24, "stock", 0), (48, "k7", 4), (78, "k7", 6), (120, "k7", 8)],
+    (896, 7168): [(24, "stock", 0), (48, "k7", 4), (78, "k7", 6), (192, "k7", 8)],
     (3584, 7168): [(6, "stock", 0), (12, "k7", 4), (24, "stock", 0), (192, "k7", 4),
                    (318, "stock", 0)],
     (4096, 1536): [(6, "stock", 0), (24, "k7", 3), (48, "k7", 2), (384, "cublas", 0)],
