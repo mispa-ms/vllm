@@ -39,6 +39,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
+from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -1557,6 +1558,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
     def _handle_request(self, req_meta: ReqMeta):
         try:
+            if req_meta.current_event is not None:
+                req_meta.current_event.synchronize()
             self._load_request(req_meta)
         except Exception:
             self._report_load_error(
@@ -2639,6 +2642,8 @@ class MooncakeStoreWorker:
                 continue
 
             load_spec.token_len = load_spec.kvpool_cached_tokens
+            # The load lands in newly allocated blocks (step_fence).
+            request.current_event = step_fence.current_event()
             self.store_service.load_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."
