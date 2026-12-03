@@ -1823,11 +1823,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
     ),
     # Kimi K3 specialized decode: verify rows per request (1 + speculative
-    # tokens) when it is not 5. The per-batch policy tables are indexed by
-    # multiples of 5 rows; rows that only q-token steps have take the entry of
-    # the nearest multiple of 5. Unset: 1 + the speculative tokens with
-    # VLLM_KIMI_K3_LOW_LATENCY_DECODE (vllm/k31_served_defaults.py), else 0
-    # (no remapped rows). A value set here is kept.
+    # tokens). The per-batch policy tables are indexed by multiples of 5 rows;
+    # with 6 (k = 5), rows that only 6-token steps have take the entry of the
+    # nearest multiple of 5. Other values remap nothing. Unset: 6 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE and k = 5 (vllm/k31_served_defaults.py),
+    # else 0 (no remapped rows). A value set here is kept.
     "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")),
     # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
     # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection

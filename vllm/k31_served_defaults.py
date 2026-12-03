@@ -98,16 +98,18 @@ def _dep_layout(vllm_config: "VllmConfig") -> bool:
 
 
 def _low_latency_verify_rows(vllm_config: "VllmConfig") -> None:
-    """With VLLM_KIMI_K3_LOW_LATENCY_DECODE and no VLLM_KIMI_K3_VERIFY_ROWS set:
-    verify rows per request = 1 + the speculative tokens, so the per-batch tables
-    also serve the verify batches of k != 4 (e.g. 24 and 36 rows at k = 5)."""
+    """With VLLM_KIMI_K3_LOW_LATENCY_DECODE, k = 5 speculative tokens and no
+    VLLM_KIMI_K3_VERIFY_ROWS set: verify rows per request = 6, so the per-batch
+    tables also serve the k = 5 verify batches (e.g. 24 and 36 rows). Other k keep
+    the tables as they are: the remap is defined for 6 rows per request only
+    (cutedsl/common/policy.py)."""
     if "VLLM_KIMI_K3_VERIFY_ROWS" in os.environ:
         return
     if not envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
         return
     spec = vllm_config.speculative_config
     k = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
-    if not k:
+    if k != 5:
         return
     os.environ["VLLM_KIMI_K3_VERIFY_ROWS"] = str(1 + k)
     logger.info_once("Kimi K3 low-latency decode: VLLM_KIMI_K3_VERIFY_ROWS=%d", 1 + k)

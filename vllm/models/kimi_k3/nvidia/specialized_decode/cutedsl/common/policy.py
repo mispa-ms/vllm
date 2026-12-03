@@ -15,12 +15,14 @@ def low_latency(name, on="1", off="0"):
 
 
 def _remap_rows():
-    """VLLM_KIMI_K3_VERIFY_ROWS=<q> (K31_S30K overrides it; verify rows per request,
-    e.g. 6 for k = 5, 7 for k = 6): the rows of q-token verify batches up to 64 that
-    no k = 4 batch has (multiples of q, not of 5). Every batch table gives such a row
-    the entry of the nearest multiple of 5 (its k = 4 neighbour), or none when that
-    row has none. Rows that are multiples of 5 keep their entries. Default off (no
-    remapped rows)."""
+    """VLLM_KIMI_K3_VERIFY_ROWS=6 (K31_S30K overrides it; verify rows per request at
+    k = 5): the rows of 6-token verify batches up to 64 that no k = 4 batch has
+    (multiples of 6, not of 5). Every batch table gives such a row the entry of the
+    nearest multiple of 5 (its k = 4 neighbour), or none when that row has none.
+    Rows that are multiples of 5 keep their entries. Default off (no remapped rows).
+    Other values remap nothing: at 7 or 8 rows per request the last row (63, 64)
+    maps to 65 rows, past the tables that index every batch, and the 8- and 16-row
+    entries tuned for k = 7 would be replaced."""
     try:
         import vllm.envs as envs
 
@@ -28,6 +30,15 @@ def _remap_rows():
     except ValueError:
         return ()
     if q <= 1 or q == 5:
+        return ()
+    if q != 6:
+        from vllm.logger import init_logger
+
+        init_logger(__name__).warning(
+            "Kimi K3 verify rows %d: only 6 (k = 5) remaps the per-batch tables; "
+            "using the tables as they are",
+            q,
+        )
         return ()
     return tuple(r for r in range(q, 65, q) if r % 5)
 
