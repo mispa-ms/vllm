@@ -63,6 +63,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.short_prefill_first import ShortPrefillFirst
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -434,6 +435,12 @@ class Scheduler(SchedulerInterface):
         # step's leftover token budget to RUNNING prefill chunks that the
         # long-prefill threshold cut. Counters: schedule calls, chunks, tokens.
         self.fill_long_prefill_budget = envs.VLLM_LONG_PREFILL_FILL_BUDGET
+        self.short_prefill_first = ShortPrefillFirst.from_env(
+            self.scheduler_config.cache_aware_admission_window
+        )
+        # Budget the short-prefill reserve leaves unused goes back to the
+        # chunks it shortened.
+        self.fill_long_prefill_budget |= self.short_prefill_first.enabled
         self._fill_stats = [0, 0, 0]
         if self.fill_long_prefill_budget:
             logger.info("Long-prefill leftover budget fill enabled")
@@ -818,6 +825,14 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # Tokens long RUNNING prefill chunks leave for short WAITING ones.
+        prefill_reserve = (
+            0
+            if defer_prefills
+            else self.short_prefill_first.prepare_step(self, token_budget)
+        )
+        reserve_cut_req_ids: set[str] = set()
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -860,6 +875,11 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if prefill_reserve and self.short_prefill_first.is_long_prefill(request):
+                capped = max(token_budget - prefill_reserve, 0)
+                if num_new_tokens > capped:
+                    num_new_tokens = capped
+                    reserve_cut_req_ids.add(request.request_id)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1721,7 +1741,7 @@ class Scheduler(SchedulerInterface):
             self._fill_stats[0] += 1
             if (
                 token_budget > 0
-                and long_prefill_token_threshold > 0
+                and (long_prefill_token_threshold > 0 or reserve_cut_req_ids)
                 and not preempted_reqs
             ):
                 for request in scheduled_running_reqs:
@@ -1730,7 +1750,10 @@ class Scheduler(SchedulerInterface):
                     rid = request.request_id
                     cur = num_scheduled_tokens.get(rid, 0)
                     if (
-                        cur != long_prefill_token_threshold
+                        (
+                            cur != long_prefill_token_threshold
+                            and rid not in reserve_cut_req_ids
+                        )
                         or request.spec_token_ids
                         or request.has_encoder_inputs
                         or rid in scheduled_spec_decode_tokens

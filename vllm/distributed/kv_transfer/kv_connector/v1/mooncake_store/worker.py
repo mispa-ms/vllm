@@ -3454,6 +3454,17 @@ class LookupKeyClient:
         )
         return True
 
+    def peek(self, req_id: str) -> int | None:
+        """Hit length of a finished lookup for `req_id`, or None while none has
+        finished. Never blocks or sends a request."""
+        state = self._lookups.get(req_id)
+        if state is not None and state.result is not None:
+            return state.result.hit_length
+        future = None if state is None else state.future
+        if future is None or not future.done() or future.cancelled():
+            return None
+        return None if future.exception() else future.result().hit_length
+
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
         state = self._lookups.pop(req_id, None)

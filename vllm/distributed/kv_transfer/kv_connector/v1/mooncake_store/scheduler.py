@@ -244,6 +244,19 @@ class MooncakeStoreScheduler:
             request.request_id, request.num_tokens, request.block_hashes
         )
 
+    def peek_num_external_hit_tokens(self, request: Request) -> int | None:
+        """Hit length of the lookup `start_lookup_prefetch` started, or None
+        while it is in flight; 0 for a request it does not look up."""
+        if (
+            not self.enable_lookup
+            or not self.lookup_async
+            or request.skip_reading_external_kv
+            or request.num_tokens < self._lookup_align()
+            or not request.block_hashes
+        ):
+            return 0
+        return self.client.peek(request.request_id)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,

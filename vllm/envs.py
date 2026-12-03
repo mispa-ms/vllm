@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
     VLLM_MLA_FUSED_Q_ABSORB: bool = False
     VLLM_LONG_PREFILL_FILL_BUDGET: bool = False
+    VLLM_SHORT_PREFILL_FIRST: str = ""
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1904,6 +1905,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LONG_PREFILL_FILL_BUDGET": lambda: bool(
         int(os.getenv("VLLM_LONG_PREFILL_FILL_BUDGET", "0"))
     ),
+    # Scheduler: `<short_tokens>[:<reserve_fraction>]` admits WAITING requests
+    # with at most <short_tokens> uncached prefill tokens first and has long
+    # RUNNING prefill chunks leave them up to <reserve_fraction> (default 0.5)
+    # of the step budget; see vllm/v1/core/sched/short_prefill_first.py. Empty
+    # (the default) keeps FCFS admission. Implies VLLM_LONG_PREFILL_FILL_BUDGET.
+    "VLLM_SHORT_PREFILL_FIRST": lambda: os.getenv("VLLM_SHORT_PREFILL_FIRST", ""),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
