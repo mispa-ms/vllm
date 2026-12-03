@@ -140,6 +140,7 @@ def compile_core(
     release=True,
     pushed=False,
     query_pdl=True,
+    w_dtype=torch.bfloat16,
 ):
     """CuTe kernels (query, index, value) of one batch of rows (`q` per request).
     `specs`: the layouts of the weights, the MLA cache and the indexer cache.
@@ -152,7 +153,8 @@ def compile_core(
     cache (FlashInfer prims_ts). `overlap`: the query overlap mode (overlap.py).
     `partials`: the DcpBox's partial rows. `release`: the query launches the
     next kernel early (PDL). `pushed`: DcpValue only merges (the sparse decode
-    pushes the rows, attn_sparse). `query_pdl`: the query launches with PDL."""
+    pushes the rows, attn_sparse). `query_pdl`: the query launches with PDL.
+    `w_dtype`: the indexer head weights' dtype (FP32 for FP32 indexer logits)."""
     qnorm, kvnorm, qb, uk, uv, kv, index_kv = (
         fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
         for shape, stride, dtype in specs
@@ -175,7 +177,7 @@ def compile_core(
             release=release,
             pdl=query_pdl,
         )
-        index_kernel = compile_index(batch, heads, pitch, index_kv)
+        index_kernel = compile_index(batch, heads, pitch, index_kv, w_dtype)
         if dcp:
             args = heads, dcp, batch, specs[4], pitch, device, sms, q, q_heads
             value_kernel = compile_dcp_value(
@@ -224,8 +226,10 @@ def kv_cache_blocks():
 
 class PreparedDsa:
     """One K3.1 DSA layer. `attention`: the KimiK3DSAAttention; `pitches`: the
-    packed projection pitch per batch; `queries`: the query lengths q (1 + the
-    draft length under DSpark verify) prepared for every batch divisible by q;
+    packed projection pitch per batch; `scratch`: the shared rows (dsa_scratch),
+    whose head weights' dtype is the indexer logits' (FP32 or BF16); `queries`:
+    the query lengths q (1 + the draft length under DSpark verify) prepared for
+    every batch divisible by q;
     `kernels`: the FlashInfer sparse MLA kernels to pick from per batch (default:
     attn_fi.fi_kernels); `prims_ts_rows`: the prims_ts plans' row capacities
     (default: every batch on its own plan);
@@ -282,6 +286,11 @@ class PreparedDsa:
         self.query_stage = QueryStage(
             attention, pitches, shared, self.fp8, self.nvfp4, dcp_size
         )
+        # The indexer logits' dtype: the head weights' (FP32 where the build
+        # follows the indexer's FP32 logits: the DEP decode, dsa_scratch).
+        self.logits_dtype = self.query_stage.head_w.dtype
+        f32 = self.logits_dtype == torch.float32
+        assert not (f32 and self.dcp > 1), "FP32 indexer logits: DCP 1 only"
         # Under DCP on FlashInfer: the #63 merge's owned-row outputs (indexer_stage).
         merge_rows = max(pitches) if self.dcp > 1 and self.fp8 else 0
         self.indexer_stage = IndexerStage(self.indexer, merge_rows)
@@ -368,8 +377,9 @@ class PreparedDsa:
         static = (
             fused_indexer_static_unsupported(self.indexer, *s) for s in self.shapes
         )
-        # TP: the stock decode indexer where it is faster (FUSED_TP_MAX_Q).
-        self.stock_indexer = (
+        # TP: the stock decode indexer where it is faster (FUSED_TP_MAX_Q), and
+        # for FP32 logits (the stock op computes them in FP32).
+        self.stock_indexer = f32 or (
             self.dcp == 1
             and getattr(self.indexer, "use_fp4_cache", False)
             and max(queries) > FUSED_TP_MAX_Q
@@ -443,6 +453,7 @@ class PreparedDsa:
                 release=(batch, q) not in self.held(LATE),
                 pushed=pushed,
                 query_pdl=(batch, q) not in self.after_front,
+                w_dtype=self.logits_dtype,
             )
             if overlap != "serial" or batch <= FUSED_INDEX:
                 self.overlap_kernels[batch, q] = self.compile_overlap(
@@ -562,7 +573,13 @@ class PreparedDsa:
                 specs = layout(weight), index_spec
                 normalized = mode not in FRONT
                 first = compile_front(
-                    batch, self.heads, pitch, *specs, device.index, normalized
+                    batch,
+                    self.heads,
+                    pitch,
+                    *specs,
+                    device.index,
+                    normalized,
+                    w_dtype=self.logits_dtype,
                 )
         return first, wait, norm
 

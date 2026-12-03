@@ -177,7 +177,9 @@ class DepAttention:
         from ..cutedsl.dsa.prepared import PreparedDsa
 
         cap = max(batches)
-        scratch = dsa_scratch(runtime, cap)
+        # FP32 head weights and indexer logits where the indexer serves FP32
+        # logits (indexer_logits_dtype; FP32 by default).
+        scratch = dsa_scratch(runtime, cap, attention)
         policy = dict(queries=runtime.queries)
         policy.update(kernels=runtime.fi_kernels or None)
         policy.update(prims_ts_rows=runtime.prims_ts_rows or None)

@@ -269,26 +269,30 @@ def compile_front(
     index_kv,
     device,
     normalized=False,
+    w_dtype=torch.bfloat16,
 ):
     """The fused index front of one batch of rows (`wq`, `index_kv`: the
     layouts of the wq_b weight and the indexer cache): from the packed rows (q_a
     RMSNorm, wq_b, DsaIndex), or (`normalized`: IndexFrontMma only) from the q_c
     rows. Shared by every DSA layer of those layouts: the weight, cache and outputs
-    are launch arguments."""
+    are launch arguments. `w_dtype`: the head weights' (FP32 for FP32 indexer
+    logits)."""
     kind, mx = front_kernel(batch), mqa_logits_use_mx_scales()
     args = batch, heads, pitch, wq, index_kv, device, normalized
-    return _compile_front(*args, kind, mx)
+    return _compile_front(*args, kind, mx, w_dtype)
 
 
 @cache
-def _compile_front(batch, heads, pitch, wq, index_kv, device, normalized, kind, mx):
+def _compile_front(
+    batch, heads, pitch, wq, index_kv, device, normalized, kind, mx, w_dtype
+):
     _, key = gate_columns(heads)
     wq, index_kv = fake(*wq), fake(*index_kv)
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
+    w_out = fake((batch, HEADS), None, w_dtype, 4)
     eps = cutlass.Float32(1e-6)
     tail = (norm, norm, index_kv, slots, q_out, w_out, eps, eps)
     if kind == "cluster" and not normalized:
@@ -309,8 +313,9 @@ def _compile_front(batch, heads, pitch, wq, index_kv, device, normalized, kind, 
     return prepare_shared_carveout(kernel, device, 100)
 
 
-def compile_index(batch, heads, pitch, index_kv):
-    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake)."""
+def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16):
+    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake);
+    `w_dtype`: the head weights' (FP32 for FP32 indexer logits)."""
     _, key = gate_columns(heads)
     index = DsaIndex(key, key + DIM, mx=mqa_logits_use_mx_scales())
     projected = fake((batch, pitch), (pitch, 1))
@@ -318,7 +323,7 @@ def compile_index(batch, heads, pitch, index_kv):
     iq = fake((batch, HEADS * DIM), (HEADS * DIM, 1))
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
+    w_out = fake((batch, HEADS), None, w_dtype, 4)
     eps = cutlass.Float32(1e-6)
     i_args = (projected, iq, norm, norm, index_kv, slots, q_out, w_out, eps)
     return cute.compile(index, *i_args, make_fake_stream())

@@ -327,11 +327,18 @@ class Attention:
         return attention.o_proj(local)[0]
 
 
-def dsa_scratch(runtime, cap):
+def dsa_scratch(runtime, cap, attention=None):
     """The DSA layers' shared rows (`cap`: one per prepared batch row): the BF16
     query (heads past the local ones stay zero), the normalized q_c, the indexer
     projection, FP8 query and head weights, and FlashInfer's flat top-k rows,
-    their counts, latent (up to 128 heads) and LSE."""
+    their counts, latent (up to 128 heads) and LSE. The head weights are FP32 when
+    `attention` is given and its indexer serves FP32 logits (`logits_dtype`, from
+    indexer_logits_dtype), as stock's FP32 MQA logits take them; else BF16. The
+    prepared indexer then computes the logits in that dtype (PreparedDsa)."""
+    indexer = getattr(attention, "dsa_indexer", None)
+    w_dtype = torch.bfloat16
+    if getattr(indexer, "logits_dtype", torch.bfloat16) == torch.float32:
+        w_dtype = torch.float32
     if "dsa.query" not in runtime.buffers:
         shape = (cap, QUERY_HEADS, 576)
         runtime.buffers["dsa.query"] = torch.zeros(
@@ -342,7 +349,7 @@ def dsa_scratch(runtime, cap):
         scratch(runtime, "dsa.qc", (cap, 1536)),
         scratch(runtime, "dsa.iq", (cap, HEADS * DIM)),
         scratch(runtime, "dsa.q_fp8", (cap, HEADS, DIM), torch.uint8),
-        scratch(runtime, "dsa.weights", (cap, HEADS)),
+        scratch(runtime, "dsa.weights", (cap, HEADS), w_dtype),
         (
             scratch(runtime, "dsa.fi_slots", (cap, TOPK), torch.int32),
             scratch(runtime, "dsa.fi_valid", (cap,), torch.int32),
