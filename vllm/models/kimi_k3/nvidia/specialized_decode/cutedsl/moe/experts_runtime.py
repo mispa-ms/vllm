@@ -16,7 +16,7 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table, low_latency
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency
 from .experts import (
     LIST_WORDS,
     PREFETCH_ROWS,
@@ -329,3 +329,33 @@ class PersistentExperts:
         tail = (to_cute(ahead, 16),) if self.ahead.get(batch) else ()
         code(*args, c.Int32(batch), *self.scalars, *box, *tail, stream(self.device))
         return out
+
+
+# K31_TP16_EXPERTS: TP16 engines take this module's names from experts_runtime_tp16
+# (the routed experts of experts_tp16 at 8 rows, bitwise equal to the experts above;
+# other batches keep the same code). Its experts publish for tail_tp16's FastTail7,
+# so they are used only with K31_TP16_TAIL (with the default tails the decode step
+# stalls). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+_TP16_EXPERTS = tp16_low_latency("K31_TP16_EXPERTS")
+if _TP16_EXPERTS and not tp16_low_latency("K31_TP16_TAIL"):
+    from vllm.logger import init_logger  # noqa: E402
+
+    init_logger(__name__).warning_once(
+        "Kimi K3 TP16: K31_TP16_EXPERTS needs K31_TP16_TAIL; default experts kept"
+    )
+elif _TP16_EXPERTS:
+    from . import experts_runtime_tp16 as _tp16  # noqa: E402
+    from .experts_runtime_tp16 import *  # type: ignore[assignment]  # noqa: E402, F401, F403
+
+    class PersistentExperts(_tp16.PersistentExperts):  # type: ignore[no-redef]  # noqa: F811
+        def attach_shared_down(self, down):
+            """The shared expert's down weight [7168, 384] BF16."""
+            self.shared_down = down
+            self.shared_table = torch.tensor(
+                [[down.data_ptr(), down.numel() * down.element_size()], [0, 0]],
+                dtype=torch.int64,
+                device=down.device,
+            )
+            self.shared_view = to_cute(self.shared_table, 16)
+
+    scratch = _tp16.scratch  # noqa: F811
