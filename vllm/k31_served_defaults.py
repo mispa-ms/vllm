@@ -78,6 +78,7 @@ _TP16_LOW_LATENCY: dict[str, str] = {
     "K31_TP16_INDEXER": "1",
     "K31_TP16_EXPERTS": "1",
     "K31_TP16_TAIL": "1",
+    "K31_TP16_OPROJ": "1",
 }
 
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")

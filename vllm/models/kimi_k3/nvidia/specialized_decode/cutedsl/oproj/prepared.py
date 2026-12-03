@@ -22,7 +22,7 @@ import vllm.envs as envs
 
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, tp16_low_latency
 from .consumer import OprojConsumer, OprojFused
 from .producer import OprojProducer, OprojUmma
 
@@ -270,3 +270,11 @@ class PreparedOproj:
             codes[0](x, self.wview, *self.head, s)
             codes[1](self.box, *rows)
         return out, prefix, blocks
+
+
+# K31_TP16_OPROJ: the TP16 8-row fused o_proj kernel from prepared_tp16 (bitwise
+# equal). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+if tp16_low_latency("K31_TP16_OPROJ"):
+    from .prepared_tp16 import install as _tp16_install
+
+    _tp16_install(PreparedOproj)
