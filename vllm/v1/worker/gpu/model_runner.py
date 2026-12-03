@@ -2915,7 +2915,7 @@ class _Np1Layout:
             persist[f"input_block_table_{g}"] = t
 
         # Mamba align state (KDA): preprocess, accepted tokens, aligned indices.
-        self.has_mamba = bool(getattr(ms, "_align_mode", False))
+        self.has_mamba = bool(getattr(ms, "prefix_caching", False))
         nmg, nslot, mamba_bs, align_bs = 0, 1, 1, 1
         mamba_gids: list[int] = []
         if self.has_mamba:

@@ -388,7 +388,7 @@ class KimiK3ModelState(MambaHybridModelState):
         if (
             isinstance(num_sampled, int)
             or step is None
-            or not self._align_mode
+            or not self.prefix_caching
             or self._mamba_state_idx_gpu is None
         ):
             return False

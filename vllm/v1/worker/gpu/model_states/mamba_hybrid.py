@@ -237,7 +237,7 @@ class MambaHybridModelState(DefaultModelState):
         """`preprocess_state` after K31_NP1 ran its align preprocess: the
         state pre-copy alone (ReplaySSM, which also resets slots here, keeps
         the stock path)."""
-        if not self._align_mode or input_batch.num_reqs == 0:
+        if not self.prefix_caching or input_batch.num_reqs == 0:
             return
         ctx = self._mamba_ctx
         assert ctx is not None and ctx.replayssm is None
