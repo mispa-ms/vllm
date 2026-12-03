@@ -750,8 +750,6 @@ def header_supports_m1() -> bool:
 
 @functools.cache
 def _module(ranks: int, experts: int, topk: int, maxt: int, sms: int):
-    from torch.utils.cpp_extension import load_inline
-
     src = (_CUDA.replace("@RANKS@", str(ranks)).replace("@EXPERTS@", str(experts)).replace("@TOPK@", str(topk))
            .replace("@MAXT@", str(maxt)).replace("@SMS@", str(sms)))
     inc = _include_dir()

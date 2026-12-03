@@ -1066,7 +1066,6 @@ def _np1_step_prep_kernel(
     and its re-derived slot mapping), then the bulk copies and fills."""
     pid = tl.program_id(0)
     num_tokens = num_reqs * Q
-    P_MAMBA: tl.constexpr = 2
     P_ALIGN: tl.constexpr = 3
     P_KDAQ: tl.constexpr = P_ALIGN + NMG
     P_SLOT: tl.constexpr = P_KDAQ + NKB

@@ -33,7 +33,7 @@ import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
 import torch as _torch
-from cutlass import Float32, Uint32, const_expr
+from cutlass import Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import warp
@@ -47,7 +47,6 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives imp
     table_load,
 )
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm.warp_splitk import (
-    _A_LOADER_THREADS,
     _A_LOADER_WARPS,
     _COMPUTE_WARPS,
     _MAILBOX_GROUP_VALUES,
