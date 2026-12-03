@@ -236,14 +236,24 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                     x2, is_sf_swizzled_layout=True
                 )
 
-        output = _k31_tactic_mm(
-            input_mxfp8,
-            weight,
-            input_scale,
-            weight_scale,
-            out_dtype,
-            dep=getattr(layer, "dep_decode", False),
-        )
+        output = None
+        if getattr(layer, "dep_decode", False):
+            # Kimi K3 DEP decode linears: the split-K / cuBLASLt engine of k7.MX_TABLE
+            # where it has one (VLLM_KIMI_K3_DEP_SPLITK_GEMMS)
+            from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm import k7
+
+            output = k7.mx_linear(
+                input_mxfp8, weight, input_scale, weight_scale, out_dtype
+            )
+        if output is None:
+            output = _k31_tactic_mm(
+                input_mxfp8,
+                weight,
+                input_scale,
+                weight_scale,
+                out_dtype,
+                dep=getattr(layer, "dep_decode", False),
+            )
         if output is None:
             output = vllm_flashinfer.mm_mxfp8(
                 input_mxfp8,

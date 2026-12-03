@@ -1861,11 +1861,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
     # Kimi K3 specialized decode at DEP (TP1 attention + EP MoE): the BF16
     # projections the DEP step prepares (DSA input projection, q_b / wq_b and
-    # o_proj, MoE router and latent down projection) run on the engine measured
-    # per weight shape and row count: a cluster split-K CuTe DSL GEMM with all
-    # of the step's rows in one token tile, cuBLAS, or the default split-K
-    # kernel. FP32 accumulation throughout; only the split-K summation order
-    # differs. 0 keeps the default kernels.
+    # o_proj, MoE router and latent down projection) and its MXFP8 linears (KDA
+    # in_proj / o_proj, shared expert) run on the engine measured per weight
+    # shape and row count: a cluster split-K CuTe DSL GEMM with all of the
+    # step's rows in one token tile, cuBLAS / cuBLASLt, or the default kernel.
+    # FP32 accumulation throughout; only the split-K summation order differs.
+    # 0 keeps the default kernels.
     "VLLM_KIMI_K3_DEP_SPLITK_GEMMS": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
     ),

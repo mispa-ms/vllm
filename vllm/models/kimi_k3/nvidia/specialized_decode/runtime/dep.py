@@ -140,6 +140,8 @@ class DepProjection:
     def __init__(self, weight, table, batches, linear=None):
         self.mx = linear if linear is not None and mxfp8_linear(linear) else None
         if self.mx is not None:
+            # DEP decode rows: the MXFP8 kernel takes k7.MX_TABLE's engines
+            self.mx.dep_decode = True
             self.weight, self.split, self.batches = None, None, set()
             return
         self.weight = weight
@@ -536,7 +538,8 @@ class DepMoeMx:
 
         self.module = module
         # The shared expert's MXFP8 linears run at DEP decode rows: their FlashInfer
-        # kernel takes the DEP tactic table there (flashinfer.py, _K31_TACTICS_DEP).
+        # kernel takes the DEP tactic table (flashinfer.py, _K31_TACTICS_DEP) and
+        # k7.MX_TABLE's engines there.
         for linear in (
             module.shared_experts.gate_up_proj,
             module.shared_experts.down_proj,
