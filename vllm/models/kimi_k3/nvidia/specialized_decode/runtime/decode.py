@@ -291,6 +291,11 @@ class SpecializedDecode:
         if not self.wide:
             return
         providers = {"dsa": DepAttention, "kda": DepKda}
+        from . import node_tp
+
+        # KDA in_proj column-parallel over each node's DP ranks on a P/D decode
+        # instance (collective; before the KDA providers), else None.
+        node = node_tp.build(self)
         side = None  # the DEP MoE layers' side stream (one per rank)
         # The GEMMs prepared here take the DEP split-K engine tables (k7).
         with dep_gemms():
@@ -302,6 +307,8 @@ class SpecializedDecode:
                     side = side or torch.cuda.Stream()
                     moe = DepMoe(layer.mlp, self.wide, side)
                     self.wide_moe[layer.layer_idx] = moe
+        if node is not None:  # every provider built: drop the full in_proj weights
+            node_tp.free_full_weights(self)
 
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized

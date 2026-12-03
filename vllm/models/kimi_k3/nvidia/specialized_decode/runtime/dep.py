@@ -270,7 +270,15 @@ class DepKda:
         weight = linear.weight
         batches = runtime.wide
         self.wide = batches
-        self.projection = DepProjection(weight, DEP_PROJECTION, batches, linear)
+        from . import node_tp
+
+        node = node_tp.node_tp()
+        if node is not None:  # in_proj column-parallel over the node's DP ranks
+            self.projection = node_tp.NodeTp4Projection(
+                node, node_tp.site_of(attention)
+            )
+        else:
+            self.projection = DepProjection(weight, DEP_PROJECTION, batches, linear)
         self.output = DepProjection(
             attention.o_proj.weight, DEP_OPROJ, batches, attention.o_proj
         )
