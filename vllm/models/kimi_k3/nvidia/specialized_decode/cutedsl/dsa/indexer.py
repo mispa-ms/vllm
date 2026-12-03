@@ -93,6 +93,10 @@ ITEM_TILES = 16  # tiles per work item (the producer caches 32 page ids)
 MAX_REQUESTS = 512  # tile prefix sum in shared memory
 STAGES = 6
 Q8_STAGES = 4  # FP8 key tiles in flight at q = 8 (fp8_stages)
+# FP8 key tiles in flight of the FP32 scorer (the DEP decode): more memory-level
+# parallelism than STAGES, with room left on the SM for a 32-token MlaAbsorb CTA
+# (query_wide.absorb_tokens) beside it; 8 would leave none.
+F32_STAGES = 7
 FP4_STAGES = 12
 EPI_GROUPS = 2  # TMEM accumulators, each tile's epilogue on one of them
 # Epilogue warpgroups per accumulator, each taking a share of the tile's verify
@@ -606,6 +610,8 @@ class IndexerScore:
         # Key tiles in flight per SM (memory-level parallelism: ~100 KB keeps the
         # HBM busy): 12 MXFP4 tiles of 8.5 KB, 6 FP8 tiles of 16.5 KB.
         self.stages = FP4_STAGES if fp4 else fp8_stages(q)
+        if f32:
+            self.stages = F32_STAGES
         if self.sco:
             self.stages = SCO_STAGES
         self.n = q * HEADS
