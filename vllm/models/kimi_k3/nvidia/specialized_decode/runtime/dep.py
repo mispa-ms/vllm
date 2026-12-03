@@ -480,6 +480,11 @@ def _split_front_kernel(
     )
 
 
+# DepMoeMx FR3: the widest latent-down rows whose K7 epilogue also stages
+# MegaMoE's NVFP4 input (the measured range).
+FR3_MAX_ROWS = 96
+
+
 def pack_router_latent(moe):
     """One [router | latent down] BF16 weight [896 + 3584, 7168]; the stock
     parameters become views of it (no extra memory)."""
@@ -666,12 +671,43 @@ class DepMoeMx:
         if self.m1:
             self.pre_stream = _k31_pre_stream()
             self.pre_events = [torch.cuda.Event() for _ in range(2)]
+        # FR3 (with M1, the checkpoint-scales NVFP4 MegaMoE path and a unit static
+        # input scale): at the rows where the latent down runs K7 with 32-token
+        # subtiles, up to FR3_MAX_ROWS, its epilogue also writes MegaMoE's NVFP4 x /
+        # x_sf (k7_bfq, bitwise the "x" staging stage's codes and scales), and
+        # MegaMoE's remaining alpha stage runs on the pre-dispatch stream at the
+        # layer start, off the router -> top-k -> latent chain.
+        self.fr3 = {}
+        experts = module.experts
+        if (
+            self.m1
+            and getattr(experts, "ckpt_scales", False)
+            and (experts.x_static_scale or 1.0) == 1.0
+        ):
+            from ..cutedsl.gemm.k7 import bf_policy
+            from ..cutedsl.gemm.k7_bfq import K7BfQProjection
+
+            tactics = {}
+            for b in fronts:
+                t7 = bf_policy(*down_w.shape, b)
+                if (
+                    t7 is not None
+                    and b <= FR3_MAX_ROWS
+                    and t7.mma_m == 128
+                    and t7.epi_n == 32
+                    and b not in self.stock_rows
+                    and b not in self.f1_rows
+                ):  # fmt: skip
+                    tactics[b] = t7
+            if tactics:
+                fr3 = K7BfQProjection(down_w, tactics).prepare()
+                self.fr3 = dict.fromkeys(tactics, fr3)
         if not getattr(DepMoeMx, "_logged", False):
             DepMoeMx._logged = True
             init_logger(__name__).info(
                 "K31 DepMoeMx front: rows %s, wide %s (stock-op rows %s), F1 rows %s, F3 %s, "
                 "F3v3 %s (stock act %s), hipri %s (priority %s), side_after %s, m1 %s, "
-                "side priority %s",
+                "side priority %s, FR3 rows %s",
                 sorted(self.batches),
                 self.wide_mode,
                 sorted(self.stock_rows),
@@ -684,6 +720,7 @@ class DepMoeMx:
                 self.side_after,
                 (self.m1, self.pre_stream.priority if self.m1 else None),
                 self.side.priority,
+                sorted(self.fr3),
             )
 
     def serves(self, batch):
@@ -722,6 +759,11 @@ class DepMoeMx:
             return m(x)
         main, ev = torch.cuda.current_stream(), self.events
         ev[0].record(main)
+        if t in self.fr3:
+            # MegaMoE's alpha stage on the pre-dispatch stream (MegaMoE waits for it)
+            with torch.cuda.stream(self.pre_stream):
+                self.pre_stream.wait_event(ev[0])
+                m.experts.k31_stage_alphas()
         front = self.hi if self.hipri else main
         if front is not main:
             front.wait_event(ev[0])
@@ -775,6 +817,10 @@ class DepMoeMx:
                 m.experts._k31_pre_event = ev_p
             if stock_op:
                 latent, _ = m.routed_expert_down_proj(x)
+            elif t in self.fr3:
+                symm = m.experts.get_symm_buffer()
+                self.fr3[t].run(x, latent, symm.x.view(torch.uint8), symm.x_sf)
+                m.experts._k31_x_staged = True
             elif t not in self.f1_rows:
                 self.down.run(x, latent)
         if front is not main:

@@ -866,6 +866,36 @@ class DeepGemmMegaMoEExperts(nn.Module):
         dst = dst.view(-1, 2, 2, 8, 4, k)[:, :, half].permute(0, 3, 1, 2, 4)
         return dst, src.reshape(-1, 4, 2, 8, k)
 
+    def k31_stage_alphas(self) -> bool:
+        """Stage the per-local-expert alphas of the checkpoint-scales NVFP4 input stage
+        (prepare stage "alpha": the same FP32 products, and the L2 input scales into
+        the symmetric x-scales region) ahead of `forward`, e.g. on DepMoeMx's
+        pre-dispatch stream at the layer start when its latent down projection
+        quantizes the activations itself. The next `forward` then skips its stage.
+        Returns False (nothing staged) outside the NVFP4 checkpoint-scales path."""
+        if not (self.weight_format.uses_nvfp4_api and self.ckpt_scales):
+            return False
+        symm_buffer = self.get_symm_buffer()
+        prepare_megamoe_nvfp4_inputs(
+            None,
+            None,
+            None,
+            None,
+            None,
+            symm_buffer.x_scales,
+            None,
+            None,
+            w2_global_scale=self.w2_weight_scale_2,
+            l2_alpha=self._l2_alpha,
+            a2_scales=self.w2_input_scale,
+            l1_global_scale=self.w13_weight_scale_2,
+            l1_alpha_out=self._l1_alpha_ckpt,
+            static_x_scale=self.x_static_scale or 1.0,
+            stage="alpha",
+        )
+        self._k31_alpha_staged = True
+        return True
+
     def get_symm_buffer(self):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
@@ -1293,34 +1323,44 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Pre-dispatch (M1): an event set by DepMoeMx after k31_predispatch() on its side stream
         k31_pre_event = getattr(self, "_k31_pre_event", None)
         self._k31_pre_event = None
+        # Set by DepMoeMx for this call: x / x_sf already hold the NVFP4 activations
+        # (its latent down projection's epilogue), the alphas are staged
+        # (k31_stage_alphas on the pre-dispatch stream).
+        x_staged = getattr(self, "_k31_x_staged", False)
+        self._k31_x_staged = False
+        alpha_staged = getattr(self, "_k31_alpha_staged", False)
+        self._k31_alpha_staged = False
         if fmt.uses_nvfp4_api and self.ckpt_scales:
             # Checkpoint scales: static input scale, per-expert L2 input scales (staged into the unused x-scales
             # region, where the patched header reads them when use_x_scales=False). Dummy loads keep unit scales.
             static_x_scale = self.x_static_scale or 1.0
-            prepare_megamoe_nvfp4_inputs(
-                hidden_states,
-                topk_weights,
-                topk_ids,
-                symm_buffer.x[:num_tokens],
-                symm_buffer.x_sf[:num_tokens],
-                symm_buffer.x_scales,
-                symm_buffer.topk_idx[:num_tokens],
-                symm_buffer.topk_weights[:num_tokens],
-                is_padding=is_padding,
-                shared_x=symm_buffer.shared_l1_acts[:num_tokens]
-                if self.has_fused_shared_experts
-                else None,
-                shared_x_sf=shared_x_sf,
-                shared_block_m=shared_block_m,
-                w2_global_scale=self.w2_weight_scale_2,
-                l2_alpha=self._l2_alpha,
-                eplb_state=self.eplb_state,
-                a2_scales=self.w2_input_scale,
-                l1_global_scale=self.w13_weight_scale_2,
-                l1_alpha_out=self._l1_alpha_ckpt,
-                static_x_scale=static_x_scale,
-                stage="all" if k31_pre_event is None else "x",
-            )
+            if not (x_staged and alpha_staged and k31_pre_event is not None):
+                prepare_megamoe_nvfp4_inputs(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    symm_buffer.x[:num_tokens],
+                    symm_buffer.x_sf[:num_tokens],
+                    symm_buffer.x_scales,
+                    symm_buffer.topk_idx[:num_tokens],
+                    symm_buffer.topk_weights[:num_tokens],
+                    is_padding=is_padding,
+                    shared_x=symm_buffer.shared_l1_acts[:num_tokens]
+                    if self.has_fused_shared_experts
+                    else None,
+                    shared_x_sf=shared_x_sf,
+                    shared_block_m=shared_block_m,
+                    w2_global_scale=self.w2_weight_scale_2,
+                    l2_alpha=self._l2_alpha,
+                    eplb_state=self.eplb_state,
+                    a2_scales=self.w2_input_scale,
+                    l1_global_scale=self.w13_weight_scale_2,
+                    l1_alpha_out=self._l1_alpha_ckpt,
+                    static_x_scale=static_x_scale,
+                    stage="all"
+                    if k31_pre_event is None
+                    else ("alpha" if x_staged else "x"),
+                )
             kwargs.update(
                 l1_alpha=self._l1_alpha_ckpt,
                 l2_alpha=self._l2_alpha,

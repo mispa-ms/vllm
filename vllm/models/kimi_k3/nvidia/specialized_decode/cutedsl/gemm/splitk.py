@@ -84,6 +84,10 @@ class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; `a_map` is the device
     address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
 
+    # The weight warp triggers the PDL dependents once its last weight box is
+    # issued; False: the dependent grid launches at this grid's end.
+    pdl_trigger = True
+
     def __init__(self, *, tactic: SplitKTactic):
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
@@ -231,7 +235,8 @@ class SplitKGemm:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.pdl_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit

@@ -724,7 +724,10 @@ def prepare_megamoe_nvfp4_inputs(
     """Stage DeepGEMM NVFP4 MegaMoE inputs (`kNvfp4DynamicToken`).
 
     Pre-dispatch (M1): `stage` "route" stages only the top-k ids/weights (`hidden_states` may be None),
-    "x" only the alphas and activations, "all" both (stock).
+    "x" only the alphas and activations, "all" both (stock). "alpha" only the
+    per-local-expert alphas (and the L2 input scales into `x_scales`) with the same FP32
+    products, for activations another kernel already quantized into `x` / `x_sf` (every
+    other tensor argument may be None).
 
     Checkpoint scales: with `static_x_scale` every token is
     quantized with that fixed input scale (no per-token scales), and
@@ -760,8 +763,22 @@ def prepare_megamoe_nvfp4_inputs(
         eplb_state: Optional EPLB layer state; maps ids to replicas and records load.
 
     """
-    if stage not in ("all", "route", "x"):
+    if stage not in ("all", "route", "x", "alpha"):
         raise ValueError(f"unknown staging stage {stage}")
+    if stage == "alpha":
+        if l2_alpha is not None:
+            if a2_scales is not None:
+                torch.mul(w2_global_scale, a2_scales, out=l2_alpha)
+            else:
+                torch.mul(w2_global_scale, float(l2_activation_scale), out=l2_alpha)
+            if l1_alpha_out is not None:
+                if static_x_scale is not None:
+                    torch.mul(l1_global_scale, float(static_x_scale), out=l1_alpha_out)
+                else:
+                    l1_alpha_out.copy_(l1_global_scale)
+            if static_x_scale is not None and a2_scales is not None:
+                x_scales[: a2_scales.numel()].copy_(a2_scales)
+        return
     if hidden_states is None:
         if stage != "route":
             raise ValueError("hidden_states is needed to stage activations")
