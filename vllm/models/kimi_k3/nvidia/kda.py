@@ -1212,6 +1212,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         projection_events = self._projection_events
         projection_aux_stream = self._projection_aux_stream
+        conv_planes = None
         if (
             0 < num_tokens <= self._projection_overlap_max_tokens
             and hidden_states.stride() == (self.hidden_size, 1)
@@ -1235,7 +1236,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 dim=-1,
             )
         else:
-            projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+            if self._conv_in_proj_on(num_tokens):
+                projected_qkvgfab, conv_planes = self._conv_in_proj(hidden_states)
+            else:
+                projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
             split_sizes = [
                 3 * self.local_projection_size,
                 self.local_projection_size,
@@ -1256,17 +1260,284 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
+        if self._norm_quant_on():
+            return self._forward_norm_quant(
+                mixed_qkv, g1, g2, beta, core_attn_out, conv_planes
+            )
         self._forward(
             mixed_qkv=mixed_qkv,
             g1=g1,
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            conv_planes=conv_planes,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
             return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
         return self.o_proj(core_attn_out)[0]
+
+    def _forward_norm_quant(self, mixed_qkv, g1, g2, beta, core_attn_out, conv_planes):
+        """Tail of forward with o_norm and the o_proj's MXFP8 activation
+        quantization in one kernel; the o_proj takes the quantized activation."""
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+            get_input_quant_key,
+        )
+
+        n = core_attn_out.shape[1]
+        k = self.local_num_heads * self.head_dim
+        dev = core_attn_out.device
+        q = torch.empty((n, k), dtype=torch.uint8, device=dev)
+        pc = (k // 32 + 3) // 4 * 4
+        sf = torch.empty(((n + 127) // 128 * 128 * pc,), dtype=torch.uint8, device=dev)
+        self._forward(
+            mixed_qkv=mixed_qkv,
+            g1=g1,
+            g2=g2,
+            beta=beta,
+            core_attn_out=core_attn_out,
+            norm_quant_out=(q, sf),
+            conv_planes=conv_planes,
+        )
+        qa = QuantizedActivation(
+            data=q.view(torch.float8_e4m3fn),
+            scale=sf,
+            orig_dtype=core_attn_out.dtype,
+            orig_shape=torch.Size((n, k)),
+            quant_key=get_input_quant_key(self.o_proj),
+        )
+        return self.o_proj.quant_method.apply(self.o_proj, qa)
+
+    def _norm_quant_on(self) -> bool:
+        """VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT and a layer whose fused o_norm +
+        MXFP8 quantization matches the stock pair bitwise on probe batches,
+        decided on the first eager call (captures before that use the stock
+        path)."""
+        on = self.__dict__.get("_norm_quant", None)
+        if on is not None:
+            return on
+        if not envs.VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT:
+            on = False
+        elif torch.cuda.is_current_stream_capturing():
+            return False
+        else:
+            on = self._norm_quant_probe()
+        self.__dict__["_norm_quant"] = on
+        return on
+
+    def _norm_quant_probe(self) -> bool:
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            get_input_quant_key,
+        )
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            mxfp8_e4m3_quantize,
+        )
+
+        if not (
+            self.gemm_rs_ar is None
+            and getattr(self.o_proj, "tp_size", 1) == 1
+            and get_input_quant_key(self.o_proj) is not None
+            and self.o_norm.activation == "sigmoid"
+            and self.head_dim == 128
+            and self.o_norm.weight is not None
+        ):
+            logger.info_once("Kimi K3 KDA fused o_norm + MXFP8: not eligible")
+            return False
+        try:
+            from vllm.models.kimi_k3.nvidia.ops import k31_gnq
+
+            w = self.o_norm.weight.detach().float().contiguous()
+            h, d = self.local_num_heads, self.head_dim
+            gen = torch.Generator(device=w.device).manual_seed(37)
+            ok = True
+            for n in (1, 77, 300, 2048):
+                x = torch.randn(1, n, h, d, device=w.device, generator=gen)
+                x = x.to(torch.bfloat16)
+                x[0, ::3] *= 40.0
+                # g2 as forward passes it: a column slice of the in_proj output
+                big = torch.randn(n, 4 * h * d + d + h, device=w.device, generator=gen)
+                big = (big * 2).to(torch.bfloat16)
+                g2 = big[:, 3 * h * d : 4 * h * d].unflatten(-1, (h, d))
+                y = self.o_norm(x.clone(), g2)
+                qa, sa = mxfp8_e4m3_quantize(
+                    y.reshape(n, h * d), is_sf_swizzled_layout=True
+                )
+                qb, sb = k31_gnq.gnorm_mxfp8(x, g2, w, self.o_norm.eps)
+                sa = sa.view(torch.uint8).flatten()[: sb.numel()]
+                ok = (
+                    ok
+                    and torch.equal(qa.view(torch.uint8), qb.view(torch.uint8))
+                    and torch.equal(sa, sb)
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Kimi K3 KDA fused o_norm + MXFP8 off: probe failed (%s: %s)",
+                type(e).__name__,
+                str(e)[:300],
+            )
+            return False
+        if not ok:
+            logger.warning(
+                "Kimi K3 KDA fused o_norm + MXFP8 off: output differs from the "
+                "stock norm + quantization"
+            )
+            return False
+        self.__dict__["_norm_quant_weight"] = w
+        logger.info_once(
+            "Kimi K3 KDA layers: fused o_norm + MXFP8 quantization in use "
+            "(probe bitwise equal to the stock pair)"
+        )
+        return True
+
+    def _conv_in_proj_on(self, num_tokens: int) -> bool:
+        """VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ, a prefill-sized step and a
+        layer whose fused in_proj + conv matches the stock pair bitwise on probe
+        batches, decided on the first eager call (captures before that use the
+        stock path). Whether a step runs the conv in the epilogue is the
+        metadata builder's step gate."""
+        on = self.__dict__.get("_conv_in_proj_ok", None)
+        if on is None:
+            if not envs.VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ:
+                on = False
+            elif torch.cuda.is_current_stream_capturing():
+                return False
+            else:
+                on = self._conv_in_proj_probe()
+            self.__dict__["_conv_in_proj_ok"] = on
+        if not on:
+            return False
+        from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+        return num_tokens >= k31_r2.MIN_ROWS
+
+    def _conv_in_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(in_proj output, conv planes [3, n, D * H]) of the fused kernel; with
+        the step gate clear the output is the plain in_proj."""
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            mxfp8_e4m3_quantize,
+        )
+        from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+        lin = self.in_proj_qkvgfab
+        w = lin.weight
+        w_nk = w.t() if w.shape[0] != k31_r2.N_INPROJ else w
+        n = hidden_states.shape[0]
+        aq, asf = mxfp8_e4m3_quantize(
+            hidden_states.view(-1, k31_r2.K_INPROJ), is_sf_swizzled_layout=True
+        )
+        dt, dev = hidden_states.dtype, hidden_states.device
+        out = torch.empty((n, k31_r2.N_INPROJ), dtype=dt, device=dev)
+        planes = torch.empty((3, n, k31_r2.PLANE_W), dtype=dt, device=dev)
+        k31_r2.in_proj(
+            aq,
+            asf,
+            w_nk,
+            lin.weight_scale,
+            self.__dict__["_conv_in_proj_taps"],
+            out,
+            planes,
+        )
+        return out, planes
+
+    def _conv_in_proj_probe(self) -> bool:
+        from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+        lin = self.in_proj_qkvgfab
+        w = getattr(lin, "weight", None)
+        w_nk = None
+        if w is not None:
+            w_nk = w.t() if w.shape[0] != k31_r2.N_INPROJ else w
+        conv_w = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        if not (
+            w_nk is not None
+            and self.tp_size == 1
+            and not self.in_proj_padding
+            and w_nk.dtype == torch.float8_e4m3fn
+            and tuple(w_nk.shape) == (k31_r2.N_INPROJ, k31_r2.K_INPROJ)
+            and w_nk.is_contiguous()
+            and hasattr(lin, "weight_scale")
+            and 3 * self.local_projection_size == k31_r2.CONV_COLS
+            and self.local_projection_size == k31_r2.PLANE_W
+            and conv_w.dtype == torch.float32
+            and conv_w.shape[1] == 4
+        ):
+            logger.info_once("Kimi K3 KDA fused in_proj + conv: not eligible")
+            return False
+        dev = w_nk.device
+        cw = conv_w.float().contiguous()
+        self.__dict__["_conv_in_proj_w"] = cw
+        self.__dict__["_conv_in_proj_taps"] = k31_r2.interleave_taps(cw)
+        flags = k31_r2.flags_buffer(dev)
+        saved = flags.clone()
+        dim = k31_r2.CONV_COLS
+        ok = True
+        try:
+            gen = torch.Generator(device=dev).manual_seed(41)
+            for qsl_list in ([0, 2, 131, 300], [0, 700, 701, 1500, 2048]):
+                m, ns = qsl_list[-1], len(qsl_list) - 1
+                qsl_cpu = torch.tensor(qsl_list, dtype=torch.int32)
+                qsl = qsl_cpu.to(dev)
+                # slot 0 is the null block, which the stock conv skips
+                idx = torch.arange(1, ns + 1, dtype=torch.int32, device=dev)
+                has_init = torch.arange(ns, device=dev) % 2 == 0
+                x = torch.randn(m, k31_r2.K_INPROJ, device=dev, generator=gen)
+                x = (x * 2).to(torch.bfloat16)
+                if is_conv_state_dim_first():
+                    state = torch.randn(ns + 1, dim, 3, device=dev, generator=gen)
+                else:
+                    state = torch.randn(ns + 1, 3, dim, device=dev, generator=gen)
+                    state = state.transpose(-1, -2)
+                ref = lin(x)[0]
+                ref_state = state.clone()
+                ref_planes = packed_causal_conv1d_fn(
+                    ref[:, :dim],
+                    conv_w,
+                    None,
+                    ref_state,
+                    qsl,
+                    idx,
+                    has_init,
+                    self.local_projection_size,
+                )
+                k31_r2.clear_step(dev)
+                out, _ = self._conv_in_proj(x)
+                ok = ok and torch.equal(out, ref)
+                fix = k31_r2.set_step(qsl_cpu, dev)
+                out, planes = self._conv_in_proj(x)
+                k31_r2.fixup_planes(
+                    planes, out[:, :dim], *fix, cw, state, qsl, idx, has_init
+                )
+                ok = (
+                    ok
+                    and torch.equal(planes, ref_planes)
+                    and torch.equal(out[:, dim:], ref[:, dim:])
+                    and torch.equal(state, ref_state)
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Kimi K3 KDA fused in_proj + conv off: probe failed (%s: %s)",
+                type(e).__name__,
+                str(e)[:300],
+            )
+            ok = False
+        finally:
+            flags.copy_(saved)
+        if not ok:
+            logger.warning(
+                "Kimi K3 KDA fused in_proj + conv off: output differs from the "
+                "stock in_proj + conv"
+            )
+            return False
+        logger.info_once(
+            "Kimi K3 KDA layers: in_proj GEMM with the prefill conv in its "
+            "epilogue in use (probe bitwise equal to the stock pair)"
+        )
+        return True
 
     def _recoverssm_verify(
         self,
@@ -1364,11 +1635,46 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
+        norm_quant_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        conv_planes: torch.Tensor | None = None,
     ) -> None:
+        """norm_quant_out: (E4M3 [n, H * D] uint8, swizzled scales) buffers that
+        receive the MXFP8 quantization of the normalized output instead of
+        core_attn_out. conv_planes: the [3, n, D * H] conv outputs of the fused
+        in_proj (see _conv_in_proj)."""
+        fused = self._forward_impl(
+            mixed_qkv, g1, g2, beta, core_attn_out, norm_quant_out, conv_planes
+        )
+        if norm_quant_out is not None and not fused:
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                mxfp8_e4m3_quantize,
+            )
+
+            q, sf = norm_quant_out
+            qs, sfs = mxfp8_e4m3_quantize(
+                core_attn_out.reshape(q.shape), is_sf_swizzled_layout=True
+            )
+            q.copy_(qs.view(torch.uint8))
+            sfs = sfs.view(torch.uint8).flatten()
+            sf[: sfs.numel()].copy_(sfs)
+
+    def _forward_impl(
+        self,
+        mixed_qkv: torch.Tensor,
+        g1: torch.Tensor,
+        g2: torch.Tensor,
+        beta: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        norm_quant_out: tuple[torch.Tensor, torch.Tensor] | None,
+        conv_planes: torch.Tensor | None,
+    ) -> bool:
+        """Returns True when the fused o_norm + MXFP8 kernel wrote
+        norm_quant_out; on every other path core_attn_out holds the normalized
+        output."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
         if attn_metadata_raw is None:
-            return
+            return False
 
         from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
             chunk_kda_with_fused_gate,
@@ -1379,7 +1685,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
-            return
+            return False
         assert isinstance(attn_metadata_narrowed, KimiK3KDAMetadata)
         m = attn_metadata_narrowed
         has_initial_state = m.has_initial_state
@@ -1435,7 +1741,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 norm_eps=self.o_norm.eps,
                 output=core_attn_out[:, :num_actual_tokens],
             )
-            return
+            return False
 
         if (
             self.kda_decode_backend != "triton"
@@ -1482,7 +1788,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     norm_weight=self.decode_norm_weight,
                     norm_eps=self.o_norm.eps,
                 )
-            return
+            return False
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
@@ -1616,6 +1922,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     ).transpose(0, 1)
 
                 if (
+                    conv_planes is not None
+                    and m.conv_in_proj_fixup is not None
+                    and has_initial_state is not None
+                    and non_spec_query_start_loc is not None
+                    and non_spec_state_indices_tensor is not None
+                ):
+                    # The in_proj epilogue ran the conv on all but the FIXUP
+                    # rows; compute those from the raw rows and the old conv
+                    # state, then write the new conv states.
+                    from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+                    n_ns = mixed_qkv_ns.shape[0]
+                    k31_r2.fixup_planes(
+                        conv_planes,
+                        mixed_qkv_ns,
+                        *m.conv_in_proj_fixup,
+                        self.__dict__["_conv_in_proj_w"],
+                        conv_state,
+                        non_spec_query_start_loc,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                    )
+                    q_ns, k_ns, v_ns = conv_planes[:, :n_ns].unbind(0)
+                elif (
                     has_initial_state is not None
                     and non_spec_query_start_loc is not None
                     and non_spec_state_indices_tensor is not None
@@ -1954,6 +2284,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 ]
         else:
             assert core_attn_out_spec is not None
+        if norm_quant_out is not None:
+            from vllm.models.kimi_k3.nvidia.ops import k31_gnq
+
+            if k31_gnq.supported(core_attn_out, g2):
+                k31_gnq.gnorm_mxfp8(
+                    core_attn_out,
+                    g2,
+                    self.__dict__["_norm_quant_weight"],
+                    self.o_norm.eps,
+                    out=norm_quant_out,
+                )
+                return True
         # Triton normalizes in place, so this is a self-copy with no device
         # work. Keep it for the out-of-place native implementation.
         core_attn_out.copy_(self.o_norm(core_attn_out, g2))
+        return False

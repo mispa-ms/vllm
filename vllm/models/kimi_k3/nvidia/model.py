@@ -866,6 +866,27 @@ class KimiMoE(nn.Module):
         self.__dict__["_front_situ"] = front
         return front
 
+    def _mega_moe_shared_forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Shared expert of the MegaMoE path. With VLLM_KIMI_K3_PREFILL_SHARED_GU,
+        the MXFP8 gate_up GEMM, SiTU-and-mul and the down projection's activation
+        quantization run as one kernel (k31_gu_situ), switched on by the first eager
+        call once its probe is bitwise equal to the stock module. It interleaves the
+        gate_up weight in place, so a graph captured first keeps the stock path."""
+        se = self.shared_experts
+        fused = self.__dict__.get("_shared_gu", 0)
+        if fused == 0:
+            if (
+                not envs.VLLM_KIMI_K3_PREFILL_SHARED_GU
+                or torch.cuda.is_current_stream_capturing()
+            ):
+                fused = None
+            else:
+                from vllm.model_executor.layers.fused_moe import k31_gu_situ
+
+                fused = k31_gu_situ.shared_forward if k31_gu_situ.enable(se) else None
+            self.__dict__["_shared_gu"] = fused
+        return se(x) if fused is None else fused(se, x)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
@@ -910,7 +931,7 @@ class KimiMoE(nn.Module):
             # The shared output is folded into the up-projection GEMM's beta-add
             # epilogue, so combining the two branches costs no extra kernel.
             shared_output = (
-                self.shared_experts(hidden_states)
+                self._mega_moe_shared_forward(hidden_states)
                 if self.shared_experts is not None
                 else None
             )

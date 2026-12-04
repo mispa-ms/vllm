@@ -234,6 +234,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
+    VLLM_KIMI_K3_PREFILL_SHARED_GU: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ: bool = False
     VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: bool = False
     VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT: bool = True
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
@@ -1841,6 +1844,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # engines (vllm/k31_served_defaults.py).
     "VLLM_KIMI_K3_FRONT_SITU_GEMM": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_FRONT_SITU_GEMM", "0"))
+    ),
+    # Kimi K3 MegaMoE layers with an MXFP8 shared expert: run its gate_up GEMM,
+    # SiTU-and-mul and the down projection's MXFP8 activation quantization as one
+    # SM100 GEMM launch (bitwise equal to the stock module; enabled only after an
+    # init probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_SHARED_GU": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_SHARED_GU", "0"))
+    ),
+    # Kimi K3 KDA layers with an MXFP8 o_proj: run the gated o_norm and the
+    # o_proj's MXFP8 activation quantization as one kernel (bitwise equal to the
+    # stock pair; enabled per layer only after a probe matches it). On for Kimi
+    # K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT", "0"))
+    ),
+    # Kimi K3 KDA layers on FlashInfer's persistent FP32 prefill route: run the
+    # causal conv1d in the MXFP8 in_proj GEMM epilogue on pure-prefill steps of at
+    # least 6656 tokens (bitwise equal to the stock in_proj + conv; enabled per
+    # layer only after a probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ", "0"))
     ),
     # Kimi K3 KDA layers with the FlashKDA prefill backend: run eager prefill
     # through FlashInfer's CuTe DSL KDA prefill kernel, which keeps the FP32

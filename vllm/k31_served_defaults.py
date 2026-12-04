@@ -41,6 +41,9 @@ _PREFILL: dict[str, str] = {
     "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "20",
     # Prefill kernels, each bitwise equal to the path it replaces.
     "VLLM_KIMI_K3_FRONT_SITU_GEMM": "1",
+    "VLLM_KIMI_K3_PREFILL_SHARED_GU": "1",
+    "VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT": "1",
+    "VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ": "1",
     "VLLM_MLA_FUSED_Q_QUANT_PAD": "1",
     "VLLM_MLA_FUSED_Q_ABSORB": "1",
     "VLLM_MLA_FUSED_OUTPUT_GATE": "1",

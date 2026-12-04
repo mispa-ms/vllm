@@ -281,6 +281,9 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     # FlashInfer persistent KDA prefill schedule, see
     # build_flashinfer_kda_persistent_plan.
     flashinfer_persistent_plan: tuple | None = None
+    # (FIXUP rows, their sequence index) when the step runs the prefill conv in
+    # the in_proj GEMM epilogue (VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ).
+    conv_in_proj_fixup: tuple | None = None
     recoverssm_commit: KDARecoverSSMCommitMetadata | None = None
     recoverssm_context: "KDARecoverSSMCommitContext | None" = field(
         default=None, repr=False, compare=False
@@ -353,6 +356,16 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             and self.kda_num_heads % 8 == 0
             and flashinfer_persistent_kda_available()
         )
+        self.conv_in_proj = (
+            envs.VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ and self.build_persistent_plan
+        )
+        if self.conv_in_proj:
+            from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+            # The step-flag buffer must exist before any graph capture.
+            k31_r2.flags_buffer(
+                device, vllm_config.scheduler_config.max_num_batched_tokens + 1024
+            )
         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
         self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
         self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
@@ -755,6 +768,26 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 self.device,
             )
 
+        # Pure-prefill steps on the persistent route run the conv in the in_proj
+        # GEMM epilogue; the gate lives in one device buffer read by every
+        # layer's in_proj, so every other step clears it.
+        conv_in_proj_fixup = None
+        if self.conv_in_proj:
+            from vllm.models.kimi_k3.nvidia.ops import k31_r2
+
+            if (
+                flashinfer_persistent_plan is not None
+                and num_decodes == 0
+                and num_spec_decodes == 0
+                and non_spec_query_start_loc_cpu is not None
+                and int(non_spec_query_start_loc_cpu[-1]) >= k31_r2.MIN_ROWS
+            ):
+                conv_in_proj_fixup = k31_r2.set_step(
+                    non_spec_query_start_loc_cpu, self.device
+                )
+            else:
+                k31_r2.clear_step(self.device)
+
         return KimiK3KDAMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -777,6 +810,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             flashinfer_prefill_query_start_loc=flashinfer_prefill_query_start_loc,
             flashinfer_prefill_seq_order=flashinfer_prefill_seq_order,
             flashinfer_persistent_plan=flashinfer_persistent_plan,
+            conv_in_proj_fixup=conv_in_proj_fixup,
             recoverssm_commit=recoverssm_commit,
             recoverssm_context=(
                 self._get_recoverssm_context()
