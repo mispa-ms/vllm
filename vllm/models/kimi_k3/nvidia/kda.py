@@ -1297,7 +1297,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
-            norm_quant_out=(q, sf),
+            norm_quant_q=q,
+            norm_quant_sf=sf,
             conv_planes=conv_planes,
         )
         qa = QuantizedActivation(
@@ -1635,13 +1636,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-        norm_quant_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        norm_quant_q: torch.Tensor | None = None,
+        norm_quant_sf: torch.Tensor | None = None,
         conv_planes: torch.Tensor | None = None,
     ) -> None:
-        """norm_quant_out: (E4M3 [n, H * D] uint8, swizzled scales) buffers that
-        receive the MXFP8 quantization of the normalized output instead of
-        core_attn_out. conv_planes: the [3, n, D * H] conv outputs of the fused
-        in_proj (see _conv_in_proj)."""
+        """norm_quant_q / norm_quant_sf: E4M3 [n, H * D] uint8 and swizzled scale
+        buffers that receive the MXFP8 quantization of the normalized output
+        instead of core_attn_out (separate tensors: the capture break weak-refs
+        only top-level tensor args). conv_planes: the [3, n, D * H] conv outputs
+        of the fused in_proj (see _conv_in_proj)."""
+        norm_quant_out = None
+        if norm_quant_q is not None:
+            norm_quant_out = (norm_quant_q, norm_quant_sf)
         fused = self._forward_impl(
             mixed_qkv, g1, g2, beta, core_attn_out, norm_quant_out, conv_planes
         )
