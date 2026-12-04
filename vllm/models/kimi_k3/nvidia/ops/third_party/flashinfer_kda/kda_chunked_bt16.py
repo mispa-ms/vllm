@@ -92,7 +92,7 @@ Optimization notes (each expanded at its definition site):
 
 * Beta TMA transport -- token-major beta makes the per-chunk beta read a
   strided gather (16 lanes at `heads * 2B`; up to 16 distinct 32B sectors where
-  a head-major layout touches 1, ~1us per extra sector at H96).  A 2D TMA
+  a head-major layout touches 1; measured slower in A/B).  A 2D TMA
   descriptor over the same memory moves the gather onto the TMA engine, where
   it is free; `g = 8 / gcd(heads, 8)` pair-packs rows so the descriptor stride
   stays a legal 16B multiple for EVERY head count (H12 = the TP8 shard of H96
