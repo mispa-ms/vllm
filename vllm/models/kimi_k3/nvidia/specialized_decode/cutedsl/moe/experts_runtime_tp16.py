@@ -153,8 +153,7 @@ def ahead_mode(claimed8=False):
 
 # Per-engine options set on the dyn16 and claimed TP16 B8 engines (`_compile_experts`).
 # Claimed T8 epilogue bits: 1 = stage only present tokens; 2 = claim final lines from
-# the eight counters. The scheduler uses ws_claim + 4, disjoint from finalize's ws_steal
-# counters.
+# the eight counters (ws_lines). The scheduler uses ws_claim + 4.
 # CLAIM_WALK reads metadata once per claimed item and walks its known stages;
 # all weight/activation waits and the static FC1 reduction boundaries are retained.
 # EARLY_EXIT (walked T8): warp 3 frees TMEM once the MMA and epilogue warps are done

@@ -728,8 +728,12 @@ class ExpertsGeometry:
         self.ws_steal = self.ws_group + 16 + 20 * self.unit_cap
         # Dynamic FC2 claim counter (``ExpertsKernel.dynamic``; -1 between calls).
         self.ws_claim = self.ws_steal + 2 * 160 * 4
-        # Reserved [160, 128] u64 (unused; keeps the offsets of the regions below).
-        self.workspace_bytes = (self.ws_claim + 16 + 255) // 256 * 256 + 160 * 128 * 8
+        # Reserved [160, 128] u64, keeping the offsets of the regions below. Its first
+        # 1 KiB: FINCLAIM's final-line counters [8 x 128 B] (-1 between calls), apart
+        # from the steal counters, whose last call's parity stays used until the next
+        # B>8 call re-arms it.
+        self.ws_lines = (self.ws_claim + 16 + 255) // 256 * 256
+        self.workspace_bytes = self.ws_lines + 160 * 128 * 8
         # FC2_READY (claimed T8): per call parity, units' FC1 tile counters [128] (bytes
         # 0-511), the ready count
         # (512), the ready list [128] (1024-1535); all -1 between uses (the workspace
@@ -5981,13 +5985,13 @@ class ExpertsKernel(ExpertsGeometry):
     def finalize_claimed(self, workspace, weights, batch, box):
         """FINCLAIM: this warp's claim of a final line. Epilogue warp w = warp - 4
         claims from counter w
-        (ws_steal + 128 w: one 128 B line each, -1 between calls; the grid's last
+        (ws_lines + 128 w: one 128 B line each, -1 between calls; the grid's last
         claimer of a counter re-arms
         it), so each counter takes `grid` claims per call; claim k of counter w is line
         8 (55 - k) + w (the
         late tokens' lines go to the earliest-finishing warps)."""
         _, warp, lane, _ = thread()
-        counter = workspace.iterator + self.ws_steal + (warp - 4) * 128
+        counter = workspace.iterator + self.ws_lines + (warp - 4) * 128
         got = claim_if(counter, lane)
         k = Int32(shuffle(got, 0)) + 1  # the counter is -1 between calls
         # the grid's last claim of this counter: re-arm it
