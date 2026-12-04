@@ -1089,6 +1089,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 and self.weight_format.uses_nvfp4_api
                 and self.ckpt_scales
                 and not self.has_fused_shared_experts
+                # one ready-mask bit per EP rank (the header skips M1 above 32)
+                and get_ep_group().world_size <= 32
             ):
                 from vllm.model_executor.layers.fused_moe import k31_predispatch
 

@@ -11,8 +11,9 @@ endif()
 # Opt-in build option for Kimi K3 images only: also apply
 # deepgemm_nvfp4_mega_moe_situ_k31.patch (SiTU in place of SwiGLU in the NVFP4
 # Mega MoE epilogue, so other NVFP4 Mega MoE models must not use the build)
-# and deepgemm_nvfp4_mega_moe_fold_k31.patch and
-# deepgemm_nvfp4_mega_moe_px_k31.patch on top of it.
+# and deepgemm_nvfp4_mega_moe_fold_k31.patch,
+# deepgemm_nvfp4_mega_moe_px_k31.patch and
+# deepgemm_nvfp4_mega_moe_dep_k31.patch on top of it.
 # It can be set as an environment variable or passed as a cmake argument.
 if (DEFINED ENV{VLLM_K31_NVFP4_SITU_PATCH})
   set(VLLM_K31_NVFP4_SITU_PATCH $ENV{VLLM_K31_NVFP4_SITU_PATCH})
@@ -103,6 +104,9 @@ else()
   #   after the fold patch): an optional staged launch released by input-ready
   #   words, the fold combine with every top-k slice in flight, and the combine
   #   readiness of a pre-dispatched launch after the cleanup sync.
+  #   deepgemm_nvfp4_mega_moe_dep_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH,
+  #   after the staged-launch patch): decode-path dispatch, combine, multicast,
+  #   task order and L1 epilogue changes; outputs are bitwise identical.
   set(_dg_patches
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mega_moe_situ_fixed_cost.patch"
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mqa_logits_tmem_prefetch.patch")
@@ -114,26 +118,36 @@ else()
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_fold_k31.patch")
     set(_dg_px_patch
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_px_k31.patch")
+    set(_dg_dep_patch
+      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_dep_k31.patch")
     # Each of these patches edits lines the one before adds, so once a later
     # patch is in the tree the earlier ones no longer reverse-apply: they are in
     # too.
     execute_process(
-      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_px_patch}"
+      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_dep_patch}"
       WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-      RESULT_VARIABLE _dg_px_present
+      RESULT_VARIABLE _dg_dep_present
       OUTPUT_QUIET ERROR_QUIET)
-    if(NOT _dg_px_present EQUAL 0)
+    if(NOT _dg_dep_present EQUAL 0)
       execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_fold_patch}"
+        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_px_patch}"
         WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-        RESULT_VARIABLE _dg_fold_present
+        RESULT_VARIABLE _dg_px_present
         OUTPUT_QUIET ERROR_QUIET)
-      if(NOT _dg_fold_present EQUAL 0)
-        list(APPEND _dg_patches "${_dg_situ_patch}")
+      if(NOT _dg_px_present EQUAL 0)
+        execute_process(
+          COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_fold_patch}"
+          WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
+          RESULT_VARIABLE _dg_fold_present
+          OUTPUT_QUIET ERROR_QUIET)
+        if(NOT _dg_fold_present EQUAL 0)
+          list(APPEND _dg_patches "${_dg_situ_patch}")
+        endif()
+        list(APPEND _dg_patches "${_dg_fold_patch}")
       endif()
-      list(APPEND _dg_patches "${_dg_fold_patch}")
+      list(APPEND _dg_patches "${_dg_px_patch}")
     endif()
-    list(APPEND _dg_patches "${_dg_px_patch}")
+    list(APPEND _dg_patches "${_dg_dep_patch}")
   endif()
   foreach(_dg_patch ${_dg_patches})
     execute_process(
