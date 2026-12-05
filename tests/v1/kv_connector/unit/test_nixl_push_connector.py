@@ -328,6 +328,174 @@ class TestPushScheduler:
         assert d_req.request_id not in meta.push_registrations
 
 
+class TestPushEarlyAnnounce:
+    """P side with PP: blocks are announced on the step after the last
+    prefill chunk instead of after request_finished."""
+
+    BLOCKS = ([1, 2, 3],)
+
+    def _sched(self, early_announce: bool = True, blocks=BLOCKS):
+        from types import SimpleNamespace
+
+        sched = make_nixl_push_scheduler(early_announce=early_announce)
+        _stub_sw_clipping(sched)
+        sched._kv_cache_manager = SimpleNamespace(
+            get_block_ids_for_computed_tokens=lambda request_id, num_computed_tokens: (
+                blocks
+            )
+        )
+        return sched
+
+    @staticmethod
+    def _p_request(max_tokens: int = 1):
+        from vllm.v1.request import RequestStatus
+
+        request = create_request(num_tokens=48, do_remote_decode=True)
+        # create_request caps P-side requests at one token.
+        request.max_tokens = max_tokens
+        request.status = RequestStatus.RUNNING
+        return request
+
+    @staticmethod
+    def _step(sched, num_scheduled=None, preempted=()) -> NixlConnectorMetadata:
+        """Build one step's metadata, then advance num_computed_tokens like
+        the scheduler does after the hook."""
+        scheduler_output = MagicMock()
+        scheduler_output.num_scheduled_tokens = dict(num_scheduled or {})
+        scheduler_output.preempted_req_ids = set(preempted)
+        with patch.object(
+            sched.__class__.__mro__[1],
+            "build_connector_meta",
+            return_value=NixlConnectorMetadata(),
+        ):
+            meta = sched.build_connector_meta(scheduler_output)
+        for request in list(sched._early_candidates.values()):
+            request.num_computed_tokens += scheduler_output.num_scheduled_tokens.get(
+                request.request_id, 0
+            )
+        return meta
+
+    def _announce(self, sched, request) -> NixlConnectorMetadata:
+        sched.update_state_after_alloc(request, _BlocksMock(self.BLOCKS), 0)
+        rid = request.request_id
+        assert self._step(sched, {rid: 32}).push_finished_blocks == {}
+        # The last chunk's step does not carry the announcement yet.
+        assert self._step(sched, {rid: 16}).push_finished_blocks == {}
+        return self._step(sched)
+
+    def test_last_chunk_announced_on_next_step(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = self._sched()
+        request = self._p_request()
+        meta = self._announce(sched, request)
+        rid = request.request_id
+        assert meta.push_finished_blocks == {rid: self.BLOCKS}
+
+        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        delay, params = sched.request_finished(request, self.BLOCKS)
+
+        assert delay is True
+        assert params is not None and params["remote_num_tokens"] == 48
+        # Same blocks: no second announcement; lease and bookkeeping kept.
+        assert sched._newly_finished_push_blocks == {}
+        assert sched._finished_request_blocks[rid] == self.BLOCKS
+        assert rid in sched._reqs_need_send
+        assert self._step(sched).push_finished_blocks == {}
+        assert sched._early_announced == {}
+
+    def test_changed_blocks_are_reannounced(self, caplog):
+        from vllm.v1.request import RequestStatus
+
+        caplog.set_level(
+            logging.CRITICAL,
+            logger="vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler",
+        )
+        sched = self._sched()
+        request = self._p_request()
+        self._announce(sched, request)
+
+        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        sched.request_finished(request, ([1, 2, 4],))
+
+        assert self._step(sched).push_finished_blocks == {
+            request.request_id: ([1, 2, 4],)
+        }
+
+    def test_preempted_after_announcement_is_revoked(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = self._sched()
+        request = self._p_request()
+        self._announce(sched, request)
+        rid = request.request_id
+
+        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        meta = self._step(sched, preempted={rid})
+        assert meta.push_revoked_blocks == {rid}
+        assert sched._early_announced == {}
+
+        # Resumed: the last chunk is announced again.
+        request.status = RequestStatus.RUNNING
+        assert self._step(sched, {rid: 48}).push_finished_blocks == {}
+        assert self._step(sched).push_finished_blocks == {rid: self.BLOCKS}
+
+    def test_preempted_before_announcement_is_skipped(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = self._sched()
+        request = self._p_request()
+        sched.update_state_after_alloc(request, _BlocksMock(self.BLOCKS), 0)
+        rid = request.request_id
+        self._step(sched, {rid: 48})
+
+        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        meta = self._step(sched, preempted={rid})
+
+        assert meta.push_finished_blocks == {}
+        assert meta.push_revoked_blocks == set()
+
+    def test_aborted_after_announcement_is_not_processed(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = self._sched()
+        request = self._p_request()
+        self._announce(sched, request)
+
+        request.status = RequestStatus.FINISHED_ABORTED
+        assert sched.request_finished(request, self.BLOCKS) == (False, None)
+
+        # The P worker evicts announced blocks of not-processed requests.
+        assert request.request_id in sched._reqs_not_processed
+        assert sched._early_announced == {}
+
+    def test_finished_before_announcement_uses_finish_path(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = self._sched()
+        request = self._p_request()
+        sched.update_state_after_alloc(request, _BlocksMock(self.BLOCKS), 0)
+        rid = request.request_id
+        self._step(sched, {rid: 48})
+
+        request.status = RequestStatus.FINISHED_STOPPED
+        sched.request_finished(request, self.BLOCKS)
+
+        assert self._step(sched).push_finished_blocks == {rid: self.BLOCKS}
+
+    @pytest.mark.parametrize("early_announce,max_tokens", [(False, 1), (True, 2)])
+    def test_not_announced_early(self, early_announce, max_tokens):
+        sched = self._sched(early_announce=early_announce)
+        request = self._p_request(max_tokens=max_tokens)
+        sched.update_state_after_alloc(request, _BlocksMock(self.BLOCKS), 0)
+        rid = request.request_id
+
+        assert self._step(sched, {rid: 48}).push_finished_blocks == {}
+        assert sched._early_pending == {}
+
+
 # ----------------------------------------------------------------- #
 #  Worker-side tests                                                 #
 # ----------------------------------------------------------------- #
@@ -355,6 +523,9 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
         w._pending_d_registrations = {}
+        w._reg_fences = {}
+        w._fenced_regs = []
+        w._push_fences = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -686,6 +857,98 @@ class TestPushWriterStartLoadKv:
         assert w._push_writer_wake.is_set() is sharded
         assert isinstance(w._send_heartbeats, MagicMock)
         assert w._send_heartbeats.called is sharded
+
+
+def _run_writer_once(w: _StubWriterWorker) -> None:
+    """Run one iteration of the real writer loop on this thread."""
+    w.nixl_wrapper = MagicMock()
+
+    def _notifs():
+        w._push_writer_stop.set()
+        w._push_writer_wake.set()
+        return {}
+
+    w.nixl_wrapper.get_new_notifs.side_effect = _notifs
+    w._push_writer_loop()
+
+
+class TestPushWriterEarlyAnnounce:
+    @staticmethod
+    def _worker(monkeypatch: pytest.MonkeyPatch) -> _StubWriterWorker:
+        w = _StubWriterWorker.fresh()
+        monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+        return w
+
+    def test_revoke_then_reannounce_keeps_new_blocks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = self._worker(monkeypatch)
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch.add("req")
+        meta.push_finished_blocks["req"] = ([1],)
+        w.start_load_kv(meta)
+
+        meta = NixlConnectorMetadata()
+        meta.push_revoked_blocks.add("req")
+        meta.push_finished_blocks["req"] = ([2],)
+        w.start_load_kv(meta)
+        _run_writer_once(w)
+
+        assert w._push_finished_blocks == {"req": ([2],)}
+        assert "req" in w._push_fences
+        assert w.start_push_calls == []
+
+    def test_revoke_drops_announced_blocks(self, monkeypatch: pytest.MonkeyPatch):
+        w = self._worker(monkeypatch)
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch.add("req")
+        meta.push_finished_blocks["req"] = ([1],)
+        w.start_load_kv(meta)
+
+        meta = NixlConnectorMetadata()
+        meta.push_revoked_blocks.add("req")
+        w.start_load_kv(meta)
+        _run_writer_once(w)
+
+        assert w._push_finished_blocks == {}
+        assert "req" in w._reqs_to_process
+
+    def test_not_processed_evicts_announced_blocks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = self._worker(monkeypatch)
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch.add("req")
+        meta.push_finished_blocks["req"] = ([1],)
+        w.start_load_kv(meta)
+        _run_writer_once(w)
+        assert w._push_finished_blocks == {"req": ([1],)}
+
+        w._push_writer_stop.clear()
+        meta = NixlConnectorMetadata()
+        meta.reqs_not_processed.add("req")
+        w.start_load_kv(meta)
+        _run_writer_once(w)
+
+        assert w._push_finished_blocks == {}
+        assert "req" not in w._push_fences
+        assert "req" not in w._reqs_to_process
+
+    def test_announced_blocks_push_on_registration(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = self._worker(monkeypatch)
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch.add("req")
+        meta.push_finished_blocks["req"] = ([1, 2],)
+        w.start_load_kv(meta)
+        _run_writer_once(w)
+        assert w.start_push_calls == []
+
+        reg = _registration_data("req")
+        w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg))
+
+        assert [(c[0], c[1]) for c in w.start_push_calls] == [("req", ([1, 2],))]
 
 
 # The P→D handshake must run on the base worker's background executor, never

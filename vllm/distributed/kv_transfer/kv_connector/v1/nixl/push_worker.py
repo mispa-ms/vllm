@@ -135,7 +135,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
-        self._finished_blocks_inbox: queue.Queue[tuple[str, BlockIds]] = queue.Queue()
+        # ``None`` blocks withdraw the request's earlier entry.
+        self._finished_blocks_inbox: queue.Queue[tuple[str, BlockIds | None]] = (
+            queue.Queue()
+        )
         self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
         # Main thread → writer: req_ids whose lease has expired or whose
         # WRITE has completed. Writer drops them from
@@ -272,6 +275,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         for req_id in metadata.reqs_not_processed:
             self._reqs_to_process.discard(req_id)
             assert req_id not in self._reqs_to_send
+            # Drop blocks announced before the request was aborted.
+            self._evict_finished_inbox.put(req_id)
         # Rebase scheduler-clock deadlines onto this worker's clock — see the
         # equivalent block in pull_worker.start_load_kv for the rationale.
         now_local = time.perf_counter()
@@ -288,6 +293,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # --- P-side: newly finished blocks awaiting a D registration match ---
         # After lease tracking, so the writer can tell a released request.
+        # Withdrawals go first, through the same queue, so a later
+        # announcement of the same request survives them.
+        for req_id in metadata.push_revoked_blocks:
+            self._finished_blocks_inbox.put((req_id, None))
         if metadata.push_finished_blocks:
             for req_id, block_ids in metadata.push_finished_blocks.items():
                 self._push_fences[req_id] = step_fence.current_event()
@@ -328,6 +337,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid, blocks = self._finished_blocks_inbox.get_nowait()
                     except queue.Empty:
                         break
+                    if blocks is None:
+                        # Keep the fence: a later announcement may have set it.
+                        self._push_finished_blocks.pop(rid, None)
+                        continue
                     matched = self._pop_matching_registration(rid)
                     if matched is not None:
                         self._do_start_push_kv(rid, blocks, matched)
