@@ -79,9 +79,12 @@ def weight_map(weight, rows):
 class PreparedProjection:
     """Split-K projection with a per-batch tactic table and caller-owned outputs.
     Prepared inside the DEP decode build (`k7.dep_gemms()`), a batch whose weight
-    shape and row count `k7.BF_TABLE` covers runs that engine instead."""
+    shape and row count `k7.BF_TABLE` covers runs that engine instead. `k7_tactics`
+    (batch -> `k7_bf.K7Tactic`): batches that run K7 at that tactic."""
 
-    def __init__(self, weight, policies, *, output_dtype=torch.bfloat16):
+    def __init__(
+        self, weight, policies, *, output_dtype=torch.bfloat16, k7_tactics=None
+    ):
         if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"projection weight must be a BF16/FP16 [N, K] matrix, got "
@@ -96,6 +99,7 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
+        self.k7_tactics = dict(k7_tactics or {})  # batch -> k7_bf.K7Tactic
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps, self.vendor = {}, {}, {}, {}
 
@@ -103,6 +107,9 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         n, k = self.weight.shape
         with torch.accelerator.device_index(self.device.index):
+            for batch, t7 in self.k7_tactics.items():
+                self.kernels[batch] = k7.compile_bf(t7, dtype, arch)
+                self.extra[batch] = self.weight_map(t7.mma_m)
             for batch, tactic in self.policies.items():
                 vendor = k7.bf_vendor(self.weight, batch, dtype)
                 if vendor is not None:
