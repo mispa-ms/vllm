@@ -130,7 +130,7 @@ class SpecializedDecode:
         # Verify steps decode q tokens per request at M = requests * q tokens; FULL
         # verify graphs round each capture size up to whole requests.
         rounded = {round_up(s, q) for s in config.capture_sizes}
-        # K31_W112: TP8 verify steps up to STEP_CAP rows also take the full step
+        # W112: TP8 verify steps up to STEP_CAP rows also take the full step
         # (`providers.step_cap`); the layers' attention kinds bound it.
         limit, present = PREPARED_MAX, None
         parallel = get_current_vllm_config().parallel_config
@@ -375,7 +375,7 @@ class SpecializedDecode:
                 continue
             args = (module, packed[index], front_box, state.front, batches, beta)
             shared = dict(plan=state.plan, counters=state.shared, q=self.q)
-            if state.wide_experts is not None:  # K31_W112 rows past PREPARED_MAX
+            if state.wide_experts is not None:  # W112 rows past PREPARED_MAX
                 shared.update(listed=state.wide_experts)
             front = SharedFront(*args, linear_beta, **shared)
             routed = module.experts.routed_experts
@@ -498,7 +498,7 @@ class SpecializedDecode:
         # Wide steps verify (TP8 / TP16); DEP steps also decode one token each.
         if b % q or (wide and q == 1 and not self.dep):
             return None
-        if q == 1 and b > PREPARED_MAX and not wide:  # K31_W112: verify steps only
+        if q == 1 and b > PREPARED_MAX and not wide:  # W112: verify steps only
             return None
         metadata = [decode_metadata(d.self_attn, context, q, b) for d in self.layers]
         if any(md is None for md in metadata):

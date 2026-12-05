@@ -22,7 +22,7 @@ from cutlass.cute.runtime import make_fake_stream
 from vllm.logger import init_logger
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency, low_latency_on
 from ..common.twoshot import TwoShot
 from ..oproj.prepared import OprojMailbox
 from .tail import MoeTail, WaveMoeTail, WaveMoeTailExact, WaveMoeTailLate
@@ -47,7 +47,7 @@ EARLY = {8: "1-64:1", 16: "9-64:1"}
 # mma.sync vs tcgen05, B16/32/64: TP8 4.53/5.80/9.05 vs 4.45/5.26/7.80, TP16 two-shot
 # 4.50/5.39/7.75 vs 4.52/5.46/7.21).
 UMMA = {8: "9-64:1", 16: "33-64:1"}
-# K31_W112: the TP8 full step's 65-112 rows run the published tcgen05 tail too,
+# W112: the TP8 full step's 65-112 rows run the published tcgen05 tail too,
 # releasing the next AttnRes at entry.
 if W112:
     UMMA[8], EARLY[8] = "9-112:1", "1-112:1"
@@ -87,13 +87,14 @@ T8T = {8: "9-16:1" if _ll("K31_T8T") else ""}
 T8T_POLL0 = {8: "5-16:1" if _ll("K31_T8T_POLL0") else ""}
 T8T_VOTE = {8: "5-16:1" if _ll("K31_T8T_VOTE") else ""}
 # K31_S21T8T=1: the POLL0 and VOTE entries above (when on) reach 32 rows (three or
-# four groups at k = 4); K31_S21T8D=1: the T8T entry (when on) too. Same code paths,
-# wider tables. K31_S21T8T: default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+# four groups at k = 4); VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS: the T8T entry (when on)
+# too. Same code paths, wider tables. Both default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE.
 if _ll("K31_S21T8T"):
     for _table in (T8T_POLL0, T8T_VOTE):
         if _table[8]:
             _table[8] = "5-32:1"
-if _on("K31_S21T8D") and T8T[8]:
+if low_latency_on("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS") and T8T[8]:
     T8T[8] = "9-32:1"
 
 

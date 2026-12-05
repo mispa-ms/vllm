@@ -3,7 +3,6 @@
 """Prepared KDA core. One packed projection supplies Q/K/V, the output gate, F_A and
 beta; per-batch policies select the gate schedule and the projection row pitch."""
 
-import os
 from functools import cache
 
 import cutlass
@@ -121,16 +120,18 @@ FUSED_SPLIT = ((48, 8), (96, 4), (192, 2), (1 << 30, 1))
 # 48.7, R16 - / 80.8 / 76.2, R64 - / 254.4 / 247.4, R128 - / 491.2 / 468.9.
 FUSED_WS_ITEMS = 192
 
-# K31_KDA_SPLIT=1: the steps that take KdaFusedWS run KdaSplitWS instead (the same
-# per-item math as a prep and a scan kernel, every output bitwise equal), the
+# VLLM_KIMI_K3_KDA_SPLIT_WS: the steps that take KdaFusedWS run KdaSplitWS instead (the
+# same per-item math as a prep and a scan kernel, every output bitwise equal), the
 # global-block variant at SPLIT_GLOBAL_ITEMS. B300 serving, FP32 state and conv,
 # q6, 4 replayed, us per layer KdaFusedWS / KdaSplitWS: TP8 R28 30.9 / 24.5, R40
 # 41.3 / 30.5, R48 42.2 / 32.9, R64 56.8 / 43.1. Default on under
 # VLLM_KIMI_K3_HYBRID_EP_MOE (GB300 hybrid TP8 x DCP8 groups: R16 / R20 / R24 16.3 /
-# 16.5 / 17.9 us per layer), off elsewhere; set it to override.
+# 16.5 / 17.9 us per layer) and VLLM_KIMI_K3_LOW_LATENCY_DECODE, off elsewhere; set
+# it to override.
 KDA_SPLIT = (
-    os.environ.get("K31_KDA_SPLIT", "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0")
-    == "1"
+    envs.VLLM_KIMI_K3_HYBRID_EP_MOE or envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+    if envs.VLLM_KIMI_K3_KDA_SPLIT_WS is None
+    else envs.VLLM_KIMI_K3_KDA_SPLIT_WS
 )
 SPLIT_GLOBAL_ITEMS = range(577, 901)
 _split_workspaces: dict = {}

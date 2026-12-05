@@ -66,7 +66,7 @@ def stealing(batch):
 
 
 STEAL = "9-64:1"
-# K31_W112 (`policy.W112`): the full step's 65-112 rows (the wide listed engine)
+# `policy.W112`: the full step's 65-112 rows (the wide listed engine)
 # balance their FC2(B) tail by claims too (`ExpertsKernel.list_windows` gives window 3
 # the victims' units). A stolen grain is computed exactly as by its owner.
 # K31_W112_STEAL=0 keeps them static.

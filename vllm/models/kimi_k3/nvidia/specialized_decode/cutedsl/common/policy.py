@@ -21,6 +21,15 @@ def tp16_low_latency(name):
     return os.environ.get(name, "0") not in ("", "0")
 
 
+def low_latency_on(name):
+    """The vllm.envs switch `name`: as set, else whether
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE is on."""
+    import vllm.envs as envs
+
+    value = getattr(envs, name)
+    return envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE if value is None else value
+
+
 def _remap_rows():
     """VLLM_KIMI_K3_VERIFY_ROWS=6 (K31_S30K overrides it; verify rows per request at
     k = 5): the rows of 6-token verify batches up to 64 that no k = 4 batch has
@@ -52,13 +61,14 @@ def _remap_rows():
 
 REMAP_ROWS = _remap_rows()
 
-# K31_W112=1: TP8 verify steps of 65 to W112_ROWS rows run the whole specialized step
-# (o-projection with its all-reduce and AttnRes, MoE front, the wide experts engine
-# publishing into the MoE tail, the shared expert, the tail) instead of the wide step.
-# STEP_CAP: the rows of the step-sized mailboxes and scratch (the most rows such a step
-# takes); every kernel that indexes them is compiled for it. Default off: STEP_CAP 64,
-# every table and buffer as before.
-W112 = os.environ.get("K31_W112") == "1"
+# W112 (VLLM_KIMI_K3_FULL_STEP_112_ROWS): TP8 verify steps of 65 to W112_ROWS rows run
+# the whole specialized step (o-projection with its all-reduce and AttnRes, MoE front,
+# the wide experts engine publishing into the MoE tail, the shared expert, the tail)
+# instead of the wide step. STEP_CAP: the rows of the step-sized mailboxes and scratch
+# (the most rows such a step takes); every kernel that indexes them is compiled for it.
+# Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE; 0 keeps STEP_CAP 64, every table
+# and buffer as before.
+W112 = low_latency_on("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
 W112_ROWS = 112
 STEP_CAP = W112_ROWS if W112 else 64
 

@@ -60,7 +60,7 @@ class OprojMailbox:
 # rows (eight requests at k = 4): decode-step A/B at 131K context, per token, -2.9% /
 # -0.6% at 35 / 40 rows.
 TWOSHOT = {8: "41-64:1", 16: "17-64:1"}
-# K31_W112: TP8 steps of 65-112 rows (the full step past 64 rows) on the two-shot
+# W112: TP8 steps of 65-112 rows (the full step past 64 rows) on the two-shot
 # all-reduce too; its buffers then hold STEP_CAP rows (`TwoShot(cap=STEP_CAP)`).
 if W112:
     TWOSHOT[8] = "41-112:1"

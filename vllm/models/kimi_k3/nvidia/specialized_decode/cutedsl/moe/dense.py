@@ -62,7 +62,7 @@ class PreparedDenseMLP:
         rows = max((64, *batches))
         self.gates = gate_up.new_empty((rows, 2 * hidden))
         self.hidden_rows = gate_up.new_empty((rows, padded))
-        # Past 64 rows (K31_W112 full steps): cuBLAS gate/up and down around the same
+        # Past 64 rows (W112 full steps): cuBLAS gate/up and down around the same
         # SiTU kernel.
         self.wide = frozenset(b for b in batches if b > 64)
         tile = {

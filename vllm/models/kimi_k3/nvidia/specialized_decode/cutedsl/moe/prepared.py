@@ -36,7 +36,7 @@ class MoEScratch:
             # The experts' plan (MXFP8 x), written by the routing kernel at B>8.
             self.plan = self.experts["plan"]
             self.shared = shared_scratch(self.device)  # fused shared-expert counters
-            # K31_W112 batches past 64 rows: the wide experts engine's own workspace,
+            # W112 batches past 64 rows: the wide experts engine's own workspace,
             # plan and routing lists (never shared with the B <= 64 engines).
             self.wide_experts = None
             if any(b > 64 for b in batches):
@@ -87,7 +87,7 @@ class PreparedMoE:
             twoshot = b in tail.twoshots
             table = None if prefetch is None else prefetch.ahead(layer_idx, b)
             args = (b, buffers, expanded, publish, planned, twoshot, True)
-            # K31_W112 batches past 64 rows: the wide engine over the routing lists.
+            # W112 batches past 64 rows: the wide engine over the routing lists.
             listed = b in front.listed
             experts.prepare(*args, ahead=table is not None, listed=listed)
             if table is not None and experts.ahead[b]:

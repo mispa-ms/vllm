@@ -415,7 +415,7 @@ SHARED_TACTICS = {
         "1-8:128.8.1.3,9-16:64.16.1.3,17-32:64.32.1.3,33-64:64.64.1.3",
     ),
 }
-# K31_W112: TP8 rows 65-112 (the full step past 64 rows) take the 33-64 rows' shape:
+# W112: TP8 rows 65-112 (the full step past 64 rows) take the 33-64 rows' shape:
 # the fused shared expert, split (its down rows on SharedDown beside the routed
 # experts), with the MoE front rows merged into the gate/up kernel. Their routing is
 # the wide engine's (`SharedFront` `listed`). The split-K tactics are only the tables'
@@ -504,7 +504,7 @@ class SharedFront:
     ):  # fmt: skip
         """`plan`: the experts' plan buffer, written by the routing kernel at B>8;
         `counters`: the fused shared expert's model-owned barrier counters; `q`: the
-        deployment's verify length (its SPLITS entries); `listed` (K31_W112): the
+        deployment's verify length (its SPLITS entries); `listed` (W112): the
         wide experts' buffers (workspace, plan, routing lists) of the batches past
         64 rows, which route with `wide.WideRouteSharded` from the front mailbox
         (top16, the experts' routing lists and their wide MXFP8 plan)."""
@@ -552,7 +552,7 @@ class SharedFront:
         push = batch_table(DOWN_PUSH[tp])
         pushed = [b for b in batches if push.get(b) and b not in fused]
         self.pushed = {b: self.down.push_kernel(b, tp) for b in pushed}
-        # K31_W112 batches past 64 rows (merged): (routing kernel, its arguments,
+        # W112 batches past 64 rows (merged): (routing kernel, its arguments,
         # the routing lists the experts take in place of the ids).
         self.listed: dict[int, tuple] = {}
         rows = box.buffer.shape[1]  # the front mailbox's rows (STEP_CAP)
