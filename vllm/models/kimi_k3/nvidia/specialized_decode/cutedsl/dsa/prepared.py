@@ -38,6 +38,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
+
 from ..common.host import fake, layout, stream, to_cute
 from ..common.policy import tp16_low_latency
 from ..mla.dcp import PROJECTED
@@ -120,6 +122,11 @@ FUSED_INDEX = 64
 # The q = 8 scorer with the split epilogue (score_epilogue: one accumulator, two
 # epilogue warpgroups) lets the fused indexer serve q = 8 at TP too.
 FUSED_TP_MAX_Q = 8
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: from this many rows the forked QueryWait polls
+# the q mailbox on every SM instead of 32 CTAs. Beside the indexer its 32 CTAs end
+# after the top-k merge at these widths, so the sparse decode waits on the poll;
+# only the launch shape changes.
+QUERY_WAIT_WIDE_FROM = 80 if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else 1 << 30
 
 
 @cache
@@ -569,7 +576,8 @@ class PreparedDsa:
                 args = batch, self.heads, self.dcp, self.box.q_heads, self.fp8
                 # In stream order ("wait") QueryWait runs alone: every SM polls.
                 sms = torch.cuda.get_device_properties(device).multi_processor_count
-                ctas = sms if mode == "wait" else 32
+                wide = mode == "wait" or batch >= QUERY_WAIT_WIDE_FROM
+                ctas = sms if wide else 32
                 wait = compile_wait(*args, self.box.cap, ctas)
             norm = None
             if mode in NORM:

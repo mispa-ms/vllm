@@ -22,7 +22,7 @@ from .outquant import scale_bytes
 from .persistent import KdaSplitPS
 from .specialized import KdaWS
 from .split_owned import KdaSplitOwned, fb_owned_fragments
-from .split_ws import KdaSplitWS, KdaSplitWSGlobal
+from .split_ws import KdaSplitWF, KdaSplitWS, KdaSplitWSGlobal
 from .stream import KdaStream
 from .wide import KdaWide
 
@@ -135,6 +135,9 @@ KDA_SPLIT = (
     else envs.VLLM_KIMI_K3_KDA_SPLIT_WS
 )
 SPLIT_GLOBAL_ITEMS = range(577, 901)
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: the shared-block split runs as KdaSplitWF (an
+# item's prep and scan in one CTA, the operand block kept in shared memory).
+KDA_SPLIT_WF = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 _split_workspaces: dict = {}
 
 
@@ -283,7 +286,11 @@ def core(
                     )
                 if KDA_SPLIT:
                     cls = (
-                        KdaSplitWSGlobal if items in SPLIT_GLOBAL_ITEMS else KdaSplitWS
+                        KdaSplitWSGlobal
+                        if items in SPLIT_GLOBAL_ITEMS
+                        else KdaSplitWF
+                        if KDA_SPLIT_WF
+                        else KdaSplitWS
                     )
                     return cls(heads, tokens, mode, has_bias, *streamed, items, rq)
                 return KdaFusedWS(heads, tokens, mode, has_bias, *streamed, ctas)

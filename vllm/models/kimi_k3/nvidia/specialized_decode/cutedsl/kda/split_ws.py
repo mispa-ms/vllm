@@ -240,10 +240,10 @@ class KdaSplitWS(KdaFusedWS):
                 source = at(page, part * dim + head * K, 0)
                 copy_g2s(at(convs, part, 0), source, part_bytes, sbar)
             if rec >= 0:
-                source = at(key_gates, rec, head, 0, 0)
-                copy_g2s(at(kgs, 0, 0), source, RQ * 2 * K * 2, sbar)
-                source = at(corrections, rec, head, 0, 0)
-                copy_g2s(at(us, 0, 0), source, RQ * K * 4, sbar)
+                kg_source = at(key_gates, rec, head, 0, 0)
+                copy_g2s(at(kgs, 0, 0), kg_source, RQ * 2 * K * 2, sbar)
+                us_source = at(corrections, rec, head, 0, 0)
+                copy_g2s(at(us, 0, 0), us_source, RQ * K * 4, sbar)
 
     @cute.jit
     def bulk_stage_rows(self, args, xs, gs, fas, head, request, sbar, p):
@@ -769,3 +769,251 @@ class KdaSplitWSGlobal(KdaSplitWS):
     """Operand blocks written straight to global memory, six prep CTAs per SM."""
 
     GLOBAL_BLOCK, PREP_MIN_BLOCKS, EARLY_FB2 = True, 6, False
+
+
+def _round16(n):
+    return -(-n // 16) * 16
+
+
+class KdaSplitWF(KdaSplitWS):
+    """KdaSplitWS's prep and scan of an item in one CTA (256 threads, two per SM):
+    threads 0-127 run the prep into the operand block in shared memory, then the
+    CTA runs the scan on it, without the block's global store and reload and the
+    second launch between them. The scan's dot rows reuse the prep's staging rows
+    (projected rows and old records: dead once the block is written; the conv
+    window, still read by its bulk store, is not reused). Per item the same
+    instructions in the same order as KdaSplitWS: every output, cache and record is
+    bitwise equal. The prep runs with the prep-latency options of KdaSplitPS
+    (the same values in the same order)."""
+
+    PREP_BULK = NORMD = FBFRAG = A_EXP_AFTER_WAIT = True
+    FAS_PAD = 16
+
+    def staging_parts(self, conv_type, rq):
+        """(name, byte offset, dtype, shape) of the prep staging rows (as
+        prep_kernel allocates them) and the total bytes; the dot rows start at
+        the projected rows' offset."""
+        T = self.tokens
+        conv_shape = (3, K * self.window) if self.conv_dim_first else (3, 3 * K)
+        parts = [
+            ("convs", conv_type, conv_shape),
+            ("xs", BFloat16, (T, 3, K)),
+            ("gs", BFloat16, (T, K)),
+            ("fas", BFloat16, (T, K + self.FAS_PAD)),
+            ("kgs", BFloat16, (rq, 2 * K)),
+            ("us", Float32, (rq, K)),
+            ("sums", Float32, (32, 4)),
+            ("psums", Float32, (64, 4)),
+            ("norms", Float32, (32,)),
+        ]
+        out, off = {}, 0
+        for name, dt, shape in parts:
+            n = 1
+            for d in shape:
+                n *= d
+            out[name] = (off, dt, shape)
+            off += _round16(n * (dt.width // 8))
+        return out, off
+
+    @cute.jit
+    def __call__(self, *args):
+        launch(
+            self.fused_kernel,
+            args,
+            self.items,
+            GROUP_THREADS,
+            min_blocks_per_mp=SCAN_MIN_BLOCKS,
+        )
+
+    @cute.kernel
+    def fused_kernel(self, args):
+        conv_state, state, corrections = args[3], args[9], args[18]
+        T: cutlass.Constexpr = self.tokens
+        RQ: cutlass.Constexpr = corrections.shape[2]
+        t_g, _, _ = cute.arch.thread_idx()
+        item, _, _ = cute.arch.block_idx()
+        conv_type: cutlass.Constexpr = conv_state.element_type
+        smem = cutlass.utils.SmemAllocator()
+        page = alloc(smem, Float32, K * K, align=1024)
+        raw = alloc(smem, Uint8, self.block_bytes, align=128)
+        bars = alloc(smem, cutlass.Uint64, 2, align=8)
+        full, sbar = bars.iterator, bars.iterator + 1
+        parts, staging_bytes = self.staging_parts(conv_type, RQ)
+        dots_bytes: cutlass.Constexpr = K * (2 * T + 1) * 4 + 2 * 8 * 4 * 4
+        stage = alloc(smem, Uint8, staging_bytes, align=128)
+        sv = {}
+        for name in ("convs", "xs", "gs", "fas", "kgs", "us", "sums", "psums", "norms"):
+            off, dt, shape = parts[name]
+            stride = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
+            sv[name] = view(stage.iterator, off, dt, shape, stride)
+        dots_off: cutlass.Constexpr = parts["xs"][0]
+        assert parts["sums"][0] - dots_off >= dots_bytes, "dot rows over live staging"
+        dots = view(stage.iterator, dots_off, Float32, (K, 2 * T + 1), (2 * T + 1, 1))
+        out_sums = view(
+            stage.iterator, dots_off + K * (2 * T + 1) * 4, Float32, (2, 8, 4),
+            (32, 4, 1),
+        )  # fmt: skip
+        staging = (
+            sv["convs"], sv["xs"], sv["gs"], sv["fas"], sv["sums"], sv["psums"],
+            sv["kgs"], sv["us"],
+        )  # fmt: skip
+        ops = self.block_views(raw.iterator)
+        xv_s, kp_s, dn_s, u_s, v_s, g_s, beta_s, pr_s, meta = ops
+        bulk: cutlass.Constexpr = self.PREP_BULK and self.conv_dim_first
+        norms = None
+        if cutlass.const_expr(bulk and self.NORMD):
+            norms = sv["norms"]
+        prep_sbar = None
+        if cutlass.const_expr(bulk):
+            prep_sbar = sbar
+        head, request = Int32(item) % self.heads, Int32(item) // self.heads
+        slot = Int32(args[8][request, 0])
+        if t_g == 0:
+            cute.arch.mbarrier_init(full, 1)
+            if cutlass.const_expr(bulk):
+                cute.arch.mbarrier_init(sbar, 1)
+            cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+        if t_g == 0:
+            # The item's state page (the scan's), before the grid dependency wait.
+            page_bytes = Int32(0)
+            if slot > 0:
+                page_bytes = Int32(PAGE_BYTES)
+            cute.arch.mbarrier_arrive_and_expect_tx(full, page_bytes)
+            if slot > 0:
+                source = state[Int64(slot), None, None, None]
+                for i in cutlass.range_constexpr(PAGE_BYTES // COPY_BYTES):
+                    rows: cutlass.Constexpr = COPY_BYTES // (K * 4)
+                    copy_g2s(
+                        page.iterator + i * rows * K,
+                        at(source, head, i * rows, 0),
+                        COPY_BYTES,
+                        full,
+                    )
+        # The prep (threads 0-127), as prep_kernel's, into the shared block.
+        if t_g < PREP_THREADS:
+            p_head, _, p_slot, rec, _, offset = self.item_info(args, Int32(item))
+            if cutlass.const_expr(bulk):
+                if t_g == 0:
+                    self.bulk_stage_pre(
+                        args, sv["convs"], sv["kgs"], sv["us"], p_head, p_slot, rec,
+                        sbar,
+                    )  # fmt: skip
+            else:
+                if p_slot > 0:
+                    self.stage_conv(args, sv["convs"], t_g, p_head, p_slot, offset)
+                    if rec >= 0:
+                        self.stage_records(args, sv["kgs"], sv["us"], t_g, p_head, rec)
+            cute.arch.cp_async_commit_group()
+            self.prep_item(args, t_g, Int32(item), staging, ops, None, prep_sbar, norms)
+        cute.arch.barrier()  # the operand block is in shared memory
+        # The scan, as scan_kernel's after its block load.
+        lane_in, base_row = t_g % LANES, t_g // LANES
+        nw = args[12][t_g % K]
+        b = 0
+        j = 0
+        wait(full, 0, scope="cta")
+        history = cute.make_rmem_tensor((ROWS, CHUNKS, 4), Float32)
+        for r in cutlass.range_constexpr(ROWS):
+            for c in cutlass.range_constexpr(CHUNKS):
+                row = base_row + 32 * r
+                values = load_shared_f32x4(
+                    page.iterator + row * K + 4 * (lane_in + LANES * c)
+                )
+                for e in cutlass.range_constexpr(4):
+                    history[r, c, e] = values[e]
+        if meta[b, 0] != 0:
+            head, token, n = meta[b, 2], meta[b, 3], meta[b, 4]
+            rec, slot = meta[b, 5], meta[b, 6]
+            destination = state[Int64(slot), None, None, None]
+            u = cute.make_rmem_tensor((ROWS, RQ), Float32)
+            for r in cutlass.range_constexpr(ROWS):
+                for t in cutlass.range_constexpr(RQ):
+                    u[r, t] = u_s[b, t, base_row + 32 * r]
+            for c in cutlass.range_constexpr(CHUNKS):
+                key = 4 * (lane_in + LANES * c)
+                d4 = load_shared_f32x4(at(dn_s, b, key))
+                final = zeros((ROWS, 4), Float32)
+                for t in cutlass.range_constexpr(RQ):
+                    k4 = load_shared_f32x4(at(kp_s, b, t, key))
+                    for r in cutlass.range_constexpr(ROWS):
+                        for pp in cutlass.range_constexpr(2):
+                            pair = fma2(
+                                (u[r, t], u[r, t]),
+                                (k4[2 * pp], k4[2 * pp + 1]),
+                                (final[r, 2 * pp], final[r, 2 * pp + 1]),
+                            )
+                            final[r, 2 * pp], final[r, 2 * pp + 1] = pair
+                for r in cutlass.range_constexpr(ROWS):
+                    for pp in cutlass.range_constexpr(2):
+                        pair = fma2(
+                            (history[r, c, 2 * pp], history[r, c, 2 * pp + 1]),
+                            (d4[2 * pp], d4[2 * pp + 1]),
+                            (final[r, 2 * pp], final[r, 2 * pp + 1]),
+                        )
+                        history[r, c, 2 * pp], history[r, c, 2 * pp + 1] = pair
+                    store_shared_f32x4(
+                        page.iterator + (base_row + 32 * r) * K + key,
+                        [history[r, c, e] for e in range(4)],
+                    )
+            fence_async_shared()
+            sync_threads(4, GROUP_THREADS)
+            if t_g == 0:  # noqa: SIM102
+                if n > 0:
+                    store_bulk(at(destination, head, 0, 0), page.iterator, PAGE_BYTES)
+            for half in cutlass.range_constexpr(2):
+                acc = zeros((2, 2 * T, 2), Float32)
+                for c in cutlass.range_constexpr(CHUNKS):
+                    key = 4 * (lane_in + LANES * c)
+                    for jj in cutlass.range_constexpr(2 * T):
+                        x4 = load_shared_f32x4(at(xv_s, b, jj, key))
+                        for rr in cutlass.range_constexpr(2):
+                            r = 2 * half + rr
+                            for pp in cutlass.range_constexpr(2):
+                                pair = fma2(
+                                    (
+                                        history[r, c, 2 * pp],
+                                        history[r, c, 2 * pp + 1],
+                                    ),
+                                    (x4[2 * pp], x4[2 * pp + 1]),
+                                    (acc[rr, jj, 0], acc[rr, jj, 1]),
+                                )
+                                acc[rr, jj, 0], acc[rr, jj, 1] = pair
+                for rr in cutlass.range_constexpr(2):
+                    red = [Float32(0) for _ in range(16)]
+                    for jj in cutlass.range_constexpr(2 * T):
+                        red[jj] = acc[rr, jj, 0] + acc[rr, jj, 1]
+                    selected = Int32(0)
+                    size = 16
+                    for offset in (4, 2, 1):
+                        size //= 2
+                        upper = (lane_in & offset) != 0
+                        for i in cutlass.range_constexpr(size):
+                            send = red[i] if upper else red[i + size]
+                            keep = red[i + size] if upper else red[i]
+                            red[i] = keep + cute.arch.shuffle_sync_bfly(send, offset)
+                        if upper:
+                            selected += size
+                    row = base_row + 32 * (2 * half + rr)
+                    for i in cutlass.range_constexpr(2):
+                        if selected + i < 2 * T:
+                            dots[row, selected + i] = red[i]
+            sync_threads(3, GROUP_THREADS)
+            if t_g < K:
+                us_new = zeros(T, Float32)
+                for t in cutlass.range_constexpr(T):
+                    total = dots[t_g, t]
+                    for s in cutlass.range_constexpr(t):
+                        total = fma(pr_s[b, a_index(t, s)], us_new[s], total)
+                    us_new[t] = (v_s[b, t, t_g] - total) * beta_s[b, t]
+                for t in cutlass.range_constexpr(T):
+                    o = dots[t_g, T + t]
+                    for s in cutlass.range_constexpr(t + 1):
+                        o = fma(pr_s[b, b_index(T, t, s)], us_new[s], o)
+                    xv_s[b, t, t_g] = Float32(BFloat16(o))
+                    if rec >= 0:
+                        corrections[rec, head, t, t_g] = us_new[t]
+            self.epilogue(args, t_g, j, b, head, token, xv_s, g_s,
+                          out_sums[j % 2, None, None], nw)  # fmt: skip
+        if t_g == 0:
+            wait_bulk_all()
