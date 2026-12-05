@@ -371,9 +371,9 @@ SPLIT_CASES = [
 @pytest.mark.parametrize("heads,requests,q", SPLIT_CASES)
 @torch.inference_mode()
 def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, monkeypatch):
-    """K31_KDA_SPLIT: the split prep + scan kernels against KdaFusedWS on a deferred
-    step with 0 to q pending tokens per request and a padded row, eager and from a
-    CUDA graph: every output, cache and record is bitwise equal."""
+    """VLLM_KIMI_K3_KDA_SPLIT_WS: the split prep + scan kernels against KdaFusedWS on
+    a deferred step with 0 to q pending tokens per request and a padded row, eager
+    and from a CUDA graph: every output, cache and record is bitwise equal."""
     monkeypatch.setattr(prepared, "FUSED_ITEMS", 0)
     monkeypatch.setattr(prepared, "FUSED_WS_ITEMS", 0)
     seed = heads + requests + q

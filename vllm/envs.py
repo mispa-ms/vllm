@@ -242,6 +242,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_KIMI_K3_DEP_SPLITK_GEMMS: bool = True
+    VLLM_KIMI_K3_FULL_STEP_112_ROWS: bool | None = None
+    VLLM_KIMI_K3_KDA_SPLIT_WS: bool | None = None
+    VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS: bool | None = None
     VLLM_MLA_FUSED_Q_QUANT_PAD: bool = False
     VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
     VLLM_MLA_FUSED_Q_ABSORB: bool = False
@@ -1904,6 +1907,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 keeps the default kernels.
     "VLLM_KIMI_K3_DEP_SPLITK_GEMMS": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
+    ),
+    # Kimi K3 specialized decode: TP8 verify steps of 65-112 rows run the full
+    # step. Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+    "VLLM_KIMI_K3_FULL_STEP_112_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
+    ),
+    # Kimi K3 specialized decode: the KDA steps that take the fused WS kernel run
+    # its prep + scan split (bitwise equal). Unset: on with
+    # VLLM_KIMI_K3_HYBRID_EP_MOE or VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+    "VLLM_KIMI_K3_KDA_SPLIT_WS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_KDA_SPLIT_WS")
+    ),
+    # Kimi K3 specialized decode: the TP8 MoE tail's direct-poll entry reaches 32
+    # rows (same output bits). Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+    "VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS")
     ),
     # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
     # build the padded fp8 query in one kernel instead of a RoPE copy, the

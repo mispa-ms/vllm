@@ -59,7 +59,7 @@ from ..common.primitives import (
 from ..gemm.ws_gemm import positive_zero, positive_zero32
 
 GRID, ROWS = 120, 112  # CTAs; CTAs with 64 down rows
-# SharedDown past 64 rows (K31_W112): its shared-memory budget, and the fewest ring
+# SharedDown past 64 rows (W112): its shared-memory budget, and the fewest ring
 # stages the whole batch's h image must leave (else the CTAs take two token halves).
 WIDE_DOWN_BUDGET, WIDE_DOWN_STAGES = 224 * 1024, 8
 # With the MoE front rows: the K split by TP and a deeper ring that still fits beside
@@ -552,7 +552,7 @@ class SharedDown(SharedBase):
 
     def __init__(self, tp, batch, sms, budget=200 * 1024):
         super().__init__(tp, batch)
-        # Past 64 rows (K31_W112) h [N, hidden] does not fit beside the ring: the
+        # Past 64 rows (W112) h [N, hidden] does not fit beside the ring: the
         # CTAs take two token halves (`kernel_halves`), the first `rows` tokens and
         # the rest, `sms` / 2 CTAs each; each CTA stages its half's h once and runs
         # every `sms` / 2-th tile over it (N = `rows` rounded to 8). Each output

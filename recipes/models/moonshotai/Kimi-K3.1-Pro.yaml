@@ -1063,7 +1063,7 @@ presets:
               K31_T8T_VOTE: "1"
               K31_TCS: "1"
               K31_TCS45: "1"
-              K31_W112: "1"
+              VLLM_KIMI_K3_FULL_STEP_112_ROWS: "1"
       c20:
         label: "20 (1P3D)"
         concurrency: 20
@@ -1116,7 +1116,7 @@ presets:
               K31_T8T_VOTE: "1"
               K31_TCS: "1"
               K31_TCS45: "1"
-              K31_W112: "1"
+              VLLM_KIMI_K3_FULL_STEP_112_ROWS: "1"
               K31_S30K: "6"
       c48:
         label: "48 (1P3D)"
@@ -1169,7 +1169,7 @@ presets:
               K31_T8T_VOTE: "1"
               K31_TCS: "1"
               K31_TCS45: "1"
-              K31_W112: "1"
+              VLLM_KIMI_K3_FULL_STEP_112_ROWS: "1"
               K31_S30K: "6"
       c64:
         label: "64 (1P2D)"
@@ -1225,7 +1225,7 @@ presets:
               K31_T8T_VOTE: "1"
               K31_TCS: "1"
               K31_TCS45: "1"
-              K31_W112: "1"
+              VLLM_KIMI_K3_FULL_STEP_112_ROWS: "1"
       c264:
         label: "264 (2P3D)"
         concurrency: 264

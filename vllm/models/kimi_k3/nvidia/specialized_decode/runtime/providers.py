@@ -90,7 +90,7 @@ WIDE_ROWS = {
 def step_cap(dsa: bool, dcp: bool, tp: int = 0, present=None) -> int:
     """The most rows a specialized decode step takes: the crossover of every
     attention layer kind of the model (K3: MLA; K3.1: MLA and DSA), within what the
-    step's providers serve (PREPARED_MAX). K31_W112 (`policy.W112`): a TP8 model
+    step's providers serve (PREPARED_MAX). `policy.W112`: a TP8 model
     whose layers (`present`: their attention kinds) include no MLA-kind layer serves
     up to W112_ROWS."""
     kinds = ("mla", "dsa") if dsa else ("mla",)
