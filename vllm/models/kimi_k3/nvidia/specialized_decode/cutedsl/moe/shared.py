@@ -218,6 +218,18 @@ class SharedUmma(SharedBase):
         self.width = 8 if self.ks < 8 else 4
         self.owners = 32 // self.width
         self.received = self.ks * 2 * self.width * self.n * 4  # an owner's bytes
+        # Past 64 rows (W112) the front clusters' owners take tokens instead of
+        # columns: owner o gets all 64 rows of tokens [o T, o T + T) from every rank
+        # and multicasts each token's rows as consecutive 16-byte granules (the
+        # column owners' 16-byte stores scatter over every token). Same rank-order
+        # sums and conversions as `publish`.
+        self.by_token = front is not None and batch > 64 and self.owners == self.ks
+        self.tok = -(-self.n // (4 * self.ks)) * 4 if self.by_token else 0
+        self.share_tok = 64 * self.tok  # one owner's floats from one rank
+        self.received_tok = self.ks * self.share_tok * 4
+        if self.by_token:
+            _, split, valid, _ = front
+            assert valid % 4 == 0 and split % 8 == 0 and (3584 // tp) % 8 == 0, front
 
     @cute.jit
     def __call__(self, *args):
@@ -232,10 +244,12 @@ class SharedUmma(SharedBase):
         stages, stage = self.stages, self.stage
         smem = c.utils.SmemAllocator()
         ring = alloc(smem, c.Uint8, stages * stage, 1024).iterator
-        received = alloc(smem, Float32, self.received // 4, 16).iterator
+        size = max(self.received, self.received_tok) // 4
+        received = alloc(smem, Float32, size, 16).iterator
         staged = alloc(smem, c.BFloat16, self.n * self.width, 16)  # owned h rows
         if c.const_expr(self.front is not None):  # owned front rows [token, half]
-            staged = (staged, alloc(smem, Float32, self.n * 2 * (self.width + 1), 16))
+            size = max(self.n * 2 * (self.width + 1), self.tok * 68)
+            staged = (staged, alloc(smem, Float32, size, 16))
         bars = alloc(smem, c.Uint64, 2 * stages + 3, 8).iterator
         slot = alloc(smem, Uint32, 1)
         if tid == 0:
@@ -247,6 +261,10 @@ class SharedUmma(SharedBase):
             cute.arch.mbarrier_init_fence()
             # Every rank's gate and up partials of the owned columns.
             nbytes = self.received if rank < self.owners else 0
+            if c.const_expr(self.by_token):  # every rank owns (owners == ks)
+                nbytes = Int32(self.received)
+                if cta // self.ks >= self.gtiles:
+                    nbytes = Int32(self.received_tok)
             cute.arch.mbarrier_arrive_and_expect_tx(bars + 2 * stages + 2, nbytes)
             acquire_tensormap(maps.iterator)
             acquire_tensormap(maps.iterator + 128)
@@ -410,23 +428,13 @@ class SharedUmma(SharedBase):
         fence_tmem()
         values = self.accumulated(tmem)
         if c.const_expr(self.front is not None):
-            share: Constexpr = 2 * self.width * self.n  # one owner's floats
-            if lane < 16:
-                row = 16 * warp + lane
-                g = row % 32
-                owner = g // self.width
-                cell = ((owner * 2 + row // 32) * self.width + g % self.width) * self.n
-                for v in c.range_constexpr(self.n // 4):
-                    words = tuple(float_bits(values[4 * v + i]) for i in range(4))
-                    at_v = cell + self.slot(4 * v, g % self.width)
-                    store_words(ring + at_v * 4, words, shared=True)
-            cute.arch.fence_proxy("async.shared", space="cta")
-            named_barrier(1, 128)
-            if tid < self.owners:
-                arrived = bars + 2 * self.stages + 2
-                source = ring + tid * share * 4
-                dst = received + rank * share
-                copy_s2cluster(dst, source, arrived, tid, size=share * 4)
+            if c.const_expr(self.by_token):
+                if cta // self.ks >= self.gtiles:
+                    self.partial_tokens(values, received, bars, rank, ring)
+                else:
+                    self.partial_columns(values, received, bars, rank, ring)
+            else:
+                self.partial_columns(values, received, bars, rank, ring)
             return
         if lane < 16:
             row = 16 * warp + lane
@@ -447,6 +455,57 @@ class SharedUmma(SharedBase):
         return (t // 4 + j) % chunks * 4 + t % 4
 
     @cute.jit
+    def partial_columns(self, values, received, bars, rank, ring):
+        """With the front rows: the column owners' slots are staged in the drained
+        ring and each owner's leaves in one DSMEM bulk copy."""
+        tid, warp, lane, _ = thread()
+        share: Constexpr = 2 * self.width * self.n  # one owner's floats
+        if lane < 16:
+            row = 16 * warp + lane
+            g = row % 32
+            owner = g // self.width
+            cell = ((owner * 2 + row // 32) * self.width + g % self.width) * self.n
+            for v in c.range_constexpr(self.n // 4):
+                words = tuple(float_bits(values[4 * v + i]) for i in range(4))
+                at_v = cell + self.slot(4 * v, g % self.width)
+                store_words(ring + at_v * 4, words, shared=True)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        named_barrier(1, 128)
+        if tid < self.owners:
+            arrived = bars + 2 * self.stages + 2
+            source = ring + tid * share * 4
+            dst = received + rank * share
+            copy_s2cluster(dst, source, arrived, tid, size=share * 4)
+
+    @cute.jit
+    def partial_tokens(self, values, received, bars, rank, ring):
+        """`by_token` front cluster: this CTA's FP32 rows go to owner o as [row,
+        token] over tokens [o T, o T + T) (16-byte chunks rotated by row), one DSMEM
+        bulk copy per owner."""
+        tid, warp, lane, _ = thread()
+        tok: Constexpr = self.tok
+        chunks: Constexpr = self.tok // 4
+        share: Constexpr = self.share_tok
+        if lane < 16:
+            row = 16 * warp + lane
+            for o in c.range_constexpr(self.ks):
+                for v in c.range_constexpr(chunks):
+                    cols = [o * tok + 4 * v + i for i in range(4)]
+                    words = tuple(  # columns past the MMA's N are never published
+                        float_bits(values[j]) if j < self.columns else Uint32(0)
+                        for j in cols
+                    )
+                    at_v = o * share + row * tok + (v + row) % chunks * 4
+                    store_words(ring + at_v * 4, words, shared=True)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        named_barrier(1, 128)
+        if tid < self.ks:
+            arrived = bars + 2 * self.stages + 2
+            source = ring + tid * share * 4
+            dst = received + rank * share
+            copy_s2cluster(dst, source, arrived, tid, size=share * 4)
+
+    @cute.jit
     def reduce(self, args, received, staged, bars, cta):
         """Owner: a thread per (column, token) sums the parts in rank order and
         applies SiTU; the rows leave in `width`-column vectors. Then the CTA counts
@@ -456,7 +515,7 @@ class SharedUmma(SharedBase):
         tid, _, _, _ = thread()
         m, rank = cta // self.ks, cta % self.ks
         wait(bars + 2 * self.stages + 2, 0)  # peers' DSMEM stores
-        parts = view(received, 0, Float32, self.received // 4)
+        parts = view(received, 0, Float32, max(self.received, self.received_tok) // 4)
         if c.const_expr(self.front is None):
             if rank < self.owners:
                 self.owned_h(h, parts, staged, m, rank, beta, linear_beta)
@@ -466,7 +525,10 @@ class SharedUmma(SharedBase):
                 if m < self.gtiles:
                     self.owned_h(h, parts, staged, m, rank, beta, linear_beta)
                 else:
-                    self.publish(args, parts, rows, m - self.gtiles, rank)
+                    if c.const_expr(self.by_token):
+                        self.publish_tokens(args, parts, rows, m - self.gtiles, rank)
+                    else:
+                        self.publish(args, parts, rows, m - self.gtiles, rank)
         named_barrier(1, 128)
         if c.const_expr(not self.gate):  # noqa: SIM102
             if tid == 0:
@@ -541,6 +603,66 @@ class SharedUmma(SharedBase):
                     )
                     offset = t * pitch + base + row - split
                     multicast_words(mc + Int64(offset) * 2, words, kind="bf16x2")
+
+    @cute.jit
+    def publish_tokens(self, args, parts, rows, f, rank):
+        """`by_token` owner `rank` of front tile `f`: sums each (row, token) of its
+        tokens in rank order (from 0.0, as `publish`), then multicasts each token's
+        rows as consecutive 16-byte granules: FP32 router logits (rows < valid, four
+        per granule) and BF16 latent columns (rows in [split, split + shard), eight
+        per granule), -0 made +0."""
+        mc, slot, base = args[10:13]
+        _, split, valid, pitch = self.front
+        tid, _, _, _ = thread()
+        tok: Constexpr = self.tok
+        chunks: Constexpr = self.tok // 4
+        share: Constexpr = self.share_tok
+        shard: Constexpr = 3584 // self.tp
+        for i in c.range_constexpr(64 * tok // 128):
+            item = tid + 128 * i
+            row, tl = item // tok, item % tok  # lanes along a row's tokens
+            at_t = row * tok + (tl // 4 + row) % chunks * 4 + tl % 4
+            total = Float32(0)
+            for source in c.range_constexpr(self.ks):
+                total = total + parts[source * share + at_t]
+            rows[tl * 68 + row] = total
+        named_barrier(1, 128)
+        r0 = Int32(64) * f
+        logit_granules = Int32(0)
+        if r0 < valid:
+            logit_rows = valid - r0
+            if logit_rows > 64:
+                logit_rows = Int32(64)
+            logit_granules = (logit_rows + 3) // 4
+        latent0 = r0
+        if latent0 < split:
+            latent0 = Int32(split)
+        latent_end = r0 + 64
+        if latent_end > split + shard:
+            latent_end = Int32(split + shard)
+        granules: Constexpr = 16 * tok  # lanes over a token's granules
+        for i in c.range_constexpr((granules + 127) // 128):
+            item = tid + 128 * i
+            tl, g = item // 16, item % 16
+            t = rank * tok + tl
+            if (item < granules) & (t < self.batch):
+                if g < logit_granules:
+                    r = r0 + 4 * g
+                    values = [rows[tl * 68 + 4 * g + k] for k in range(4)]
+                    words = tuple(positive_zero32(values[k]) for k in range(4))
+                    offset = t * pitch + 3584 + 2 * (slot + r)
+                    multicast_words(mc + Int64(offset) * 2, words, kind="bf16x2")
+                else:
+                    r = latent0 + 8 * (g - logit_granules)
+                    if r < latent_end:
+                        lr = r - r0
+                        values = [rows[tl * 68 + lr + k] for k in range(8)]
+                        pairs = range(0, 8, 2)
+                        words = tuple(
+                            positive_zero(values[k], values[k + 1]) for k in pairs
+                        )
+                        offset = t * pitch + base + r - split
+                        multicast_words(mc + Int64(offset) * 2, words, kind="bf16x2")
 
 
 class SharedDown(SharedBase):
