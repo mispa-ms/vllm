@@ -553,7 +553,8 @@ class SharedFront:
         pushed = [b for b in batches if push.get(b) and b not in fused]
         self.pushed = {b: self.down.push_kernel(b, tp) for b in pushed}
         # W112 batches past 64 rows (merged): (routing kernel, its arguments,
-        # the routing lists the experts take in place of the ids).
+        # the routing lists the experts take in place of the ids). The routing kernel
+        # releases the experts at entry (the front kernel holds its TMEM by then).
         self.listed: dict[int, tuple] = {}
         rows = box.buffer.shape[1]  # the front mailbox's rows (STEP_CAP)
         for b in batches:
@@ -562,7 +563,7 @@ class SharedFront:
             if listed is not None and b > 64 and b in self.merged:
                 from .wide import compile_sharded_route
 
-                route = compile_sharded_route(b, renorm, tp, dev, rows)
+                route = compile_sharded_route(b, renorm, tp, dev, rows, early=True)
                 wide = (listed["plan"], listed["lists"], listed["workspace"])
                 tail = (*map(to_cute, wide), self.scalars[0])
                 work = (self.box[0], bias, ids, weights, *tail)
