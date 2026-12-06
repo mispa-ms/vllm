@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,6 +18,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+    _load_done_configs,
     _make_store_sending_thread,
     _run_store_req,
 )
@@ -39,6 +41,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     ReqMeta,
     RequestTracker,
     TailKeyBoundary,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (
+    LoadDoneListener,
+    LoadDoneNotifier,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
     MooncakeStoreScheduler,
@@ -110,6 +116,8 @@ def _make_bare_scheduler(
         num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
     )
     scheduler._num_workers = 1
+    scheduler._load_done = None
+    scheduler._early_loaded_req_ids = set()
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
     scheduler._boundary_state_group_ids = frozenset({1})
@@ -1349,6 +1357,39 @@ def test_failed_load_skips_store_lookup_until_finished():
     finished_output.finished_req_ids = {request.request_id}
     scheduler.build_connector_meta(finished_output)
     assert scheduler._load_failed_req_ids == set()
+
+
+def test_early_load_report_replaces_step_output_report(monkeypatch):
+    """A load every rank reported early finishes once, and the request
+    loads again only after the step-output report of that load."""
+    with _load_done_configs(monkeypatch, num_ranks=2) as configs:
+        scheduler = _make_bare_scheduler()
+        scheduler.load_async = True
+        scheduler.client = _StubLookupClient(hit_tokens=32)
+        scheduler._load_done = LoadDoneListener(configs[0], num_workers=2)
+        _make_pending_load_unfinished_request(
+            scheduler, num_tokens=48, block_hashes=[b"h0", b"h1", b"h2"]
+        )
+        scheduler.load_specs["req-0"] = LoadSpec(
+            vllm_cached_tokens=0, kvpool_cached_tokens=48, can_load=True
+        )
+        meta = scheduler.build_connector_meta(_make_pending_load_scheduler_output())
+        notifiers = [LoadDoneNotifier(config) for config in configs]
+        for notifier in notifiers:
+            notifier.notify("req-0", meta.requests[0].load_seq)
+
+        output = KVConnectorOutput()
+        deadline = time.monotonic() + 5.0
+        while output.finished_recving is None and time.monotonic() < deadline:
+            scheduler.update_connector_output(output)
+        assert output.finished_recving == {"req-0"}
+
+        request = _make_admission_request()
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        output = KVConnectorOutput(finished_recving={"req-0"})
+        scheduler.update_connector_output(output)
+        assert output.finished_recving is None
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
 
 
 def test_failed_load_of_aborted_request_is_not_tracked():

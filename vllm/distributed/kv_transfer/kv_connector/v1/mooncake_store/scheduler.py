@@ -22,6 +22,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     RequestTracker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
+    LoadDoneListener,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
@@ -202,6 +205,16 @@ class MooncakeStoreScheduler:
 
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
+        self._load_done: LoadDoneListener | None = None
+        if (
+            self.load_async
+            and not self._capacity_only
+            and kvc_extra_config.get("report_loads_early", False)
+        ):
+            self._load_done = LoadDoneListener(vllm_config, self._num_workers)
+        # Loads finished through early reports whose step-output report is
+        # still to come.
+        self._early_loaded_req_ids: set[str] = set()
         self._next_store_job_id = 0
         # store_job_id -> (referenced block ids, ranks yet to report completion)
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
@@ -279,6 +292,9 @@ class MooncakeStoreScheduler:
         """
         if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
             return 0, False
+        if request.request_id in self._early_loaded_req_ids:
+            # A worker could merge the reports of both loads into one.
+            return None, False
 
         if request.num_tokens < self._lookup_align():
             return 0, False
@@ -541,6 +557,8 @@ class MooncakeStoreScheduler:
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
                 )
                 if req_meta is not None:
+                    if self._load_done is not None:
+                        req_meta.load_seq = self._load_done.expect(request_id)
                     meta.add_request(req_meta)
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
@@ -908,6 +926,8 @@ class MooncakeStoreScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Record failed loads and drop the block references of store jobs
         every rank has finished."""
+        if self._load_done is not None:
+            self._swap_in_early_load_reports(connector_output)
         # Every load error is reported per request in failed_recving, so the
         # block-level invalid_block_ids are not needed here. A request aborted
         # mid-load is cleaned up before its failure arrives; skip it so the
@@ -937,6 +957,19 @@ class MooncakeStoreScheduler:
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+
+    def _swap_in_early_load_reports(self, connector_output: KVConnectorOutput) -> None:
+        """Report loads every rank has finished per load_done.py, and drop
+        their later step-output reports."""
+        assert self._load_done is not None
+        finished = connector_output.finished_recving or set()
+        for req_id in finished:
+            self._load_done.forget(req_id)
+        late = finished & self._early_loaded_req_ids
+        self._early_loaded_req_ids -= late
+        early = self._load_done.poll()
+        self._early_loaded_req_ids |= early
+        connector_output.finished_recving = (finished - late) | early or None
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

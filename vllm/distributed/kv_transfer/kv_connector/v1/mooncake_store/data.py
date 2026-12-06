@@ -306,6 +306,8 @@ class ReqMeta:
     # serve that purpose: it is reused once a preempted request resumes, so it
     # would release the wrong job's blocks.
     store_job_id: int | None = None
+    # Identifies a load in its early completion reports (load_done.py).
+    load_seq: int | None = None
     # Blocks stored under an explicit prefix hash rather than by position:
     # core-provided mamba states (a block-aligned entry is a committed
     # snapshot, a non-aligned one the sub-block CoW prompt tail) and the

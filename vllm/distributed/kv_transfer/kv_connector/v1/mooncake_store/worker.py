@@ -73,6 +73,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     TokenMajorStoreLayout,
     group_compact_kernel_blocks,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
+    LoadDoneNotifier,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
     RESET_MSG,
@@ -1505,6 +1508,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        load_done: LoadDoneNotifier | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1538,6 +1542,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self._load_done = load_done
+        self._load_failed = False
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1554,6 +1560,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         return failed
 
     def _report_load_error(self, req_id: str, block_ids: list[int]) -> None:
+        self._load_failed = True
         # Request-level failure survives cross-rank aggregation until every
         # transfer is drained, including layouts with globally unique block IDs.
         self.set_failed_request(req_id)
@@ -1567,10 +1574,17 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         return invalid_block_ids
 
     def _handle_request(self, req_meta: ReqMeta):
+        self._load_failed = False
         try:
             if req_meta.current_event is not None:
                 req_meta.current_event.synchronize()
             self._load_request(req_meta)
+            if (
+                self._load_done is not None
+                and req_meta.load_seq is not None
+                and not self._load_failed
+            ):
+                self._load_done.notify(req_meta.req_id, req_meta.load_seq)
         except Exception:
             self._report_load_error(
                 req_meta.req_id,
@@ -1893,6 +1907,11 @@ class MooncakeStoreWorker:
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
         self.load_async = extra_config.get("load_async", True)
+        self._load_done = (
+            LoadDoneNotifier(vllm_config)
+            if self.load_async and extra_config.get("report_loads_early", False)
+            else None
+        )
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -2694,6 +2713,7 @@ class MooncakeStoreWorker:
                 record_operation=self._record_kv_connector_operation,
                 group_participates=self._group_store_participates(),
                 is_hma_required=self._is_hma_required,
+                load_done=self._load_done,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -3169,6 +3189,8 @@ class MooncakeStoreWorker:
             store.close()
         except Exception as e:
             logger.warning("Error closing MooncakeDistributedStore: %s", e)
+        if self._load_done is not None:
+            self._load_done.close()
 
 
 # ============================================================

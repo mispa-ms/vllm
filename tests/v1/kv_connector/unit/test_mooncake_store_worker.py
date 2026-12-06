@@ -8,6 +8,7 @@ import logging
 import math
 import queue
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -30,6 +31,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import create_model_runner_output
+from vllm.config import DeviceConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -60,6 +62,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     PoolKey,
     RankLocalStoreLayout,
     TokenMajorStoreLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
+    LoadDoneListener,
+    LoadDoneNotifier,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
@@ -270,6 +276,7 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
+    load_done: LoadDoneNotifier | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -293,9 +300,62 @@ def _make_store_recving_thread(
         coord=coord,
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
         is_hma_required=is_hma_required,
+        load_done=load_done,
     )
     thread.request_queue = _TestRequestQueue()
     return thread
+
+
+@contextlib.contextmanager
+def _load_done_configs(
+    monkeypatch: pytest.MonkeyPatch, num_ranks: int
+) -> Iterator[list[VllmConfig]]:
+    """Configs of the ranks of one engine, sharing an early load-report
+    channel."""
+    # Keep Unix socket paths below the platform limit.
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        yield [
+            VllmConfig(
+                device_config=DeviceConfig("cpu"),
+                parallel_config=ParallelConfig(rank=rank),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+                ),
+            )
+            for rank in range(num_ranks)
+        ]
+
+
+def _poll_load_done(listener: LoadDoneListener, req_id: str) -> set[str]:
+    """Loads finished by early reports until `req_id` is, or a timeout."""
+    done: set[str] = set()
+    deadline = time.monotonic() + 5.0
+    while req_id not in done and time.monotonic() < deadline:
+        done |= listener.poll()
+    return done
+
+
+def test_load_done_ignores_reports_of_an_earlier_load(monkeypatch):
+    """A request id is reused when a preempted request loads again; a late
+    report of its earlier load must not finish the new one."""
+    with _load_done_configs(monkeypatch, num_ranks=2) as configs:
+        listener = LoadDoneListener(configs[0], num_workers=2)
+        rank0, rank1 = (LoadDoneNotifier(config) for config in configs)
+        earlier = listener.expect("req-a")
+        current = listener.expect("req-a")
+        marker = listener.expect("req-b")
+
+        rank0.notify("req-a", current)
+        rank1.notify("req-a", earlier)
+        # Each rank's reports arrive in order, so both req-a reports are in
+        # once req-b finishes.
+        rank0.notify("req-b", marker)
+        rank1.notify("req-b", marker)
+        assert _poll_load_done(listener, "req-b") == {"req-b"}
+
+        rank1.notify("req-a", current)
+        assert _poll_load_done(listener, "req-a") == {"req-a"}
 
 
 def _make_load_req(
@@ -2420,6 +2480,26 @@ def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
 
     assert thread.get_and_clear_finished_requests() == {"req-a"}
     assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+
+
+@pytest.mark.parametrize("load_ok", [True, False])
+def test_store_recving_thread_reports_only_successful_loads_early(monkeypatch, load_ok):
+    """A failed load keeps only its step-output report, which carries the
+    failure."""
+    with _load_done_configs(monkeypatch, num_ranks=1) as configs:
+        listener = LoadDoneListener(configs[0], num_workers=1)
+        notifier = LoadDoneNotifier(configs[0])
+        store = MagicMock()
+        store.batch_get_into_multi_buffers.return_value = [256, 256 if load_ok else -5]
+        thread = _make_store_recving_thread(store, load_done=notifier)
+        req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+        req.load_seq = listener.expect("req-a")
+        thread._handle_request(req)
+        notifier.notify("req-b", listener.expect("req-b"))
+
+        done = _poll_load_done(listener, "req-b")
+        assert ("req-a" in done) is load_ok
+        assert thread.get_and_clear_finished_requests() == {"req-a"}
 
 
 def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypatch):
@@ -5089,6 +5169,7 @@ def _make_bare_worker(
     worker.tp_rank = 0
     worker.enable_kv_events = False
     worker.load_async = True
+    worker._load_done = None
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1
