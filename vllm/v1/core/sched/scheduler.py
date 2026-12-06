@@ -1368,15 +1368,17 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
-                if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
-                ) or (loads_only and not load_kv_async):
-                    # Past an async KV load limit, or needs a running slot while none
-                    # is free. It waits at the head of its queue; others may admit.
+                if loads_only and not load_kv_async:
+                    # Needs a running slot while none is free: it keeps its place,
+                    # and the loads queued behind it may start.
+                    skip_request(request_queue)
+                    continue
+                if load_kv_async and (
+                    num_async_kv_loads >= max_async_kv_loads
+                    or not self._admits_inflight_kv_load()
+                ):
+                    # Past an async KV load limit. It waits at the head of its
+                    # queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
