@@ -260,6 +260,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.peek_num_external_hit_tokens(request)
 
+    def may_load_async(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.may_load_async(request)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
