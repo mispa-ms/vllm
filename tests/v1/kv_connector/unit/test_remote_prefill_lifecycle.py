@@ -287,6 +287,28 @@ def test_inflight_kv_loads_start_behind_request_without_load(monkeypatch):
     assert scheduler.running == [no_load]
 
 
+def test_inflight_kv_loads_start_behind_shardq_overflow():
+    """A prefill that would overflow the DCP ShardQ workspace ends the step's
+    prefills, but the async KV loads queued behind it still start."""
+    vllm_config = create_vllm_config(max_num_seqs=8, max_num_batched_tokens=256)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 2
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    scheduler.shardq_workspace_pages = 1
+    first = create_request(block_size=block_size, num_tokens=64)
+    second = create_request(block_size=block_size, num_tokens=64)
+    remote = create_request(
+        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    for request in (first, second, remote):
+        scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    assert scheduler_output.num_scheduled_tokens == {first.request_id: 64}
+    assert second.status == RequestStatus.WAITING
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()
