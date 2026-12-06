@@ -1029,8 +1029,9 @@ def test_from_request_tracker_caps_save_length_without_changing_load(
 
 
 class _StubLookupClient:
-    def __init__(self, hit_tokens: int) -> None:
+    def __init__(self, hit_tokens: int, peek_hit: int | None = None) -> None:
         self._hit_tokens = hit_tokens
+        self._peek_hit = peek_hit
         self.num_tokens: list[int] = []
         self.prefetched: list[tuple[str, int]] = []
         self.discarded: list[str] = []
@@ -1041,6 +1042,9 @@ class _StubLookupClient:
     def prefetch(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
         self.prefetched.append((req_id, num_tokens))
         return True
+
+    def peek(self, req_id: str) -> int | None:
+        return self._peek_hit
 
     def lookup(
         self,
@@ -1101,6 +1105,42 @@ def test_admission_lookup_skips_ineligible_requests(option):
     scheduler.start_lookup_prefetch(request)
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.client.prefetched == []
+
+
+@pytest.mark.parametrize(
+    "option, expected",
+    [
+        ("lookup_in_flight", True),
+        ("lookup_hit", True),
+        ("lookup_miss", False),
+        ("sync_lookup", True),
+        ("disabled", False),
+        ("sync_load", False),
+        ("short", False),
+        ("load_failed", False),
+    ],
+)
+def test_may_load_async_reports_requests_that_can_still_hit(option, expected):
+    """Such requests enter the async-load queue, whose loads start while the
+    running batch is full; a finished lookup without a hit cannot load."""
+    scheduler = _make_bare_scheduler()
+    scheduler.start_loads_when_full = scheduler.lookup_async = True
+    scheduler.load_async = True
+    peek_hit = {"lookup_hit": 32, "lookup_miss": 0}.get(option)
+    scheduler.client = _StubLookupClient(hit_tokens=32, peek_hit=peek_hit)
+    request = _make_admission_request()
+    if option == "sync_lookup":
+        scheduler.lookup_async = False
+    elif option == "disabled":
+        scheduler.start_loads_when_full = False
+    elif option == "sync_load":
+        scheduler.load_async = False
+    elif option == "short":
+        request.num_tokens = 12
+    elif option == "load_failed":
+        scheduler._load_failed_req_ids.add(request.request_id)
+
+    assert scheduler.may_load_async(request) is expected
 
 
 def test_admission_lookup_is_discarded_on_preemption():

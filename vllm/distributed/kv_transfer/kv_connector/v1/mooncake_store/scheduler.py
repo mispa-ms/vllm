@@ -144,6 +144,11 @@ class MooncakeStoreScheduler:
         self.lookup_async = kvc_extra_config.get("lookup_async", False)
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
+        # Report possible hits through may_load_async, so their loads can start
+        # while the running batch is full (--max-num-inflight-kv-loads).
+        self.start_loads_when_full = kvc_extra_config.get(
+            "start_loads_when_full", False
+        )
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(
@@ -229,33 +234,38 @@ class MooncakeStoreScheduler:
             self._hash_block_size if self.enable_partial_hash_hits else self._block_size
         )
 
+    def _can_look_up(self, request: Request) -> bool:
+        return (
+            self.enable_lookup
+            and not request.skip_reading_external_kv
+            and request.num_tokens >= self._lookup_align()
+            and bool(request.block_hashes)
+        )
+
     def start_lookup_prefetch(self, request: Request) -> None:
         """Start an async lookup as soon as the request is added, so it can
         complete while the request waits to be scheduled."""
-        if (
-            not self.enable_lookup
-            or not self.lookup_async
-            or request.skip_reading_external_kv
-            or request.num_tokens < self._lookup_align()
-            or not request.block_hashes
-        ):
-            return
-        self.client.prefetch(
-            request.request_id, request.num_tokens, request.block_hashes
-        )
+        if self.lookup_async and self._can_look_up(request):
+            self.client.prefetch(
+                request.request_id, request.num_tokens, request.block_hashes
+            )
 
     def peek_num_external_hit_tokens(self, request: Request) -> int | None:
         """Hit length of the lookup `start_lookup_prefetch` started, or None
         while it is in flight; 0 for a request it does not look up."""
-        if (
-            not self.enable_lookup
-            or not self.lookup_async
-            or request.skip_reading_external_kv
-            or request.num_tokens < self._lookup_align()
-            or not request.block_hashes
-        ):
+        if not (self.lookup_async and self._can_look_up(request)):
             return 0
         return self.client.peek(request.request_id)
+
+    def may_load_async(self, request: Request) -> bool:
+        """Whether the lookup may still find a hit to load asynchronously."""
+        return (
+            self.start_loads_when_full
+            and self.load_async
+            and self._can_look_up(request)
+            and request.request_id not in self._load_failed_req_ids
+            and (not self.lookup_async or self.client.peek(request.request_id) != 0)
+        )
 
     def get_num_new_matched_tokens(
         self,
