@@ -99,12 +99,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # the step after the last prefill chunk lets every stage fence on its
         # own copy of that chunk and be ready when D registers.
         assert vllm_config.kv_transfer_config is not None
-        self._early_announce: bool = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "push_early_announce",
-                vllm_config.parallel_config.pipeline_parallel_size > 1,
+        self._early_announce: bool = (
+            bool(
+                vllm_config.kv_transfer_config.get_from_extra_config(
+                    "push_early_announce",
+                    vllm_config.parallel_config.pipeline_parallel_size > 1,
+                )
             )
-        ) and not self.use_host_buffer
+            and not self.use_host_buffer
+        )
         if self._early_announce:
             logger.info(
                 "NixlPushConnector: announcing prefill blocks on the step after "
@@ -434,13 +437,12 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         # num_computed_tokens is advanced after this hook.
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-            request = self._early_candidates.get(req_id)
+            cand = self._early_candidates.get(req_id)
             if (
-                request is not None
-                and request.num_computed_tokens + num_tokens
-                >= request.num_prompt_tokens
+                cand is not None
+                and cand.num_computed_tokens + num_tokens >= cand.num_prompt_tokens
             ):
-                self._early_pending[req_id] = request
+                self._early_pending[req_id] = cand
 
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:

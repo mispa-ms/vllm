@@ -334,18 +334,18 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # 3. P-side finished blocks; match against pending regs.
                 while True:
                     try:
-                        rid, blocks = self._finished_blocks_inbox.get_nowait()
+                        rid, fin_blocks = self._finished_blocks_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    if blocks is None:
+                    if fin_blocks is None:
                         # Keep the fence: a later announcement may have set it.
                         self._push_finished_blocks.pop(rid, None)
                         continue
                     matched = self._pop_matching_registration(rid)
                     if matched is not None:
-                        self._do_start_push_kv(rid, blocks, matched)
+                        self._do_start_push_kv(rid, fin_blocks, matched)
                     else:
-                        self._push_finished_blocks[rid] = blocks
+                        self._push_finished_blocks[rid] = fin_blocks
 
                 # 3b. Evict finished blocks for requests that have either
                 # completed (WRITE acknowledged) or whose lease expired
