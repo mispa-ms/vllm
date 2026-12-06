@@ -37,7 +37,6 @@ _COMMON: dict[str, str] = {
 
 _PREFILL: dict[str, str] = {
     "VLLM_LONG_PREFILL_FILL_BUDGET": "1",  # fill the leftover step budget
-    "VLLM_SHORT_PREFILL_FIRST": "8192:0.25",  # cache hits wait less behind cold prompts
     "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": "20",
     # Prefill kernels, each bitwise equal to the path it replaces.
     "VLLM_KIMI_K3_FRONT_SITU_GEMM": "1",
