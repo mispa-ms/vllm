@@ -29,8 +29,6 @@ summation order of the 256-term bias dot product differs from cuBLAS's GEMV, as
 any GEMM tiling may; ties keep the first token as vLLM's two-level argmax does.
 """
 
-import os
-
 import torch
 
 from vllm.logger import init_logger
@@ -807,15 +805,21 @@ class ShardedMarkov:
         # Requests per call (the per-request scratch) and sampled rows (R * k: the
         # logits gather's mailbox rows).
         self.max_rows = min(max_rows, ROWS_CAP)
-        # K31_S31MK_ROWS: serve up to that many sampled rows; above ROWS_CAP the
-        # final logits gather takes vLLM's TP all-gather (same [M, V] layout).
-        # Default 256 in the hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE), else ROWS_CAP.
+        # VLLM_KIMI_K3_MARKOV_SHARD_ROWS: serve up to that many sampled rows; above
+        # ROWS_CAP the final logits gather takes vLLM's TP all-gather (same [M, V]
+        # layout). Default 256 in the hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE), 320
+        # (every request of a call at k = 5) in the low-latency decode
+        # (VLLM_KIMI_K3_LOW_LATENCY_DECODE), else ROWS_CAP.
         import vllm.envs as envs
 
-        rows = os.environ.get(
-            "K31_S31MK_ROWS", "256" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
-        )
-        self.rows_cap = max(ROWS_CAP, int(rows or 0))
+        rows = envs.VLLM_KIMI_K3_MARKOV_SHARD_ROWS
+        if rows is None:
+            rows = 0
+            if envs.VLLM_KIMI_K3_HYBRID_EP_MOE:
+                rows = 256
+            elif envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+                rows = 320
+        self.rows_cap = max(ROWS_CAP, rows)
         self.calls = 0
         self.off = False
         self.device = device

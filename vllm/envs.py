@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_FULL_STEP_112_ROWS: bool | None = None
     VLLM_KIMI_K3_KDA_SPLIT_WS: bool | None = None
     VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS: bool | None = None
+    VLLM_KIMI_K3_MARKOV_SHARD_ROWS: int | None = None
     VLLM_MLA_FUSED_Q_QUANT_PAD: bool = False
     VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
     VLLM_MLA_FUSED_Q_ABSORB: bool = False
@@ -1923,6 +1924,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows (same output bits). Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
     "VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS": lambda: maybe_convert_bool(
         os.getenv("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS")
+    ),
+    # Kimi K3 TP Markov drafter: the most sampled rows its sharded path serves.
+    # Unset: 256 with VLLM_KIMI_K3_HYBRID_EP_MOE, 320 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else 0 (its built-in cap).
+    "VLLM_KIMI_K3_MARKOV_SHARD_ROWS": lambda: maybe_convert_int(
+        os.getenv("VLLM_KIMI_K3_MARKOV_SHARD_ROWS")
     ),
     # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
     # build the padded fp8 query in one kernel instead of a RoPE copy, the
