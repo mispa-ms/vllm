@@ -164,14 +164,14 @@ KDA_SPLIT_B_LEAN = "12:1-8"
 # conv, 4 replayed; us per layer exposed after the input projection, KdaSplitB /
 # KdaSplitOwned, two runs): TP8 q6 R1 4.26-4.74 / 3.36, R2 5.98 / 3.46-3.49, R3 6.05 /
 # 6.50; TP8 q8 R1 5.73-5.76 / 3.59-3.65, R2 7.33 / 3.78-3.79, R3 7.49 / 7.01; TP16 R1
-# q6 3.81 / 2.94, q8 4.54 / 3.20. "12:1-2;6:1" covers the faster steps. Empty (off) by
-# default.
-KDA_SPLIT_OWNED = ""
+# q6 3.81 / 2.94, q8 4.54 / 3.20. The default covers the faster steps; set it to "" to
+# keep KdaSplitB everywhere.
+KDA_SPLIT_OWNED = "12:1-2;6:1"
 
 
 def owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias):
-    """KdaSplitOwned's schedule for a KdaSplitB step (early, lanes, occupancy, cluster, evict,
-    lean), or None where it does not apply."""
+    """KdaSplitOwned's schedule for a KdaSplitB step (early, lanes, occupancy,
+    cluster, evict, lean), or None where it does not apply."""
     early, lanes, _, cluster, evict, lean = (*schedule, 0, 0, 0)[:6]
     if tokens not in (6, 8) or gate_mode not in (0, 1) or has_bias:
         return None
