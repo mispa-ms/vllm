@@ -1965,8 +1965,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # RUNNING prefill chunks leave them up to <reserve_fraction> (default 0.5)
     # of the step budget; see vllm/v1/core/sched/short_prefill_first.py. Empty
     # (the default) keeps FCFS admission. Implies VLLM_LONG_PREFILL_FILL_BUDGET.
-    # Not for benchmark submissions (e.g. AgentX): long prompts wait behind
-    # short ones, so some may not finish within the measurement window.
+    # A WAITING request that has waited 120 s goes ahead of the short ones, so
+    # a long prompt is delayed by at most that bound rather than starved.
     "VLLM_SHORT_PREFILL_FIRST": lambda: os.getenv("VLLM_SHORT_PREFILL_FIRST", ""),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
