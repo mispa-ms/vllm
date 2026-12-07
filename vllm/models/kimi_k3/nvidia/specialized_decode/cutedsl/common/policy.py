@@ -66,8 +66,9 @@ REMAP_ROWS = _remap_rows()
 # the wide experts engine publishing into the MoE tail, the shared expert, the tail)
 # instead of the wide step. STEP_CAP: the rows of the step-sized mailboxes and scratch
 # (the most rows such a step takes); every kernel that indexes them is compiled for it.
-# Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE; 0 keeps STEP_CAP 64, every table
-# and buffer as before.
+# Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE for TP8 engines without expert
+# parallelism (vllm/k31_served_defaults.py sets 0 for the others); 0 keeps STEP_CAP
+# 64, every table and buffer as before.
 W112 = low_latency_on("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
 W112_ROWS = 112
 STEP_CAP = W112_ROWS if W112 else 64

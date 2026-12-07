@@ -423,10 +423,20 @@ class PreparedTail:
 # K31_TP16_TAIL: TP16 published 5-8 row MoE tails (all MoE layers but the first) run
 # tail_tp16.FastTail7, bitwise equal to WaveMoeTailExact; with K31_DR16 these layers
 # take the normalize-first tail instead of the late-scaled one. Default on with
-# VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16. FastTail7 is compiled for 64-row
+# mailboxes (tail_tp16.CAP): with any other CAP (VLLM_KIMI_K3_FULL_STEP_112_ROWS)
+# it would poll rows the experts never write, so WaveMoeTailExact stays.
 if tp16_low_latency("K31_TP16_TAIL"):
     import sys as _sys
 
     from . import tail_tp16_runtime as _tp16_tail
 
-    _tp16_tail.install(_sys.modules[__name__])
+    if _tp16_tail.CAP == CAP:
+        _tp16_tail.install(_sys.modules[__name__])
+    else:
+        logger.warning(
+            "Kimi K3 TP16 tail: FastTail7 needs %d-row mailboxes, not %d; "
+            "keeping WaveMoeTailExact",
+            _tp16_tail.CAP,
+            CAP,
+        )

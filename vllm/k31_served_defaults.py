@@ -148,6 +148,28 @@ def _tp16_low_latency(vllm_config: "VllmConfig") -> None:
         logger.info_once("Kimi K3 TP16 low-latency decode: %s", " ".join(applied))
 
 
+def _full_step_tp8_only(vllm_config: "VllmConfig") -> None:
+    """With VLLM_KIMI_K3_LOW_LATENCY_DECODE, VLLM_KIMI_K3_FULL_STEP_112_ROWS stays
+    on only for TP8 engines without expert parallelism, the only ones that run its
+    65-112 row steps. Elsewhere it would only widen the step mailboxes to 112 rows,
+    and the TP16 tail (tail_tp16.FastTail7) indexes 64-row mailboxes, so those
+    engines get 0: STEP_CAP 64, as before the switch."""
+    if "VLLM_KIMI_K3_FULL_STEP_112_ROWS" in os.environ:
+        return
+    if not envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+        return
+    pc = vllm_config.parallel_config
+    if pc.tensor_parallel_size == 8 and not pc.enable_expert_parallel:
+        return
+    os.environ["VLLM_KIMI_K3_FULL_STEP_112_ROWS"] = "0"
+    logger.info_once(
+        "Kimi K3 low-latency decode: VLLM_KIMI_K3_FULL_STEP_112_ROWS=0 "
+        "(TP%d%s engine)",
+        pc.tensor_parallel_size,
+        " expert-parallel" if pc.enable_expert_parallel else "",
+    )
+
+
 def apply(vllm_config: "VllmConfig") -> None:
     """Fill in the serving defaults for this engine's P/D role."""
     if not envs.VLLM_K31_SERVED_DEFAULTS:
@@ -158,6 +180,7 @@ def apply(vllm_config: "VllmConfig") -> None:
         return
     _low_latency_verify_rows(vllm_config)
     _tp16_low_latency(vllm_config)
+    _full_step_tp8_only(vllm_config)
     role = pd_role(vllm_config)
     if role not in ("prefill", "decode"):
         return

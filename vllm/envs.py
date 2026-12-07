@@ -1912,7 +1912,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
     ),
     # Kimi K3 specialized decode: TP8 verify steps of 65-112 rows run the full
-    # step. Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+    # step. Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off; other
+    # engines (not TP8, or expert parallel) get 0 (vllm/k31_served_defaults.py).
     "VLLM_KIMI_K3_FULL_STEP_112_ROWS": lambda: maybe_convert_bool(
         os.getenv("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
     ),
