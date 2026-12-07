@@ -26,6 +26,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done impor
     LoadDoneListener,
     reports_loads_early,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
+    starts_loads_early,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
@@ -209,6 +212,11 @@ class MooncakeStoreScheduler:
         self._load_done: LoadDoneListener | None = None
         if not self._capacity_only and reports_loads_early(kvc_extra_config):
             self._load_done = LoadDoneListener(vllm_config, self._num_workers)
+        # start_loads_early (load_start.py): tag each step's loads with the
+        # step whose fence they wait for.
+        self._starts_loads_early = self._load_done is not None and starts_loads_early(
+            vllm_config, self.kv_role, kvc_extra_config
+        )
         # Loads finished through early reports whose step-output report is
         # still to come.
         self._early_loaded_req_ids: set[str] = set()
@@ -585,7 +593,32 @@ class MooncakeStoreScheduler:
             if self._drop_consumed_tails:
                 self._note_consumed_tails(meta.requests)
                 self._attach_consumed_tail_removals(meta.requests)
+        if self._starts_loads_early:
+            self._set_load_fence(meta, scheduler_output)
         return meta
+
+    def _set_load_fence(
+        self,
+        meta: MooncakeStoreConnectorMetadata,
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+        """start_loads_early: tag the step and the step whose fence its loads
+        wait for (load_start.py)."""
+        meta.step_seq = scheduler_output.step_seq
+        fence_step_seq = scheduler_output.oldest_unprocessed_step_seq
+        if fence_step_seq is None:
+            return
+        for req_meta in meta.requests:
+            load_spec = req_meta.load_spec
+            if (
+                load_spec is None
+                or not load_spec.can_load
+                # A load into the tail block of a partial local prefix hit
+                # must also follow that block's copy, enqueued in its step.
+                or load_spec.vllm_cached_tokens % self._block_size
+            ):
+                continue
+            req_meta.fence_step_seq = fence_step_seq
 
     def _note_consumed_tails(self, requests: list[ReqMeta]) -> None:
         """Record the partial-tail keys each issued load supersedes.

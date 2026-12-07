@@ -117,6 +117,7 @@ def _make_bare_scheduler(
     )
     scheduler._num_workers = 1
     scheduler._load_done = None
+    scheduler._starts_loads_early = False
     scheduler._early_loaded_req_ids = set()
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -2708,3 +2709,79 @@ def test_finish_time_tail_removes_the_consumed_tails():
     assert len(meta.requests) == 1
     assert meta.requests[0].boundary_puts == [(0, 3, 44), (1, 50, 44)]
     assert meta.requests[0].remove_tail_keys == [(0, 24), (1, 24)]
+
+
+def _load_fence_scheduler() -> _TestMooncakeStoreScheduler:
+    scheduler = _make_bare_scheduler()
+    scheduler._starts_loads_early = True
+    return scheduler
+
+
+def _load_meta(*vllm_cached_tokens: int) -> MooncakeStoreConnectorMetadata:
+    """A step's metadata with one store load per local hit length."""
+    meta = MooncakeStoreConnectorMetadata(set(), set())
+    for i, cached in enumerate(vllm_cached_tokens):
+        meta.add_request(
+            ReqMeta(
+                req_id=f"req-{i}",
+                token_len_chunk=0,
+                block_ids=([i],),
+                block_hashes=[],
+                load_spec=LoadSpec(
+                    vllm_cached_tokens=cached,
+                    kvpool_cached_tokens=cached + 16,
+                    can_load=True,
+                ),
+                load_seq=i,
+            )
+        )
+    return meta
+
+
+def _step(step_seq: int | None, oldest_unprocessed_step_seq: int | None):
+    return SimpleNamespace(
+        step_seq=step_seq, oldest_unprocessed_step_seq=oldest_unprocessed_step_seq
+    )
+
+
+def _fences(meta: MooncakeStoreConnectorMetadata) -> list[int | None]:
+    return [req_meta.fence_step_seq for req_meta in meta.requests]
+
+
+def test_load_fence_tags_step_and_loads():
+    """start_loads_early: each step carries its sequence number, each load its
+    fence step."""
+    scheduler = _load_fence_scheduler()
+
+    meta = _load_meta(0, 32)
+    scheduler._set_load_fence(meta, _step(4, 2))
+    assert meta.step_seq == 4
+    assert _fences(meta) == [2, 2]
+
+    # A step without tokens issuing loads while step 4 is in flight.
+    meta = _load_meta(16)
+    scheduler._set_load_fence(meta, _step(None, 4))
+    assert meta.step_seq is None
+    assert _fences(meta) == [4]
+
+
+def test_load_fence_keeps_own_fence_for_partial_local_hits():
+    """A load into the tail block of a partial local hit also waits for that
+    block's copy in its own step."""
+    scheduler = _load_fence_scheduler()
+    meta = _load_meta(0, 8)
+    scheduler._set_load_fence(meta, _step(5, 3))
+    assert _fences(meta) == [3, None]
+
+
+def test_load_fence_off_by_default():
+    scheduler = _make_bare_scheduler()
+    scheduler._unfinished_requests["req-0"] = (
+        _make_new_scheduler_output().request,
+        ([0, 1],),
+    )
+    out = _make_new_scheduler_output()
+    out.step_seq, out.oldest_unprocessed_step_seq = 3, 2
+    meta = scheduler.build_connector_meta(out)
+    assert meta.step_seq is None
+    assert all(fence is None for fence in _fences(meta))

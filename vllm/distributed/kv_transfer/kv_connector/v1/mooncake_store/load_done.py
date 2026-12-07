@@ -13,7 +13,7 @@ also sends a message on this channel as soon as its load succeeds, and the
 scheduler counts a load as finished once every rank of the engine has
 reported it. The usual report still follows; the scheduler skips it for loads
 it already finished. Failed loads send nothing and keep the usual path.
-The `start_loads_early` key (see `start_loads_early_lag`) implies it.
+The `start_loads_early` key (see load_start.py) implies it.
 
 Wire format (PUSH/PULL over IPC on the scheduler's host):
 
@@ -48,47 +48,6 @@ def reports_loads_early(extra_config: dict[str, Any]) -> bool:
             or extra_config.get("start_loads_early", False)
         )
     )
-
-
-def start_loads_early_lag(
-    vllm_config: VllmConfig, kv_role: str, extra_config: dict[str, Any]
-) -> int:
-    """Steps an async load need not wait for (`start_loads_early`), else 0.
-
-    A load lands in blocks allocated in the step that carries it, outside
-    stream order, so it waits for a step fence (step_fence.py): by default
-    the one of that step, which completes once all earlier steps' GPU work is
-    done. With overlapping batches, though, the scheduler returns a request's
-    blocks to the pool only after the outputs of all steps that ran the
-    request have been processed (`Scheduler.defer_block_free`, on for KV
-    consumers), and it builds a step only while at most
-    `max_concurrent_batches - 1` earlier steps are unprocessed. So the newly
-    allocated blocks were last used at least that many steps before the
-    load's step, and the fence of the step after that use is enough. The
-    drafter's side-stream work joins the main stream within its own step, so
-    that fence also covers it.
-
-    Off without overlapping batches (nothing to skip), for non-consumers (no
-    deferred frees), and with pipeline parallelism (kept to one stage per
-    step).
-    """
-    if not (
-        extra_config.get("start_loads_early", False)
-        and extra_config.get("load_async", True)
-    ):
-        return 0
-    lag = vllm_config.max_concurrent_batches - 1
-    reason = None
-    if lag <= 0:
-        reason = "batches do not overlap"
-    elif vllm_config.parallel_config.pipeline_parallel_size != 1:
-        reason = "pipeline parallelism is not supported"
-    elif kv_role not in ("kv_consumer", "kv_both"):
-        reason = f"kv_role {kv_role} does not defer block frees"
-    if reason is not None:
-        logger.info("start_loads_early has no effect: %s", reason)
-        return 0
-    return lag
 
 
 def get_zmq_path_load_done(vllm_config: VllmConfig) -> str:

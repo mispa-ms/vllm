@@ -308,6 +308,9 @@ class ReqMeta:
     store_job_id: int | None = None
     # Identifies a load in its early completion reports (load_done.py).
     load_seq: int | None = None
+    # start_loads_early (load_start.py): the step whose fence this load waits
+    # for; None for the fence of the step that carries it.
+    fence_step_seq: int | None = None
     # Blocks stored under an explicit prefix hash rather than by position:
     # core-provided mamba states (a block-aligned entry is a committed
     # snapshot, a non-aligned one the sub-block CoW prompt tail) and the
@@ -454,6 +457,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # start_loads_early (load_start.py): this step's sequence number.
+        self.step_seq: int | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
