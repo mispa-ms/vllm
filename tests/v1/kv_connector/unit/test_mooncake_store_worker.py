@@ -70,6 +70,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done impor
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
     EarlyLoadStarter,
+    LoadStartPublisher,
+    sends_loads_at_schedule,
     starts_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
@@ -2552,21 +2554,15 @@ def _loads_early_config(
         (
             {"start_loads_early": True},
             "kv_both",
-            _loads_early_config(max_concurrent_batches=3),
+            _loads_early_config(max_concurrent_batches=5, pipeline_parallel_size=4),
             True,
         ),
-        # No deferred frees, no overlapping batches, or pipeline parallelism.
+        # No deferred frees, or no overlapping batches.
         ({"start_loads_early": True}, "kv_producer", _loads_early_config(), False),
         (
             {"start_loads_early": True},
             "kv_both",
             _loads_early_config(max_concurrent_batches=1),
-            False,
-        ),
-        (
-            {"start_loads_early": True},
-            "kv_both",
-            _loads_early_config(max_concurrent_batches=5, pipeline_parallel_size=4),
             False,
         ),
         (
@@ -2579,6 +2575,12 @@ def _loads_early_config(
 )
 def test_starts_loads_early(extra_config, kv_role, config, on):
     assert starts_loads_early(config, kv_role, extra_config) is on
+
+
+@pytest.mark.parametrize(("pp", "sends"), [(1, False), (4, True)])
+def test_loads_sent_at_schedule_with_pipeline_parallelism(pp, sends):
+    config = _loads_early_config(pipeline_parallel_size=pp)
+    assert sends_loads_at_schedule(config) is sends
 
 
 @pytest.mark.parametrize(
@@ -2629,7 +2631,7 @@ def test_start_load_kv_takes_no_fence_without_loads_by_default():
 
 def _early_worker() -> mooncake_store_worker.MooncakeStoreWorker:
     w = _make_bare_worker()
-    w._early_loads = EarlyLoadStarter()
+    w._early_loads = EarlyLoadStarter(None, w._queue_load, listen=False)
     return w
 
 
@@ -2703,6 +2705,64 @@ def test_start_loads_early_records_only_steps_with_tokens():
         w.record_step(empty)
 
     assert _start_one_load(w, fence_step_seq=1).current_event == "f1"
+
+
+def test_start_loads_early_starts_each_load_once():
+    """A load the load-start channel started is skipped by its step metadata,
+    and the other way round; a later load of the request is a new one."""
+    w = _early_worker()
+    _record_steps(w, {1: "f1"})
+    started_early = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+    started_early.load_seq = 7
+    assert w._early_loads.claim(started_early)
+
+    assert _start_one_load(w, fence_step_seq=1, load_seq=7) is None
+    assert _start_one_load(w, fence_step_seq=1, load_seq=8).load_seq == 8
+
+    started_by_step = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+    started_by_step.load_seq = 8
+    assert not w._early_loads.claim(started_by_step)
+
+
+def test_load_start_channel_starts_loads_once_fence_recorded(monkeypatch):
+    """With pipeline parallelism the scheduler sends a step's loads as it builds
+    the step; a worker starts them once it has recorded their fence step."""
+    with _load_done_configs(monkeypatch, num_ranks=1) as configs:
+        publisher = LoadStartPublisher(configs[0])
+        started: queue.Queue = queue.Queue()
+        leads: queue.Queue = queue.Queue()
+        starter = EarlyLoadStarter(
+            configs[0],
+            lambda req, fence: started.put((req.req_id, fence)),
+            listen=True,
+            record_lead=leads.put,
+        )
+        try:
+            recorder = _early_worker()
+            recorder._early_loads = starter
+            _record_steps(recorder, {1: "f1"})
+            # Wait for the subscription to reach the publisher.
+            deadline = time.monotonic() + 5.0
+            while leads.empty() and time.monotonic() < deadline:
+                publisher.publish(1, [])
+                time.sleep(0.05)
+            assert not leads.empty()
+
+            req = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+            req.load_seq = 0
+            publisher.publish(3, [req])
+            time.sleep(0.2)
+            _record_steps(recorder, {2: "f2"})
+            time.sleep(0.2)
+            assert started.empty()
+
+            _record_steps(recorder, {3: "f3"})
+            assert started.get(timeout=5.0) == ("req-a", "f3")
+            # The step metadata does not start it again.
+            assert not starter.claim(req)
+        finally:
+            starter.close()
+            publisher.close()
 
 
 def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypatch):

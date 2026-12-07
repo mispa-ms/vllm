@@ -79,6 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done impor
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
     EarlyLoadStarter,
+    sends_loads_at_schedule,
     starts_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
@@ -1936,7 +1937,12 @@ class MooncakeStoreWorker:
             and not self._capacity_only
             and starts_loads_early(vllm_config, kv_role, extra_config)
         ):
-            self._early_loads = EarlyLoadStarter()
+            self._early_loads = EarlyLoadStarter(
+                vllm_config,
+                self._queue_load,
+                listen=sends_loads_at_schedule(vllm_config),
+                record_lead=self._record_load_start_lead,
+            )
         self._keep_loaded_tail = (
             envs.VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS
             and envs.VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL
@@ -2771,6 +2777,12 @@ class MooncakeStoreWorker:
         request.current_event = fence
         self.store_service.load_queue.put(request)
 
+    def _record_load_start_lead(self, sent_at: float) -> None:
+        # From the scheduler sending a step's loads to this rank starting them.
+        self._record_kv_connector_operation(
+            "load_start_lead", time.monotonic() - sent_at, 0
+        )
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2790,7 +2802,7 @@ class MooncakeStoreWorker:
             if early is None:
                 # The load lands in newly allocated blocks (step_fence).
                 self._queue_load(request, step_fence.current_event())
-            else:
+            elif early.claim(request):
                 self._queue_load(request, early.fence(request.fence_step_seq))
 
         assert self.load_async, "load_async must be True for better performance."
@@ -3223,6 +3235,8 @@ class MooncakeStoreWorker:
             store.close()
         except Exception as e:
             logger.warning("Error closing MooncakeDistributedStore: %s", e)
+        if self._early_loads is not None:
+            self._early_loads.close()
         if self._load_done is not None:
             self._load_done.close()
 

@@ -27,6 +27,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done impor
     reports_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
+    LoadStartPublisher,
+    sends_loads_at_schedule,
     starts_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
@@ -213,10 +215,16 @@ class MooncakeStoreScheduler:
         if not self._capacity_only and reports_loads_early(kvc_extra_config):
             self._load_done = LoadDoneListener(vllm_config, self._num_workers)
         # start_loads_early (load_start.py): tag each step's loads with the
-        # step whose fence they wait for.
+        # step whose fence they wait for, and with pipeline parallelism also
+        # send them to the workers when the step is built.
         self._starts_loads_early = self._load_done is not None and starts_loads_early(
             vllm_config, self.kv_role, kvc_extra_config
         )
+        self._load_start: LoadStartPublisher | None = None
+        if self._starts_loads_early and sends_loads_at_schedule(vllm_config):
+            self._load_start = LoadStartPublisher(vllm_config)
+        # Highest step sequence number built so far.
+        self._last_step_seq = 0
         # Loads finished through early reports whose step-output report is
         # still to come.
         self._early_loaded_req_ids: set[str] = set()
@@ -603,11 +611,16 @@ class MooncakeStoreScheduler:
         scheduler_output: SchedulerOutput,
     ) -> None:
         """start_loads_early: tag the step and the step whose fence its loads
-        wait for (load_start.py)."""
-        meta.step_seq = scheduler_output.step_seq
+        wait for; with pipeline parallelism also send the loads to the
+        workers now (load_start.py)."""
+        step_seq = scheduler_output.step_seq
+        if step_seq is not None:
+            self._last_step_seq = step_seq
+        meta.step_seq = step_seq
         fence_step_seq = scheduler_output.oldest_unprocessed_step_seq
         if fence_step_seq is None:
             return
+        sent: list[ReqMeta] = []
         for req_meta in meta.requests:
             load_spec = req_meta.load_spec
             if (
@@ -619,6 +632,16 @@ class MooncakeStoreScheduler:
             ):
                 continue
             req_meta.fence_step_seq = fence_step_seq
+            # Workers start a load once by its sequence number (load_seq).
+            if req_meta.load_seq is not None:
+                sent.append(req_meta)
+        if (
+            self._load_start is not None
+            and sent
+            # Not a step yet to be built: the step's own fence applies.
+            and fence_step_seq <= self._last_step_seq
+        ):
+            self._load_start.publish(fence_step_seq, sent)
 
     def _note_consumed_tails(self, requests: list[ReqMeta]) -> None:
         """Record the partial-tail keys each issued load supersedes.

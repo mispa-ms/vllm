@@ -118,6 +118,8 @@ def _make_bare_scheduler(
     scheduler._num_workers = 1
     scheduler._load_done = None
     scheduler._starts_loads_early = False
+    scheduler._load_start = None
+    scheduler._last_step_seq = 0
     scheduler._early_loaded_req_ids = set()
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -2711,9 +2713,10 @@ def test_finish_time_tail_removes_the_consumed_tails():
     assert meta.requests[0].remove_tail_keys == [(0, 24), (1, 24)]
 
 
-def _load_fence_scheduler() -> _TestMooncakeStoreScheduler:
+def _load_fence_scheduler(load_start=None) -> _TestMooncakeStoreScheduler:
     scheduler = _make_bare_scheduler()
     scheduler._starts_loads_early = True
+    scheduler._load_start = load_start
     return scheduler
 
 
@@ -2748,30 +2751,70 @@ def _fences(meta: MooncakeStoreConnectorMetadata) -> list[int | None]:
     return [req_meta.fence_step_seq for req_meta in meta.requests]
 
 
-def test_load_fence_tags_step_and_loads():
+def test_load_fence_tags_step_and_sends_loads():
     """start_loads_early: each step carries its sequence number, each load its
-    fence step."""
-    scheduler = _load_fence_scheduler()
+    fence step, and with pipeline parallelism the loads go out as the step is
+    built."""
+    publisher = MagicMock()
+    scheduler = _load_fence_scheduler(publisher)
 
     meta = _load_meta(0, 32)
     scheduler._set_load_fence(meta, _step(4, 2))
     assert meta.step_seq == 4
     assert _fences(meta) == [2, 2]
+    publisher.publish.assert_called_once_with(2, meta.requests)
 
     # A step without tokens issuing loads while step 4 is in flight.
+    publisher.reset_mock()
     meta = _load_meta(16)
     scheduler._set_load_fence(meta, _step(None, 4))
     assert meta.step_seq is None
     assert _fences(meta) == [4]
+    publisher.publish.assert_called_once_with(4, meta.requests)
+
+
+def test_load_fence_sends_nothing_for_steps_yet_to_be_built():
+    """With nothing in flight a step without tokens waits for the next step
+    that has some, which the workers have not recorded yet: its loads are
+    started from its metadata."""
+    publisher = MagicMock()
+    scheduler = _load_fence_scheduler(publisher)
+    scheduler._set_load_fence(_load_meta(), _step(3, 3))
+    publisher.publish.assert_not_called()  # no loads
+
+    meta = _load_meta(0)
+    scheduler._set_load_fence(meta, _step(None, 4))
+    assert _fences(meta) == [4]
+    publisher.publish.assert_not_called()
 
 
 def test_load_fence_keeps_own_fence_for_partial_local_hits():
     """A load into the tail block of a partial local hit also waits for that
     block's copy in its own step."""
-    scheduler = _load_fence_scheduler()
+    publisher = MagicMock()
+    scheduler = _load_fence_scheduler(publisher)
     meta = _load_meta(0, 8)
     scheduler._set_load_fence(meta, _step(5, 3))
     assert _fences(meta) == [3, None]
+    publisher.publish.assert_called_once_with(3, meta.requests[:1])
+
+
+def test_load_fence_sends_only_loads_with_sequence_numbers():
+    publisher = MagicMock()
+    scheduler = _load_fence_scheduler(publisher)
+    meta = _load_meta(0, 16)
+    meta.requests[1].load_seq = None
+    scheduler._set_load_fence(meta, _step(2, 1))
+    assert _fences(meta) == [1, 1]
+    publisher.publish.assert_called_once_with(1, meta.requests[:1])
+
+
+def test_load_fence_without_pipeline_parallelism_only_tags():
+    scheduler = _load_fence_scheduler()
+    meta = _load_meta(0)
+    scheduler._set_load_fence(meta, _step(2, 1))
+    assert meta.step_seq == 2
+    assert _fences(meta) == [1]
 
 
 def test_load_fence_off_by_default():
