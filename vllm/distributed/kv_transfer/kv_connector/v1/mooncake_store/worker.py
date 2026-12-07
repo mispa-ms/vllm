@@ -1512,6 +1512,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
         load_done: LoadDoneNotifier | None = None,
+        time_fence_waits: bool = False,
     ):
         super().__init__(
             store_service.store,
@@ -1546,6 +1547,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self.coord = coord
         self.store_service = store_service
         self._load_done = load_done
+        # Record each load's step-fence wait as "load_fence" (start_loads_early).
+        self._time_fence_waits = time_fence_waits
         self._load_failed = False
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
@@ -1580,10 +1583,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._load_failed = False
         try:
             if req_meta.current_event is not None:
-                fence_start = time.perf_counter()
-                req_meta.current_event.synchronize()
-                # Time this load waited for its step fence.
-                self._record_operation("load_fence", fence_start, 0)
+                if self._time_fence_waits:
+                    fence_start = time.perf_counter()
+                    req_meta.current_event.synchronize()
+                    self._record_operation("load_fence", fence_start, 0)
+                else:
+                    req_meta.current_event.synchronize()
             self._load_request(req_meta)
             if (
                 self._load_done is not None
@@ -2724,6 +2729,7 @@ class MooncakeStoreWorker:
                 group_participates=self._group_store_participates(),
                 is_hma_required=self._is_hma_required,
                 load_done=self._load_done,
+                time_fence_waits=self._step_fences is not None,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2759,19 +2765,23 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return
 
-        # The load lands in newly allocated blocks (step_fence).
-        fence = step_fence.current_event()
-        if self._step_fences is not None:
-            self._step_fences.append(fence)
-            if len(self._step_fences) == self._step_fences.maxlen:
-                fence = self._step_fences[0]
+        step_fences = self._step_fences
+        lag_fence: torch.cuda.Event | None = None
+        if step_fences is not None:
+            # start_loads_early: every step enters the window; a load waits on
+            # the fence `lag` steps back once that many steps have run.
+            step_fences.append(step_fence.current_event())
+            lag_fence = step_fences[0 if len(step_fences) == step_fences.maxlen else -1]
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
 
             load_spec.token_len = load_spec.kvpool_cached_tokens
-            request.current_event = fence
+            # The load lands in newly allocated blocks (step_fence).
+            request.current_event = (
+                step_fence.current_event() if step_fences is None else lag_fence
+            )
             self.store_service.load_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."

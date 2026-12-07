@@ -280,6 +280,7 @@ def _make_store_recving_thread(
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
     load_done: LoadDoneNotifier | None = None,
+    time_fence_waits: bool = False,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -304,6 +305,7 @@ def _make_store_recving_thread(
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
         is_hma_required=is_hma_required,
         load_done=load_done,
+        time_fence_waits=time_fence_waits,
     )
     thread.request_queue = _TestRequestQueue()
     return thread
@@ -2505,11 +2507,13 @@ def test_store_recving_thread_reports_only_successful_loads_early(monkeypatch, l
         assert thread.get_and_clear_finished_requests() == {"req-a"}
 
 
-def test_store_recving_thread_records_load_fence_wait():
-    """Each load records how long it waited for its step fence."""
+@pytest.mark.parametrize("time_fence_waits", [False, True])
+def test_store_recving_thread_records_load_fence_wait(time_fence_waits):
+    """With start_loads_early each load records how long it waited for its step
+    fence; without, it only waits."""
     store = MagicMock()
     store.batch_get_into_multi_buffers.return_value = [256, 256]
-    thread = _make_store_recving_thread(store)
+    thread = _make_store_recving_thread(store, time_fence_waits=time_fence_waits)
     recorder = MagicMock()
     thread._record_operation_cb = recorder
     fence = MagicMock()
@@ -2520,10 +2524,11 @@ def test_store_recving_thread_records_load_fence_wait():
 
     fence.synchronize.assert_called_once_with()
     operations = [c.kwargs["operation"] for c in recorder.call_args_list]
-    assert operations.count("load_fence") == 1
-    fence_call = recorder.call_args_list[operations.index("load_fence")]
-    assert fence_call.kwargs["num_keys"] == 0
-    assert fence_call.kwargs["duration_seconds"] >= 0
+    assert operations.count("load_fence") == int(time_fence_waits)
+    if time_fence_waits:
+        fence_call = recorder.call_args_list[operations.index("load_fence")]
+        assert fence_call.kwargs["num_keys"] == 0
+        assert fence_call.kwargs["duration_seconds"] >= 0
     assert thread.get_and_clear_finished_requests() == {"req-a"}
 
 
@@ -2608,6 +2613,16 @@ def test_start_load_kv_fences_on_own_step_by_default():
     fences = [object() for _ in range(3)]
 
     assert _queued_fences(w, fences) == fences
+
+
+def test_start_load_kv_takes_no_fence_without_loads_by_default():
+    """Without start_loads_early a step only takes a fence for its loads."""
+    w = _make_bare_worker()
+    empty = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    with patch.object(mooncake_store_worker.step_fence, "current_event") as current:
+        w.start_load_kv(empty)
+
+    current.assert_not_called()
 
 
 @pytest.mark.parametrize("lag", [1, 2])
