@@ -854,11 +854,15 @@ class DepMoeMx:
         self._shared_out = shared
 
 
-def DepMoe(module, batches, side_stream):  # noqa: N802 (the stock name is a class)
-    """The stock DepMoe, or DepMoeMx for an MXFP8 shared expert."""
+def DepMoe(  # noqa: N802 (the stock name is a class)
+    module, batches, side_stream, *, front_gemm=False
+):
+    """The stock DepMoe, or DepMoeMx for an MXFP8 shared expert. `front_gemm` goes to
+    the BF16 layer (the hybrid decode schedule builds DepMoe only for an all-BF16
+    module)."""
     if _mx_shared(module):
         return DepMoeMx(module, batches, side_stream)
-    return DepMoeBf16(module, batches, side_stream)
+    return DepMoeBf16(module, batches, side_stream, front_gemm=front_gemm)
 
 
 class DepMoeBf16:

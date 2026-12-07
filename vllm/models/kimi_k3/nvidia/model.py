@@ -788,10 +788,11 @@ class KimiMoE(nn.Module):
             and se is not None
             and self.use_sequence_parallel
             and self.tp_size > 1
+            # Before dep_moe_supported, which reads the latent down weight's dtype.
+            and self.routed_expert_down_proj is not None
             and dep_moe_supported(self)
             and not se.shard_sequence_parallel
             and se.gemm_rs_ar is None
-            and self.routed_expert_down_proj is not None
             # Every weight DepMoe reads directly must be unquantized BF16.
             and all(
                 isinstance(w := getattr(linear, "weight", None), torch.Tensor)
