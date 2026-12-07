@@ -231,17 +231,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             ):
                 continue  # Not invalidated yet.
             if engine_id in self._invalid_remote_engines:
-                backoff = self._invalid_engine_backoff.get(engine_id, (0.0, 0.0))[0]
-                if not backoff and not self._is_remote_read_expired(meta):
-                    continue  # Released once its other reads drain.
-                # A repeat invalidation waits out a backoff the lease may not
-                # outlast: fail it now, as without a re-read.
+                if not self._is_remote_read_expired(meta):
+                    continue  # Released once its reads drain and any backoff ends.
                 del self._reread_pending[req_id]
                 logger.warning(
-                    "Not reading request %s again: remote engine %s is %s.",
+                    "Not reading request %s again: remote engine %s was not "
+                    "released before the blocks' lease ran out.",
                     req_id,
                     engine_id,
-                    "backing off" if backoff else "past its lease",
                 )
                 self._handle_failed_transfer(
                     req_id, None, self._recv_failures, record_failed_transfer=False

@@ -2597,7 +2597,6 @@ def recv_worker():
     worker._engine_clock_offset = {}
     worker._remote_leases = {}
     worker._recving_transfers = defaultdict(list)
-    worker._fenced_reads = []
     worker._reread_on_disconnect = False
     worker._reread_pending = {}
     worker._reread_reqs = set()
@@ -4053,6 +4052,30 @@ class TestPeerReplacement:
         self._results()
         assert not self.worker._reread_pending
         self.transport.make_prepped_xfer.assert_not_called()
+
+    def test_held_read_waits_out_a_backoff(self, monkeypatch):
+        # Lost again soon after a recovery: the peer is released only after a
+        # backoff, which the held read waits out while the lease allows.
+        now = {"t": 1000.0}
+        monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+        self.worker._invalid_engine_backoff["old"] = (0.0, 999.0)
+        result, first, _ = self._lose_read(monkeypatch, "poll")
+        assert not result.finished_recving and not result.failed_recving
+        assert self.worker._invalid_engine_backoff["old"][0] > 0
+        self.transport.remove_remote_agent.assert_not_called()
+
+        now["t"] += self.worker._invalid_engine_backoff["old"][0] + 0.5
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        self._connect("old")
+        self.worker._engine_clock_offset["old"] = 0.0
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.make_prepped_xfer.assert_called_once()
+        again = self.transport.make_prepped_xfer.call_args
+        assert list(again.args[2]) == list(first.args[2])
+        result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert not result.failed_recving
 
     def test_lost_read_beside_another_read_fails(self, monkeypatch):
         error = self._disconnect(monkeypatch)
