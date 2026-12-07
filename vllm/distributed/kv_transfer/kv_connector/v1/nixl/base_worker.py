@@ -133,6 +133,13 @@ _PEER_FAILED_REQS_BEFORE_RELEASE = 2
 _RELEASE_FAILED_PEERS = os.environ.get("VLLM_NIXL_RELEASE_FAILED_PEER", "1") == "1"
 
 
+def _is_remote_disconnect(error: BaseException | None) -> bool:
+    """Whether NIXL failed a transfer because the remote's connection was lost."""
+    return nixlRemoteDisconnectError is not None and isinstance(
+        error, nixlRemoteDisconnectError
+    )
+
+
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
     """Sort transfer regions in model-layer order, then by cache name."""
     return tuple(
@@ -3861,11 +3868,14 @@ class NixlBaseConnectorWorker:
                         req_id=req_id,
                         error=e,
                     )
-                    if not self._handle_failed_transfer(
-                        req_id, handle, failed_req_ids, error=e
-                    ):
+                    if not self._handle_failed_transfer(req_id, handle, error=e):
                         in_progress.append(handle)
+                    elif len(handles) == 1 and self._hold_for_reread(req_id, e):
+                        continue
+                    failed_req_ids.add(req_id)
 
+            if req_id not in transfers:
+                continue  # Held for a re-read, which posts its own transfers.
             if not in_progress:
                 done_req_ids.add(req_id)
                 del transfers[req_id]
@@ -3919,14 +3929,17 @@ class NixlBaseConnectorWorker:
                 and meta.remote is not None
             ):
                 self._failed_remote_engines.add(meta.remote.engine_id)
-                if nixlRemoteDisconnectError is not None and isinstance(
-                    error, nixlRemoteDisconnectError
-                ):
+                if _is_remote_disconnect(error):
                     self._disconnected_remote_engines.add(meta.remote.engine_id)
                 self._failed_reqs_by_engine[meta.remote.engine_id].add(req_id)
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _hold_for_reread(self, req_id: str, error: BaseException) -> bool:
+        """Hold a receive whose only read failed with `error`, to read it again
+        instead of failing it. The failed handle is already released."""
+        return False
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""

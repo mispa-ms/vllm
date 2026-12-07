@@ -189,6 +189,12 @@ When it registers its KV caches, the decoder reserves a staging buffer of `dcp_g
     - When a prefill request finishes, its KV blocks are held for this duration waiting for the decoder to read them. While the request is queued on the decoder, periodic heartbeats automatically extend the lease. If neither a heartbeat nor a read notification arrives before the lease expires, the blocks are freed. The heartbeat interval and extension amount are derived automatically from this value.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_lease_duration": 60}}'`
 
+- `kv_reread_on_disconnect` (via `kv_connector_extra_config`, decoder side): Read a request's KV again after NIXL loses the connection to its prefiller, instead of failing the load. (Optional)
+    - Default: `false`
+    - Off, a read that fails with `NIXL_ERR_REMOTE_DISCONNECT` fails the load, which `kv_load_failure_policy` then handles (with `recompute`, the decoder prefills the whole prompt itself).
+    - On, the decoder re-handshakes with the prefiller and reads the same blocks once more, if the read was the request's only one and the prefiller's lease on the blocks has not run out. A second failure, a lapsed lease or a peer in re-handshake backoff fails the load as before. Heartbeats sent before the lost connection was seen do not count toward the lease, since they may not have arrived, so the re-read must start within `kv_lease_duration` of the prefill unless later heartbeats renew it.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_reread_on_disconnect": true}}'`
+
 - `decoder_kv_blocks_ttl` (via `kv_connector_extra_config`): TTL (in seconds) for KV blocks cached on the decoder in bidirectional transfer mode. (Optional)
     - Default: 480
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.

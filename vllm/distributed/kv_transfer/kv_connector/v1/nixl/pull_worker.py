@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _is_remote_disconnect,
     _RegionPairs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import GatherJob
@@ -53,6 +54,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._remote_registration_generations: dict[EngineId, int] = {}
         # READs waiting for their step fence: (req_id, meta, event), in order.
         self._fenced_reads: list[tuple[str, ReqMeta, Any]] = []
+        # Read a request again once, after its remote re-handshakes, when its read
+        # failed because the connection was lost (kv_reread_on_disconnect).
+        self._reread_on_disconnect = bool(
+            self.kv_transfer_config.get_from_extra_config(
+                "kv_reread_on_disconnect", False
+            )
+        )
+        # Requests held for that re-read, and every request that has had one.
+        self._reread_pending: dict[ReqId, ReqMeta] = {}
+        self._reread_reqs: set[ReqId] = set()
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -161,7 +172,97 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         self._post_fenced_reads()
-        return super().get_transfer_results()
+        results = super().get_transfer_results()
+        if self._reread_reqs:
+            self._reread_reqs &= self._recving_metadata.keys()
+        return results
+
+    def _step_housekeeping(self) -> None:
+        super()._step_housekeeping()
+        if self._reread_pending:
+            self._post_rereads()
+
+    def _hold_for_reread(self, req_id: str, error: BaseException) -> bool:
+        meta = self._recving_metadata.get(req_id)
+        if (
+            not self._reread_on_disconnect
+            or not _is_remote_disconnect(error)
+            or req_id in self._reread_reqs
+            or meta is None
+            or meta.remote is None
+            # Without an exported deadline the re-read could not be checked.
+            or meta.remote.blocks_expiry_time is None
+            or (
+                self._dcp_gather is not None
+                and meta.remote.engine_id in self._dcp_gather.regions
+            )
+        ):
+            return False
+        engine_id = meta.remote.engine_id
+        self._reread_reqs.add(req_id)
+        self._reread_pending[req_id] = meta
+        # Its failed read was its only one: drop it, so the request is not
+        # reported received, and the notification it would have sent.
+        self._recving_transfers.pop(req_id, None)
+        self._pending_recv_notifs.pop(req_id, None)
+        # Heartbeats sent before the loss was seen may not have reached the
+        # remote, so reads from it are checked against the exported deadlines.
+        for key in [key for key in self._remote_leases if key[0] == engine_id]:
+            del self._remote_leases[key]
+        logger.warning(
+            "Lost the connection to remote engine %s while reading request %s; "
+            "reading it again once the engine re-handshakes.",
+            engine_id,
+            req_id,
+        )
+        return True
+
+    def _post_rereads(self) -> None:
+        """Read held requests again once their remote's NIXL state is released,
+        which makes the read re-handshake, or replaced."""
+        for req_id, meta in list(self._reread_pending.items()):
+            assert meta.remote is not None
+            engine_id = meta.remote.engine_id
+            if req_id not in self._recving_metadata:
+                del self._reread_pending[req_id]  # Aborted.
+                continue
+            if engine_id in (
+                self._failed_remote_engines | self._disconnected_remote_engines
+            ):
+                continue  # Not invalidated yet.
+            if engine_id in self._invalid_remote_engines:
+                backoff = self._invalid_engine_backoff.get(engine_id, (0.0, 0.0))[0]
+                if not backoff and not self._is_remote_read_expired(meta):
+                    continue  # Released once its other reads drain.
+                # A repeat invalidation waits out a backoff the lease may not
+                # outlast: fail it now, as without a re-read.
+                del self._reread_pending[req_id]
+                logger.warning(
+                    "Not reading request %s again: remote engine %s is %s.",
+                    req_id,
+                    engine_id,
+                    "backing off" if backoff else "past its lease",
+                )
+                self._handle_failed_transfer(
+                    req_id, None, self._recv_failures, record_failed_transfer=False
+                )
+                continue
+            del self._reread_pending[req_id]
+            logger.info(
+                "Reading request %s again from remote engine %s.", req_id, engine_id
+            )
+            self._read_blocks_for_req(req_id, meta)
+
+    def _record_heartbeat_sent(
+        self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
+    ) -> None:
+        # Nor may heartbeats over a connection already seen lost.
+        if self._reread_on_disconnect and (
+            key[0] in self._disconnected_remote_engines
+            or key[0] in self._invalid_remote_engines
+        ):
+            return
+        super()._record_heartbeat_sent(key, now, deadline, extension)
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
         """Whether the remote's lease on the blocks has (nearly) run out, after
@@ -886,11 +987,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            if not self._handle_failed_transfer(
-                request_id, handle, self._recv_failures, error=e
-            ):
+            released = self._handle_failed_transfer(request_id, handle, error=e)
+            if not released:
                 assert handle is not None
                 self._recving_transfers[request_id].append(handle)
+            # Only a request with no other read outstanding can be read again.
+            if not (
+                released
+                and not self._recving_transfers.get(request_id)
+                and self._hold_for_reread(request_id, e)
+            ):
+                self._recv_failures.add(request_id)
             return False
 
     def _read_blocks_mixed(
