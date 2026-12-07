@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import collections
 import contextlib
 import itertools
 import json
@@ -66,6 +67,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
     LoadDoneListener,
     LoadDoneNotifier,
+    reports_loads_early,
+    start_loads_early_lag,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
@@ -2500,6 +2503,140 @@ def test_store_recving_thread_reports_only_successful_loads_early(monkeypatch, l
         done = _poll_load_done(listener, "req-b")
         assert ("req-a" in done) is load_ok
         assert thread.get_and_clear_finished_requests() == {"req-a"}
+
+
+def test_store_recving_thread_records_load_fence_wait():
+    """Each load records how long it waited for its step fence."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    thread = _make_store_recving_thread(store)
+    recorder = MagicMock()
+    thread._record_operation_cb = recorder
+    fence = MagicMock()
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+    req.current_event = fence
+
+    thread._handle_request(req)
+
+    fence.synchronize.assert_called_once_with()
+    operations = [c.kwargs["operation"] for c in recorder.call_args_list]
+    assert operations.count("load_fence") == 1
+    fence_call = recorder.call_args_list[operations.index("load_fence")]
+    assert fence_call.kwargs["num_keys"] == 0
+    assert fence_call.kwargs["duration_seconds"] >= 0
+    assert thread.get_and_clear_finished_requests() == {"req-a"}
+
+
+def _loads_early_config(
+    *, max_concurrent_batches: int = 2, pipeline_parallel_size: int = 1
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        max_concurrent_batches=max_concurrent_batches,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size),
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "kv_role", "config", "lag"),
+    [
+        ({}, "kv_both", _loads_early_config(), 0),
+        ({"start_loads_early": True}, "kv_both", _loads_early_config(), 1),
+        ({"start_loads_early": True}, "kv_consumer", _loads_early_config(), 1),
+        (
+            {"start_loads_early": True},
+            "kv_both",
+            _loads_early_config(max_concurrent_batches=3),
+            2,
+        ),
+        # No deferred frees, no overlapping batches, or pipeline parallelism.
+        ({"start_loads_early": True}, "kv_producer", _loads_early_config(), 0),
+        (
+            {"start_loads_early": True},
+            "kv_both",
+            _loads_early_config(max_concurrent_batches=1),
+            0,
+        ),
+        (
+            {"start_loads_early": True},
+            "kv_both",
+            _loads_early_config(max_concurrent_batches=4, pipeline_parallel_size=4),
+            0,
+        ),
+        (
+            {"start_loads_early": True, "load_async": False},
+            "kv_both",
+            _loads_early_config(),
+            0,
+        ),
+    ],
+)
+def test_start_loads_early_lag(extra_config, kv_role, config, lag):
+    assert start_loads_early_lag(config, kv_role, extra_config) == lag
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "early"),
+    [
+        ({}, False),
+        ({"report_loads_early": True}, True),
+        ({"start_loads_early": True}, True),
+        ({"start_loads_early": True, "load_async": False}, False),
+    ],
+)
+def test_start_loads_early_implies_early_reports(extra_config, early):
+    assert reports_loads_early(extra_config) is early
+
+
+def _queued_fences(worker, fences: list[object]) -> list[object]:
+    """Run one step per fence, each with one load; the fence each load got."""
+    got = []
+    for step, fence in enumerate(fences):
+        req = _make_load_req(f"req-{step}", [b"h0", b"h1"], token_len=32)
+        meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+        meta.add_request(req)
+        with patch.object(
+            mooncake_store_worker.step_fence, "current_event", return_value=fence
+        ):
+            worker.start_load_kv(meta)
+        assert worker.store_service.load_queue.get_nowait() is req
+        got.append(req.current_event)
+    return got
+
+
+def test_start_load_kv_fences_on_own_step_by_default():
+    w = _make_bare_worker()
+    fences = [object() for _ in range(3)]
+
+    assert _queued_fences(w, fences) == fences
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+def test_start_loads_early_fences_on_step_lag_back(lag):
+    """A load waits for the fence `lag` steps back; until that many steps have
+    run, for its own step's."""
+    w = _make_bare_worker()
+    w._step_fences = collections.deque(maxlen=lag + 1)
+    fences = [object() for _ in range(5)]
+
+    got = _queued_fences(w, fences)
+
+    assert got[:lag] == fences[:lag]
+    assert got[lag:] == fences[: len(fences) - lag]
+
+
+def test_start_loads_early_counts_steps_without_loads():
+    """Every step advances the fence window, loads or not."""
+    w = _make_bare_worker()
+    w._step_fences = collections.deque(maxlen=2)
+    empty = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    first, second, third = object(), object(), object()
+    for fence in (first, second):
+        with patch.object(
+            mooncake_store_worker.step_fence, "current_event", return_value=fence
+        ):
+            w.start_load_kv(empty)
+
+    assert _queued_fences(w, [third]) == [second]
 
 
 def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypatch):
@@ -5170,6 +5307,7 @@ def _make_bare_worker(
     worker.enable_kv_events = False
     worker.load_async = True
     worker._load_done = None
+    worker._step_fences = None
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1

@@ -18,6 +18,7 @@ import queue
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -75,6 +76,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
     LoadDoneNotifier,
+    reports_loads_early,
+    start_loads_early_lag,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
@@ -1577,7 +1580,10 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._load_failed = False
         try:
             if req_meta.current_event is not None:
+                fence_start = time.perf_counter()
                 req_meta.current_event.synchronize()
+                # Time this load waited for its step fence.
+                self._record_operation("load_fence", fence_start, 0)
             self._load_request(req_meta)
             if (
                 self._load_done is not None
@@ -1908,9 +1914,13 @@ class MooncakeStoreWorker:
         )
         self.load_async = extra_config.get("load_async", True)
         self._load_done = (
-            LoadDoneNotifier(vllm_config)
-            if self.load_async and extra_config.get("report_loads_early", False)
-            else None
+            LoadDoneNotifier(vllm_config) if reports_loads_early(extra_config) else None
+        )
+        # Step fences of the last `lag + 1` steps, the current one last; with
+        # start_loads_early a load waits on the oldest (start_loads_early_lag).
+        lag = start_loads_early_lag(vllm_config, kv_role, extra_config)
+        self._step_fences: deque[torch.cuda.Event | None] | None = (
+            deque(maxlen=lag + 1) if lag else None
         )
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
@@ -2749,14 +2759,19 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return
 
+        # The load lands in newly allocated blocks (step_fence).
+        fence = step_fence.current_event()
+        if self._step_fences is not None:
+            self._step_fences.append(fence)
+            if len(self._step_fences) == self._step_fences.maxlen:
+                fence = self._step_fences[0]
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
 
             load_spec.token_len = load_spec.kvpool_cached_tokens
-            # The load lands in newly allocated blocks (step_fence).
-            request.current_event = step_fence.current_event()
+            request.current_event = fence
             self.store_service.load_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."

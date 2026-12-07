@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
     LoadDoneListener,
+    reports_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -206,11 +207,7 @@ class MooncakeStoreScheduler:
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._load_done: LoadDoneListener | None = None
-        if (
-            self.load_async
-            and not self._capacity_only
-            and kvc_extra_config.get("report_loads_early", False)
-        ):
+        if not self._capacity_only and reports_loads_early(kvc_extra_config):
             self._load_done = LoadDoneListener(vllm_config, self._num_workers)
         # Loads finished through early reports whose step-output report is
         # still to come.
