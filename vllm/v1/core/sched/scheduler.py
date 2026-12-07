@@ -1993,6 +1993,10 @@ class Scheduler(SchedulerInterface):
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
+        if self.defer_block_free:
+            if total_num_scheduled_tokens > 0:
+                scheduler_output.step_seq = self.sched_step_seq + 1
+            scheduler_output.oldest_unprocessed_step_seq = self.processed_step_seq + 1
         if self.connector is not None:
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
