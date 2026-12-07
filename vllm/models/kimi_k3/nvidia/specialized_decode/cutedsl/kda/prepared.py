@@ -21,6 +21,7 @@ from .kernel import KdaSplit, KdaSplitB
 from .outquant import scale_bytes
 from .persistent import KdaSplitPS
 from .specialized import KdaWS
+from .split_owned import KdaSplitOwned, fb_owned_fragments
 from .split_ws import KdaSplitWS, KdaSplitWSGlobal
 from .stream import KdaStream
 from .wide import KdaWide
@@ -156,6 +157,29 @@ def split_workspace(device, items, nbytes):
 # measured faster in A/B (layer chain microbenchmark: in_proj -> core -> o_proj).
 KDA_SPLIT_B_TABLE = "12:1-8;6:1"
 KDA_SPLIT_B_LEAN = "12:1-8"
+# KDA_SPLIT_OWNED (heads -> request counts, as KDA_SPLIT_B_TABLE): those KdaSplitB steps
+# of eight-CTA clusters, eight lanes per state row and q = 6 or 8 run KdaSplitOwned
+# instead (split_owned: each token's q / k and output owned by one CTA of the cluster;
+# the same bits) at two CTAs per SM. KDA layer microbenchmark (GB300, FP32 state and
+# conv, 4 replayed; us per layer exposed after the input projection, KdaSplitB /
+# KdaSplitOwned, two runs): TP8 q6 R1 4.26-4.74 / 3.36, R2 5.98 / 3.46-3.49, R3 6.05 /
+# 6.50; TP8 q8 R1 5.73-5.76 / 3.59-3.65, R2 7.33 / 3.78-3.79, R3 7.49 / 7.01; TP16 R1
+# q6 3.81 / 2.94, q8 4.54 / 3.20. "12:1-2;6:1" covers the faster steps. Empty (off) by
+# default.
+KDA_SPLIT_OWNED = ""
+
+
+def owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias):
+    """KdaSplitOwned's schedule for a KdaSplitB step (early, lanes, occupancy, cluster, evict,
+    lean), or None where it does not apply."""
+    early, lanes, _, cluster, evict, lean = (*schedule, 0, 0, 0)[:6]
+    if tokens not in (6, 8) or gate_mode not in (0, 1) or has_bias:
+        return None
+    if early != 1 or lanes != 8 or cluster != 8 or evict:
+        return None
+    if not kda_split_b_listed(KDA_SPLIT_OWNED, heads, requests):
+        return None
+    return (early, lanes, 2, cluster, 0, lean)
 
 
 def kda_split_b_listed(spec, heads, requests):
@@ -288,6 +312,9 @@ def core(
     if kda_split_b(heads, requests, tokens, record) and schedule[0] < 2:
         if kda_split_b_listed(KDA_SPLIT_B_LEAN, heads, requests):
             schedule = (*schedule, 0, 0, 0)[:5] + (1,)
+        owned = owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias)
+        if owned is not None:
+            return KdaSplitOwned(heads, requests, gate_mode, has_bias, owned, tokens)
         return KdaSplitB(heads, requests, gate_mode, has_bias, schedule, tokens)
     return KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens, record)
 
@@ -315,6 +342,16 @@ def executable(
     # BF16; other kernels leave the quantization to the consumer.
     quant = quant and isinstance(kernel, KdaSplitPS)
     with torch.accelerator.device_index(device):
+        if isinstance(kernel, KdaSplitOwned):  # operand F_B: fb_owned_fragments
+            owned = cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
+            )
+
+            def run_owned(*tensors):
+                return owned(*tensors)
+
+            run_owned.fbowned = True  # type: ignore[attr-defined]
+            return run_owned
         if not isinstance(kernel, KdaSplitWS):
             return cute.compile(
                 kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
@@ -412,6 +449,7 @@ class PreparedKda:
         self.flushes = set()  # deferred steps that fold the replays first (keys)
         self.persistent_scan = persistent_scan
         self.fb_frag = None  # F_B in fragment order, when a kernel reads it
+        self.fb_owned = None  # F_B in KdaSplitOwned's order, when it runs
         # The consumer (o_proj) takes the MXFP8 output (set before prepare_caches),
         # and the verify step keys whose kernel writes it.
         self.quant_out = False
@@ -425,6 +463,8 @@ class PreparedKda:
         norm.copy_(attention.o_norm.weight)
         if self.fb_frag is not None:
             self.fb_frag.copy_(fb_fragments(self.weights[2]))
+        if self.fb_owned is not None:
+            self.fb_owned.copy_(fb_owned_fragments(self.weights[2]))
 
     def _operands(self, caches, projected, slots, out, accepted=None, deferred=()):
         """Kernel tensors in launch order: 13 before the scalars, then F_B (and the
@@ -478,6 +518,8 @@ class PreparedKda:
                 self.quant_keys.add(key)
             if getattr(self.kernels[key], "fbfrag", False) and self.fb_frag is None:
                 self.fb_frag = fb_fragments(self.weights[2])
+            if getattr(self.kernels[key], "fbowned", False) and self.fb_owned is None:
+                self.fb_owned = fb_owned_fragments(self.weights[2])
         return self
 
     def quantizes(self, rows, q):
@@ -510,6 +552,8 @@ class PreparedKda:
         tensors = self._operands(caches, projected, slots[:rows], out, accepted, extra)
         if getattr(self.kernels[key], "fbfrag", False):  # F_B (operand 13) reordered
             tensors = (*tensors[:13], self.fb_frag, *tensors[14:])
+        elif getattr(self.kernels[key], "fbowned", False):
+            tensors = (*tensors[:13], self.fb_owned, *tensors[14:])
         views = tuple(to_cute(t, 16) for t in tensors)
         if key in self.quant_keys:
             assert quant is not None, "this KDA core writes the MXFP8 output"
