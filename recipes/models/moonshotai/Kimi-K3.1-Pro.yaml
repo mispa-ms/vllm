@@ -1325,7 +1325,6 @@ presets:
       # accuracy runs.
       - "--dyn-enable-structural-tag"
     env: &k31_gb300_pd_env
-      VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_USE_DIRECT_DCP_A2A: "1"
       VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
       VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
@@ -1350,7 +1349,6 @@ presets:
       WITH_NVIDIA_PEERMEM: "0"
       DYN_TCP_REQUEST_TIMEOUT: "120"
       ETCD_LEASE_TTL: "600"
-      VLLM_RPC_TIMEOUT: "600000"
       # Long agentic prefills; VLLM_ENGINE_READY_TIMEOUT_S comes from the
       # recipe's Blackwell block.
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
@@ -1400,51 +1398,12 @@ presets:
           - "384"
           - "--compilation-config"
           - '{"cudagraph_capture_sizes":[6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96,102,108,114,120,126,132,138,144,150,156,162,168,174,180,186,192,198,204,210,216,222,228,234,240,246,252,258,264,270,276,282,288,294,300,306,312,318,324,330,336,342,348,354,360,366,372,378,384]}'
-        # Opt-in TP8 + DCP8 decode paths of the image (all off by default):
-        # specialized decode steps at 5 to 40 rows (T8T, T8M, S21 to S23), KDA
-        # and attention kernels (KDA8, TCS, E32, EXP8), one-pass decode prep
-        # (NP1) and fused draft layers (DRF, S31).
+        # The small-batch TP8 + DCP8 decode kernels of the latency_specialized
+        # backend (specialized decode steps, KDA and attention kernels, one-pass
+        # decode prep, fused draft layers).
         env:
           VLLM_ENABLE_GEMM_RS: "0"
-          K31_DRF_ATTN: "1"
-          K31_DRF_ACT: "1"
-          K31_S31MK: "1"
-          K31_S31FC: "1"
-          K31_S31DG: "1"
-          K31_S31AR: "1"
-          K31_DCPV8: "1"
-          K31_NP1: "1"
-          K31_NP1_MAX_REQS: "8"
-          K31_T8T: "1"
-          K31_T8T_POLL0: "1"
-          K31_T8T_VOTE: "1"
-          K31_T8T_SD15: "1"
-          K31_T8M: "1"
-          K31_E32: "1"
-          K31_TCS: "1"
-          K31_TCS45: "1"
-          K31_EXP8: "1"
-          K31_EXP8W: "1"
-          K31_KDA8: "1"
-          K31_KDA8_TABLE: "12:1-8;6:1"
-          K31_KDA8_LEAN: "12:1-8"
-          K31_S20J: "1"
-          K31_S20QAF: "1"
-          K31_S20OPU: "1"
-          K31_S21N8: "1"
-          K31_S21T8M: "1"
-          K31_S21T8T: "1"
-          K31_S21W40: "1"
-          K31_S21E32W: "16"
-          K31_S22T56: "1"
-          K31_S22DG: "1"
-          K31_S22SP: "1"
-          K31_S22LC: "1"
-          K31_S22IP: "1"
-          K31_S23KS: "1"
-          K31_S23G4: "1"
-          K31_S23DR: "1"
-          K31_S24FM: "1"
+          VLLM_KIMI_K3_LOW_LATENCY_DECODE: "1"
     # The builder renders one prefill and one decode worker; the labels give
     # the lane's worker counts (each worker is two trays). Decode capture sizes
     # are multiples of 1 + draft tokens per request.
@@ -1453,10 +1412,6 @@ presets:
         label: "44 (1P5D)"
         concurrency: 44
         description: "One prefill and five decode workers (48 GPUs), 5 draft tokens."
-        roles:
-          decode:
-            # The specialized decode table for 6-row requests (5 draft tokens).
-            env: { K31_S30K: "6" }
       c104:
         label: "104 (1P5D)"
         concurrency: 104
@@ -1486,12 +1441,12 @@ presets:
       **Serving config.**
       - **Prefill:** TP8 + DCP8 with `--enable-expert-parallel` and `--moe-backend deep_gemm_mega_moe`, `--max-num-seqs 32`, and `FULL_AND_PIECEWISE` CUDA graphs for 4 to 8192 tokens. `--kernel-config '{"sparse_indexer_topk_backend":"deep_select"}'` runs the sparse indexer's top-k on the DeepSelect kernels instead of the image's default chain. `VLLM_ENABLE_GEMM_RS=1` turns on the fused GEMM + reduce-scatter. `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` and `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT` set Dynamo's admission limits for the prefill engine to 1024 requests each. At 104 clients, `--long-prefill-token-threshold 4096 --long-prefill-token-threshold-adaptive` caps a long prompt's chunk next to other requests, so short follow-up turns do not queue behind it.
       - **Decode:** TP8 + DCP8 without expert parallelism, with `VLLM_ENABLE_GEMM_RS=0` and `--max-num-seqs 64`. `--additional-config '{"decode_backend":"latency_specialized"}'` runs pure decode steps on the fused low-latency path; the Low-latency decode toggle is not offered under PD, so the preset sets the flag in the decode args. `--use-replayssm` makes KDA verification replay the accepted prefix instead of keeping one recurrent state per draft token. The decode `--compilation-config` sets only the capture sizes (multiples of 1 + draft tokens per request, up to 64 requests) and replaces the PD strategy's `FULL_DECODE_ONLY`, so the CUDA graph mode is vLLM's default, as in the lane.
-      - **Opt-in decode paths:** the decode env turns on the image's opt-in TP8 + DCP8 decode paths, all off by default (`K31_*`): specialized decode steps at 5 to 40 rows, KDA and attention kernels, one-pass decode prep and fused draft layers. At 44 clients, `K31_S30K=6` selects the specialized decode table for 6-row requests (5 draft tokens). They exist only in the image the preset pins.
+      - **Low-latency decode kernels:** `VLLM_KIMI_K3_LOW_LATENCY_DECODE=1` on decode turns on the small-batch TP8 + DCP8 decode kernels of the `latency_specialized` backend: specialized decode steps, KDA and attention kernels, one-pass decode prep and fused draft layers. With 5 draft tokens (44 clients) they size their tables for 6 verify rows per request (`VLLM_KIMI_K3_VERIFY_ROWS` defaults to 6 there).
       - **Both roles:** FP8 MLA KV cache with an MXFP4 indexer key cache (`indexer_kv_dtype`) and BF16 indexer logits (`indexer_logits_dtype`; K3.1 defaults to FP32); FP32 KDA conv and recurrent state (`--mamba-cache-dtype float32 --mamba-ssm-cache-dtype float32`), as the K3.1 precision policy requires; the A2A DCP backend and the direct DCP all-to-all and gather paths (`VLLM_USE_DIRECT_DCP_*`); prefix caching with `--prefix-match-unit 1408`, the KV block of the draft's sliding-window group at TP8 + DCP8 (with any other unit, vLLM turns off partial prefix-cache hits for the whole hybrid KV cache); `--gpu-memory-utilization 0.95`, `--enable-cumem-allocator`, `--no-enable-flashinfer-autotune` and `--stream-interval 10`. Both roles pin `--cp-kv-cache-interleave-size 1`: left unset, NIXL P/D raises the DCP KV interleave after the specialized decode has read it.
       - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` (5 GQA layers, 2,048-token sliding window), with probabilistic drafting and block rejection: 5 draft tokens at 44 clients, 4 at 104.
       - **Collectives and kernels:** FlashInfer all-reduce stays on (`VLLM_ALLREDUCE_USE_FLASHINFER=1`); NCCL symmetric memory and the sharded sequence-parallel shared expert stay off (`VLLM_USE_NCCL_SYMM_MEM=0`, `VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=0`), and so do TOKENSPEED_MLA's FP16 partials (`TOKENSPEED_MLA_FP16_PARTIALS=0`). NCCL runs over the NVLink domain (`NCCL_MNNVL_ENABLE=1`, `NCCL_NVLS_ENABLE=1`, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=NVL`) without a network plugin (`NCCL_NET_PLUGIN=none`).
       - **KV transfer:** NIXL uses `UCX_MEMTYPE_REG_WHOLE=n` and `UCX_TCP_AF_PRIO=inet`. The Mooncake transfer engine uses `MC_SLICE_SIZE=1048576`, `MC_MAX_MR_SIZE=4294967296` and `MC_ENABLE_DEST_DEVICE_AFFINITY=1`, and `WITH_NVIDIA_PEERMEM=0` for hosts without the nvidia-peermem module. vLLM loads from the store with 4 receive threads (`VLLM_MOONCAKE_LOAD_RECV_THREADS=4`), and `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1` makes a store lookup lease only the keys that a hit loads.
-      - **Timeouts and housekeeping:** `VLLM_ENGINE_READY_TIMEOUT_S=3600` (from the recipe's Blackwell settings), `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800`, `VLLM_RPC_TIMEOUT=600000`, `DYN_TCP_REQUEST_TIMEOUT=120` and `ETCD_LEASE_TTL=600`. A store lookup may take up to 60 s (`lookup_timeout_s`; the connector's default is 1 s), and starts when the request arrives, with up to 16 lookups in flight (`lookup_prefetch_limit`) and results kept for 30 s (`lookup_prefetch_ttl_s`). `TILELANG_CLEANUP_TEMP_FILES=1` removes TileLang's temporary build files. Every worker loads the checkpoint with `--load-format fastsafetensors`, which changes load time only.
+      - **Timeouts and housekeeping:** `VLLM_ENGINE_READY_TIMEOUT_S=3600` (from the recipe's Blackwell settings), `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800`, `DYN_TCP_REQUEST_TIMEOUT=120` and `ETCD_LEASE_TTL=600`. A store lookup may take up to 60 s (`lookup_timeout_s`; the connector's default is 1 s), and starts when the request arrives, with up to 16 lookups in flight (`lookup_prefetch_limit`) and results kept for 30 s (`lookup_prefetch_ttl_s`). `TILELANG_CLEANUP_TEMP_FILES=1` removes TileLang's temporary build files. Every worker loads the checkpoint with `--load-format fastsafetensors`, which changes load time only.
       - **Worker start:** every worker starts with `VLLM_WORKER_MULTIPROC_METHOD=spawn`, and each tray's GPUs are pinned with `CUDA_VISIBLE_DEVICES`, as the rendered commands do; no `--numa-bind`.
 
       **Tool calling and reasoning** are on in this preset. Under Dynamo the builder renders `--dyn-tool-call-parser kimi_k3`, `--dyn-reasoning-parser kimi_k3` and vLLM's `--reasoning-parser kimi_k3`, and the preset adds `--dyn-enable-structural-tag`: the flags of the lane's accuracy runs.
@@ -1721,7 +1676,6 @@ presets:
     # The env of the TP8 + DCP8 PD preset (its direct DCP paths are inherited
     # from the lane and have no effect without DCP).
     env:
-      VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_USE_DIRECT_DCP_A2A: "1"
       VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
       VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
@@ -1744,7 +1698,6 @@ presets:
       WITH_NVIDIA_PEERMEM: "0"
       DYN_TCP_REQUEST_TIMEOUT: "120"
       ETCD_LEASE_TTL: "600"
-      VLLM_RPC_TIMEOUT: "600000"
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
       TILELANG_CLEANUP_TEMP_FILES: "1"
       VLLM_WORKER_MULTIPROC_METHOD: "spawn"
@@ -1809,7 +1762,7 @@ presets:
       - **Both roles:** `--max-num-seqs 32` per data-parallel rank and `--block-size 16384`: the image does not pick a power-of-two attention block size at TP1 by itself, so the lane pins the same size on both roles. `--kv-cache-memory-bytes` sizes the KV cache per rank explicitly (61926160384 bytes on prefill, 64475268096 on decode): the size vLLM reported it could use on this image, minus 3 GiB. Size it to your own image and memory budget; the explicit size replaces the KV sizing from `--gpu-memory-utilization 0.95`.
       - **Prefill:** `--max-num-batched-tokens 2048` with `--long-prefill-token-threshold 512 --long-prefill-token-threshold-adaptive`, so one long prompt does not fill a rank's step, and `FULL_AND_PIECEWISE` CUDA graphs for 4 to 2048 tokens. `VLLM_ENABLE_GEMM_RS=1` and Dynamo's admission limits (1024) as in the TP8 + DCP8 PD preset.
       - **Decode:** the low-latency decode backend (`--additional-config '{"decode_backend":"latency_specialized"}'`) with `--use-replayssm`, `--max-num-batched-tokens 160`, and CUDA graphs for 5 to 160 rows in steps of 5 (32 requests × (1 + 4 draft tokens)) in vLLM's default graph mode, which the decode `--compilation-config` keeps by replacing the PD strategy's `FULL_DECODE_ONLY`. `VLLM_ENABLE_GEMM_RS=0`.
-      - Everything else (precision, collectives, KV transfer, timeouts, tool-call and reasoning parsers, connector options) is as in the [TP8 + DCP8 PD preset](#preset-gb300_agentx_pd), except settings this lane does not use: the BF16 indexer logits, the prefill `--kernel-config`, the store lookup timeout and lookup prefetch, `--prefix-match-unit 1408` (this preset keeps 128) and the opt-in decode paths (`K31_*`). The lane's env also keeps the direct DCP paths (`VLLM_USE_DIRECT_DCP_*=1`), which have no effect without DCP. All workers start with `VLLM_WORKER_MULTIPROC_METHOD=spawn`, and each tray's GPUs are pinned with `CUDA_VISIBLE_DEVICES`, as the rendered commands do. The data-parallel RPC ports are the builder's placeholders; the lane used 13355 for prefill and 13345 for decode.
+      - Everything else (precision, collectives, KV transfer, timeouts, tool-call and reasoning parsers, connector options) is as in the [TP8 + DCP8 PD preset](#preset-gb300_agentx_pd), except settings this lane does not use: the BF16 indexer logits, the prefill `--kernel-config`, the store lookup timeout and lookup prefetch, `--prefix-match-unit 1408` (this preset keeps 128) and the TP8 low-latency decode kernels (`VLLM_KIMI_K3_LOW_LATENCY_DECODE`). The lane's env also keeps the direct DCP paths (`VLLM_USE_DIRECT_DCP_*=1`), which have no effect without DCP. All workers start with `VLLM_WORKER_MULTIPROC_METHOD=spawn`, and each tray's GPUs are pinned with `CUDA_VISIBLE_DEVICES`, as the rendered commands do. The data-parallel RPC ports are the builder's placeholders; the lane used 13355 for prefill and 13345 for decode.
 
       Start the services as for the [TP8 + DCP8 PD preset](#preset-gb300_agentx_pd), and the frontend with that preset's env but with one-second session affinity, as the lane runs it; the same benchmark-only settings are left out.
 
@@ -1912,11 +1865,6 @@ presets:
           DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT: "1024"
           VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: "1"
           VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS: "1"
-          # The draft's sliding-window group: store and hit only the window
-          # tail the draft reads, with per-block hits on that window.
-          VLLM_DFLASH_SWA_TAIL_STORE: "1"
-          VLLM_DFLASH_SWA_TAIL_HITS: "1"
-          VLLM_SWA_FINE_GRAINED_HITS: "1"
           # Indexer logits budget per call, so a long prompt runs in fewer
           # indexer chunks.
           VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "2048"
@@ -1944,9 +1892,6 @@ presets:
           VLLM_ENABLE_GEMM_RS: "0"
           VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: "1"
           VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS: "1"
-          VLLM_DFLASH_SWA_TAIL_STORE: "1"
-          VLLM_DFLASH_SWA_TAIL_HITS: "1"
-          VLLM_SWA_FINE_GRAINED_HITS: "1"
     points:
       c960:
         label: "960 (1P1D)"
@@ -1964,7 +1909,7 @@ presets:
       - **Mooncake store tail pruning** on both roles (`VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL=1`, `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1`), as in the [hybrid preset](#preset-gb300_agentx_pd_hybrid).
       - **Indexer.** BF16 indexer logits on both roles and the DeepSelect top-k on prefill, as in the [TP8 + DCP8 PD preset](#preset-gb300_agentx_pd). On prefill, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=2048` raises the indexer's logits budget per call from 512 MB, so a long prompt runs in fewer indexer chunks.
       - **Spec decoding.** The K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` (5 GQA layers, 2,048-token sliding window) with 5 tokens, probabilistic drafting and block rejection. Decode takes `--max-num-batched-tokens 192` and CUDA graphs for 6 to 192 rows in steps of 6 (32 requests × (1 + 5 draft tokens)).
-      - **Prefix caching for the draft's sliding window.** `--prefix-match-unit 512` on both roles, with `VLLM_SWA_FINE_GRAINED_HITS=1`: without it, the draft's sliding-window group makes the whole hybrid KV cache fall back to block-aligned prefix hits. `VLLM_DFLASH_SWA_TAIL_STORE=1` and `VLLM_DFLASH_SWA_TAIL_HITS=1` store, look up and load only the tail of that window the draft reads. These three variables exist only in the image the preset pins.
+      - **Prefix caching for the draft's sliding window.** `--prefix-match-unit 512` on both roles. vLLM keeps only the tail of the draft's sliding window that the draft reads and takes sub-block prefix-cache hits on that KV group, so the group does not make the whole hybrid KV cache fall back to block-aligned prefix hits.
       - **Expert-parallel load balancing (EPLB)** on both roles, with the settings of the [hybrid preset](#preset-gb300_agentx_pd_hybrid): `--enable-eplb` re-places the routed experts every 3000 steps from a 1000-step load window, over symmetric memory and without redundant experts.
       - **Mooncake master.** The lane starts it with `--eviction_high_watermark_ratio=0.98 --eviction_ratio=0.05`: eviction starts when the store is 98% full and removes 5% of it per round, so more of the conversations' KV stays in the store.
 
@@ -2036,7 +1981,6 @@ presets:
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[7,8,14,16,28,32,56,64,128,256,512,1024,2048]}'
     env:
-      VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_USE_DIRECT_DCP_A2A: "1"
       VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
       VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
@@ -2061,28 +2005,12 @@ presets:
       MC_MAX_MR_SIZE: "4294967296"
       MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
       WITH_NVIDIA_PEERMEM: "0"
-      VLLM_RPC_TIMEOUT: "600000"
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
       TILELANG_CLEANUP_TEMP_FILES: "1"
-      # Opt-in concurrency-1 decode paths of the image (all off by default):
-      # the MoE tail through a published mailbox (PUB8), one-pass decode prep
-      # (NP1), fused draft layers (DRF, S31), and KDA and attention kernels
-      # for 8-row steps.
-      K31_PUB8: "1"
-      K31_PUB8_JOIN: "1"
-      K31_PUB8_DPUSH: "1"
-      K31_PUB8_AHEAD: "16"
-      K31_NP1: "1"
-      K31_S31MK: "1"
-      K31_S31FC: "1"
-      K31_S31DG: "1"
-      K31_KDA8: "1"
-      K31_S24FM: "1"
-      K31_S24FL_HEADS: "12,6"
-      K31_S22SP: "1"
-      K31_DRF_ATTN: "1"
-      K31_DRF_ACT: "1"
-      K31_DRF_NORM: "1"
+      # The small-batch TP16 decode kernels of the latency_specialized backend
+      # (MoE tail through a published mailbox, one-pass decode prep, fused
+      # draft layers, KDA and attention kernels for 8-row steps).
+      VLLM_KIMI_K3_LOW_LATENCY_DECODE: "1"
     # The draft revision and length, and the lane's options on the store
     # connector.
     json_args:
@@ -2099,7 +2027,7 @@ presets:
       **Serving config.**
       - **TP16 + DCP16.** DCP16 shards the MLA latent and indexer-key caches across the whole TP group, with the A2A DCP backend, `--cp-kv-cache-interleave-size 1` and the direct DCP paths (`VLLM_USE_DIRECT_DCP_*`). FP8 MLA KV cache with an MXFP4 indexer key cache; FP32 KDA conv and recurrent state.
       - **Low-latency decode** (the Low-latency decode feature, on in this preset) runs pure decode steps on the fused path, with `--use-replayssm`. A decode step is 8 rows (1 + 7 draft tokens); `FULL_AND_PIECEWISE` CUDA graphs cover 7 to 2048 tokens.
-      - **Opt-in decode paths:** the env turns on the image's opt-in concurrency-1 decode paths, all off by default (`K31_*`): the MoE tail through a published mailbox, one-pass decode prep, fused draft layers, and KDA and attention kernels for 8-row steps. They exist only in the image the preset pins.
+      - **Low-latency decode kernels:** `VLLM_KIMI_K3_LOW_LATENCY_DECODE=1` turns on the small-batch TP16 decode kernels of the `latency_specialized` backend: the MoE tail through a published mailbox, one-pass decode prep, fused draft layers, and KDA and attention kernels for 8-row steps.
       - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` with 7 tokens, probabilistic drafting and block rejection. `--prefix-match-unit 768` is the KV block of the draft's sliding-window group at TP16 + DCP16 (with any other unit, vLLM turns off partial prefix-cache hits for the whole hybrid KV cache).
       - `--max-num-seqs 1`, `--gpu-memory-utilization 0.90`, and `--max-num-batched-tokens 16384` with `--long-prefill-token-threshold 4096`: a lone prompt prefills in chunks of up to 16384 tokens, and next to other requests each prompt's chunk stops at 4096 tokens.
       - The env follows the [TP8 + DCP8 PD preset](#preset-gb300_agentx_pd) (collectives, kernels, Mooncake transfer settings, timeouts) with `VLLM_ENABLE_GEMM_RS=0` and `VLLM_SSM_CONV_STATE_LAYOUT=DS`. It also keeps the lane's `UCX_*` settings, which have no effect without NIXL.
