@@ -5613,27 +5613,35 @@ def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize(
+    "connector_cls, kv_role, match",
+    [
+        (NixlConnector, "kv_consumer", "NixlPullConnector.*only for kv_producer"),
+        (NixlConnector, "kv_both", "NixlPullConnector.*only for kv_producer"),
+        (NixlPushConnector, "kv_consumer", None),
+        (NixlPushConnector, "kv_both", "only for kv_producer and kv_consumer"),
+    ],
+)
 @pytest.mark.parametrize("connector_role", list(KVConnectorRole))
-@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_receiving_roles(
-    default_vllm_config, dist_init, connector_cls, connector_role, kv_role
+def test_pp_receiving_roles_need_push(
+    default_vllm_config, dist_init, connector_cls, kv_role, match, connector_role
 ):
-    """Reject decode PP before stages can report TP-only read completions."""
+    """Decode PP needs push, where each stage takes its KV from the producer
+    stage of the same rank; pull stages would report TP-only reads."""
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role=kv_role, block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
+    kv_cache_config = make_kv_cache_config(block_size=block_size)
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*kv_producer"):
-        connector_cls(
-            config,
-            connector_role,
-            make_kv_cache_config(block_size=block_size),
-        )
+    if match is None:
+        connector_cls(config, connector_role, kv_cache_config)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, connector_role, kv_cache_config)
 
 
 def _mamba_group(block_size: int):

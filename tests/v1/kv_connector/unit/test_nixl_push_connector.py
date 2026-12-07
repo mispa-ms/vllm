@@ -1815,6 +1815,59 @@ class TestPushPipelineParallel:
         assert request_id in w._recving_transfers
         assert request_id not in w.consumer_notification_counts_by_req
 
+    def test_paired_stage_completion_needs_one_notif(self):
+        """With equal PP sizes only the paired producer stage writes into a
+        decode stage, so one notif completes the recv."""
+        w = _StubWriterWorker.fresh()
+        w.pp_size = 2
+        request_id = "req-pp-paired"
+        w._recving_metadata[request_id] = MagicMock(pp_size=2)
+
+        w._pending_completion_notifs.put(f"{request_id}:1".encode())
+        w._get_new_notifs()
+        assert request_id in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+
+    @pytest.mark.parametrize(
+        ("local_pp", "local_rank", "remote_pp", "ranks", "acts_as"),
+        [
+            (1, 0, 1, [0], 1),
+            # A PP=1 decode registers with every producer stage.
+            (1, 0, 2, [0, 1], 2),
+            # A producer stage pushes into the whole PP=1 decode.
+            (2, 1, 1, [0], 1),
+            # Equal PP sizes: only the stage of the same rank, as a PP=1 peer.
+            (2, 1, 2, [1], 1),
+        ],
+    )
+    def test_handshake_pairs_stages_of_equal_pp(
+        self, local_pp, local_rank, remote_pp, ranks, acts_as
+    ):
+        w = _StubWriterWorker.fresh()
+        w.pp_size, w.pp_rank = local_pp, local_rank
+        remote_ranks, pp_size = w._remote_pp_stages(remote_pp)
+        assert (list(remote_ranks), pp_size) == (ranks, acts_as)
+
+    def test_pp_decode_refuses_prefill_of_other_pp(self):
+        """A PP decode stage holds a layer slice, so it only takes KV from a
+        producer split into the same stages."""
+        w = _StubWriterWorker.fresh()
+        w.pp_size = 2
+        w._send_registration_to_p("req-pp-mismatch", {"remote_pp_size": 1})
+        assert w._failed_recv_reqs.get_nowait() == "req-pp-mismatch"
+
+    def test_pp_prefill_refuses_decode_of_other_pp(self):
+        w = _StubWriterWorker.fresh()
+        w.pp_size = 2
+        registration = {
+            "decode_engine_id": "d-engine",
+            "local_block_ids": [[1]],
+            "request_id": "req",
+            "decode_pp_size": 4,
+        }
+        with pytest.raises(NotImplementedError, match="same PP size"):
+            w._start_push_kv("req", ([1],), registration)
+
     def test_req_meta_reads_pp_size_from_kv_transfer_params(self):
         """D learns the producer's pp_size from kv_transfer_params (forwarded
         by the proxy) and defaults to 1 when absent."""

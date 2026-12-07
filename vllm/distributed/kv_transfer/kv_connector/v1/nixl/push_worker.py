@@ -419,6 +419,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         completes (at which point `_ensure_handshake` returns `None` and we
         send directly)."""
         remote_pp_size = reg_data.get("remote_pp_size", 1)
+        if self.pp_size > 1 and remote_pp_size != self.pp_size:
+            # Stages pair one to one only with the same PP size on both sides.
+            self._log_failure(
+                failure_type="push_reg_pp_mismatch",
+                req_id=req_id,
+                msg=f"Decode PP {self.pp_size} needs prefill PP {self.pp_size}, "
+                f"got {remote_pp_size}.",
+            )
+            self._failed_recv_reqs.put(req_id)
+            return
         fut = self._ensure_handshake(
             reg_data["remote_engine_id"],
             reg_data["remote_host"],
@@ -606,6 +616,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         decode_engine_id = registration_data["decode_engine_id"]
         remote_block_ids = registration_data["local_block_ids"]
         decode_request_id = registration_data["request_id"]
+        decode_pp_size = registration_data.get("decode_pp_size", 1)
+        if decode_pp_size not in (1, self.pp_size):
+            raise NotImplementedError(
+                f"Prefill PP {self.pp_size} cannot push to decode PP {decode_pp_size}; "
+                "a pipeline-parallel decode needs the same PP size."
+            )
 
         # Runs on the background executor; defer the WRITE until it's ready.
         fut = self._ensure_handshake(
@@ -613,6 +629,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             registration_data["decode_host"],
             registration_data["decode_port"],
             registration_data["decode_tp_size"],
+            pp_size=decode_pp_size,
         )
         if fut is not None:
 
@@ -918,8 +935,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # Consumer waits for one notif per producer rank writing
             # here: pp_size stages * producers-per-consumer (>1 when
             # producer TP > consumer TP; tp_size is the producer TP).
+            # With equal PP sizes only the paired stage writes here.
             producers_per_consumer = max(1, int(tp_size) // self.world_size)
-            expected_notifs = meta.pp_size * producers_per_consumer
+            num_stages = 1 if meta.pp_size == self.pp_size else meta.pp_size
+            expected_notifs = num_stages * producers_per_consumer
             self.consumer_notification_counts_by_req[req_id] += 1
             if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
                 continue

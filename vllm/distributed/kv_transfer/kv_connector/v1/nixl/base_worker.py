@@ -85,6 +85,7 @@ from vllm.distributed.nixl_utils import (
 )
 from vllm.distributed.parallel_state import (
     get_pcp_group,
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -1088,9 +1089,12 @@ class NixlBaseConnectorWorker:
         self._dram_src_handles_by_block_size: dict[int, int | None] = {}
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
-        # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # into the PP=1 remote's regions that hold its layers, or into the
+        # remote stage of the same rank when both sides run the same PP size;
+        # a PP=1 puller reads each stage's regions into the local ones holding
+        # its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        self.pp_rank = get_pp_group().rank_in_group if self.pp_size > 1 else 0
         if self.pp_size > 1:
             if (
                 self._is_hma_required
@@ -1393,6 +1397,7 @@ class NixlBaseConnectorWorker:
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )
+        remote_pp_ranks, remote_pp_size = self._remote_pp_stages(remote_pp_size)
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -1403,7 +1408,7 @@ class NixlBaseConnectorWorker:
 
         with zmq_ctx(zmq.REQ, path) as sock:
             for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
+                remote_pp_ranks, p_remote_ranks
             ):
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
@@ -1518,6 +1523,16 @@ class NixlBaseConnectorWorker:
 
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
+
+    def _remote_pp_stages(self, remote_pp_size: int) -> tuple[Sequence[int], int]:
+        """The remote PP ranks to handshake with, and the PP size they act as.
+
+        Equal PP sizes pair stage to stage: the remote stage of this rank holds
+        the same layers and acts as a PP=1 peer.
+        """
+        if remote_pp_size == self.pp_size > 1:
+            return [self.pp_rank], 1
+        return range(remote_pp_size), remote_pp_size
 
     def _add_notif_only_remote_agent(
         self, metadata: NixlAgentMetadata, remote_tp_size: int, remote_dcp_size: int = 1

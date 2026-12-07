@@ -268,9 +268,14 @@ Invariants enforced when pairing:
   (`NixlAgentMetadata.layer_group_ids`), so this is caught even when the
   layer's region is shared by several groups.
 
-Decode-side PP is unsupported because completions are counted per
-consumer TP rank. Both connectors therefore require `kv_role="kv_producer"`
-under PP and reject bidirectional transfer, which would make P a receiver.
+A PP decoder is supported in push mode when P runs the same PP size and
+splits the layers alike: each stage handshakes only with the peer stage of the
+same rank, which then pairs like a `PP=1` peer holding the same layers, and a
+D stage counts one completion per producer TP rank writing to it. A mismatched
+split is refused at the handshake, since some stage then misses a layer. Pull
+counts completions per consumer TP rank, so it requires `kv_role="kv_producer"`
+under PP; both connectors reject bidirectional transfer, which would make P a
+receiver.
 Mamba/SSM hybrids are supported under PP in push mode only. DCP in push
 mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
