@@ -428,7 +428,8 @@ class StagingSlots:
 class DcpGather:
     """Decode-side state and steps of the gather path of one NIXL worker.
 
-    The worker creates it only when `dcp_gather` is set.
+    The worker creates it when `dcp_gather` is set and, with `dcp_gather`
+    unset, for a hybrid (Mamba) DCP decoder that pulls.
     """
 
     def __init__(self, worker: NixlBaseConnectorWorker, config: DcpGatherConfig):
@@ -441,7 +442,9 @@ class DcpGather:
         self._gather_peers: dict[int, dict[str, Any]] = {}
         # Their agent names: only their notifications are gather notifications.
         self._peer_agents: frozenset[str] = frozenset()
-        # Staging and pack buffers, reserved when the KV caches are registered.
+        # Staging and pack buffers: reserved when the KV caches are registered
+        # with `dcp_gather` set, else when the first prefill that takes the
+        # gather path pairs (`setup_remote`).
         self._reserved_staging: torch.Tensor | None = None
         self._reserved_pack: torch.Tensor | None = None
         self._gather_peer_dst: dict[int, int] = {}
@@ -489,12 +492,16 @@ class DcpGather:
         return engine_id in self._gather_engines
 
     def setup_local(self) -> None:
-        """Reserve the gather buffers, then load the DCP group's agents.
+        """Load the DCP group's agents once the KV caches are registered.
 
-        Runs once the KV caches are registered, so that a lack of memory for
-        the buffers shows at startup rather than at the first pull.
+        With `dcp_gather` set, first reserve the gather buffers, so that a lack
+        of memory for them shows at startup rather than at the first pull.
+        Unset, the first prefill that takes the gather path reserves them
+        (`setup_remote`): a decoder whose prefills all pair through the
+        regular path (e.g. DCP prefills) never holds them.
         """
-        self._reserve_buffers()
+        if self._gather_config.enabled:
+            self._reserve_buffers()
         self.exchange_peers()
 
     def _staged_local_regions(self) -> list[int]:
@@ -791,6 +798,8 @@ class DcpGather:
 
         with self._gather_lock:
             if self._gather_staging is None:
+                if self._reserved_staging is None:
+                    self._reserve_buffers()
                 staging = self._carve(self._reserved_staging, staging_offset)
                 base = staging.data_ptr()
                 descs = self.worker.nixl_wrapper.get_reg_descs(

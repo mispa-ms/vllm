@@ -409,3 +409,17 @@ def test_pairs_with_a_tp1_prefill_of_dcp_blocks():
 def test_pairs_with_rejects_an_unsupported_prefill(kwargs, reason):
     with pytest.raises(NotImplementedError, match=reason):
         _pairing(**kwargs)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled, reserved", [(True, 1), (None, 0)])
+def test_registration_reserves_buffers_only_when_set(monkeypatch, enabled, reserved):
+    """With `dcp_gather` set the buffers are reserved at KV registration; unset,
+    a decoder that never pairs through the gather path holds none."""
+    calls: list[str] = []
+    monkeypatch.setattr(DcpGather, "_reserve_buffers", lambda self: calls.append("r"))
+    monkeypatch.setattr(DcpGather, "exchange_peers", lambda self: calls.append("x"))
+    config = DcpGatherConfig(enabled=enabled)
+    gather = DcpGather(_FakeWorker(), config)  # type: ignore[arg-type]
+    gather.setup_local()
+    assert calls.count("r") == reserved and calls[-1] == "x"
