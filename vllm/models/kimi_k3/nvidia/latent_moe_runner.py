@@ -396,10 +396,13 @@ class LatentMoERunner(MoERunner):
                 # (all_reduce(hidden_states) + residual) into the hidden_states
                 # buffer and the normalized result into norm_out. The kernel
                 # needs a residual even with none to add: a read-only zero
-                # buffer shared by all layers (not one per layer).
+                # buffer shared by all layers (not one per layer). Its key has
+                # no TP size, so check it covers this batch.
+                zero_residual = _zero_residual(hidden_states, max_token_num)
+                assert zero_residual.shape == hidden_states.shape
                 flashinfer_trtllm_fused_allreduce_norm(
                     allreduce_in=hidden_states,
-                    residual=_zero_residual(hidden_states, max_token_num),
+                    residual=zero_residual,
                     rms_gamma=norm.weight,
                     rms_eps=norm.variance_epsilon,
                     world_size=self.moe_config.tp_size,
