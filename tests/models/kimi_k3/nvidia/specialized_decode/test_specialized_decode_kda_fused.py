@@ -368,16 +368,17 @@ SPLIT_CASES = [
 ]
 
 
-@pytest.mark.parametrize("wf", [False, True])
+@pytest.mark.parametrize("split", ["ws", "wf", "persistent"])
 @pytest.mark.parametrize("conv_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("heads,requests,q", SPLIT_CASES)
 @torch.inference_mode()
-def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, wf, monkeypatch):
-    """VLLM_KIMI_K3_KDA_SPLIT_WS: the split prep + scan kernels (`wf`: KdaSplitWF,
-    an item's prep and scan in one CTA) against KdaFusedWS on a deferred step with 0
-    to q pending tokens per request and a padded row, eager and from a CUDA graph:
-    every output, cache and record is bitwise equal."""
-    monkeypatch.setattr(prepared, "KDA_SPLIT_WF", wf)
+def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, split, monkeypatch):
+    """VLLM_KIMI_K3_KDA_SPLIT_WS: the split prep + scan kernels (KdaSplitWS; wf:
+    KdaSplitWF, an item's prep and scan in one CTA; persistent: the DEP build's
+    KdaSplitPS) against KdaFusedWS on a deferred step with 0 to q pending tokens per
+    request and a padded row, eager and from a CUDA graph: every output, cache and
+    record is bitwise equal."""
+    monkeypatch.setattr(prepared, "KDA_SPLIT_WF", split == "wf")
     monkeypatch.setattr(prepared, "FUSED_ITEMS", 0)
     monkeypatch.setattr(prepared, "FUSED_WS_ITEMS", 0)
     seed = heads + requests + q
@@ -407,7 +408,9 @@ def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, wf, monkeypat
         layer = _layer(
             heads, seed, SimpleNamespace(correction=recs[0], key_gate=recs[1]), caches
         )
-        kda = PreparedKda(layer, {(requests, q): (_pitch(heads), 0)}, True)
+        policies = {(requests, q): (_pitch(heads), 0)}
+        persistent = split == "persistent" and prepared.KDA_SPLIT
+        kda = PreparedKda(layer, policies, True, persistent)
         kda.prepare_caches(caches)
         assert hasattr(kda.kernels[requests, q], "workspace") == prepared.KDA_SPLIT
         out = torch.zeros(requests * q, dim, device=DEVICE, dtype=torch.bfloat16)
