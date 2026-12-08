@@ -154,8 +154,9 @@ def split_workspace(device, items, nbytes):
 # record slot read once and the convolution windows split over the output owners);
 # KDA_SPLIT_B_LEAN (heads -> request counts) adds the lean prologue (same bits) to
 # KdaSplitB. TP8 (12 heads per rank) one to eight requests and TP16 (6) one request:
-# measured faster in A/B (layer chain microbenchmark: in_proj -> core -> o_proj).
-KDA_SPLIT_B_TABLE = "12:1-8;6:1"
+# measured faster in A/B (layer chain microbenchmark: in_proj -> core -> o_proj). TP16
+# two to four requests are listed so that KdaSplitOwned below covers them.
+KDA_SPLIT_B_TABLE = "12:1-8;6:1-4"
 KDA_SPLIT_B_LEAN = "12:1-8"
 # KDA_SPLIT_OWNED (heads -> request counts, as KDA_SPLIT_B_TABLE): those KdaSplitB steps
 # of eight-CTA clusters, eight lanes per state row and q = 6 or 8 run KdaSplitOwned
@@ -164,9 +165,11 @@ KDA_SPLIT_B_LEAN = "12:1-8"
 # conv, 4 replayed; us per layer exposed after the input projection, KdaSplitB /
 # KdaSplitOwned, two runs): TP8 q6 R1 4.26-4.74 / 3.36, R2 5.98 / 3.46-3.49, R3 6.05 /
 # 6.50; TP8 q8 R1 5.73-5.76 / 3.59-3.65, R2 7.33 / 3.78-3.79, R3 7.49 / 7.01; TP16 R1
-# q6 3.81 / 2.94, q8 4.54 / 3.20. The default covers the faster steps; set it to "" to
-# keep KdaSplitB everywhere.
-KDA_SPLIT_OWNED = "12:1-2;6:1"
+# q6 3.81 / 2.94, q8 4.54 / 3.20. TP16 q8 (KdaSplit / KdaSplitB / KdaSplitOwned, every
+# output bitwise equal to KdaSplit): R1 4.51 / 4.54 / 3.23, R2 7.36 / 5.38 / 3.55, R3
+# 8.93 / 7.68 / 3.65, R4 9.14 / 7.68 / 3.71. The default covers the faster steps; set it
+# to "" to keep KdaSplitB everywhere.
+KDA_SPLIT_OWNED = "12:1-2;6:1-4"
 
 
 def owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias):

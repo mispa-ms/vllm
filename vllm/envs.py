@@ -1822,8 +1822,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instances that serve one request: turn on the measured low-latency entries
     # of the specialized decode step (DSA attention chain: the tensor-core sparse
     # decode, the DCP8 value spread, top-k digits and local split, the scorer
-    # prefetch and tile schedule, 40-row query tiles; KdaSplitB, four-CTA KDA
-    # clusters and merged KDA flushes; the o_proj options; MoE front/experts/tail,
+    # prefetch and tile schedule, 40-row query tiles; KdaSplitB and its
+    # token-owned variant (same bits), four-CTA KDA clusters and merged KDA
+    # flushes; the o_proj options; MoE front/experts/tail,
     # the TP16 published MoE tails; next-layer prefetch; the TP8 x DCP8
     # target-logits HeadGather), the drafter's fused linears, all-reduce + RMSNorm
     # and (TP16) one-launch Markov draft steps, the one-launch next-step
