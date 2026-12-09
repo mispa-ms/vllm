@@ -3,7 +3,6 @@
 """The specialized decode executor over the stock Kimi K3 backbone: one routing
 decision per step, then every layer's prepared providers in one loop."""
 
-import os
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -109,6 +108,48 @@ def caches_of(attention):
     return [cache] if isinstance(cache, torch.Tensor) else list(cache)
 
 
+def nvfp4_routed(decoders) -> bool:
+    """Whether the MoE layers among `decoders` hold NVFP4 routed experts: E4M3
+    block scales, where MXFP4 carries UE8M0 ones. The prepared steps' routed
+    engine is MXFP4-only, so an NVFP4 checkpoint takes no prepared steps and
+    decodes through the wide steps (the stock routed experts) alone."""
+    for d in decoders:
+        if getattr(d, "is_moe_layer", False):
+            scale = getattr(d.mlp.experts.routed_experts, "w13_weight_scale", None)
+            return scale is not None and scale.dtype == torch.float8_e4m3fn
+    return False
+
+
+# Linears whose weights the specialized decode reads itself, not through the stock
+# layer: the attention input projections, the MoE router and latent projections.
+DIRECT_LINEARS = frozenset(
+    {
+        "fused_qkv_a_proj",
+        "g_proj",
+        "wkv_index",
+        "in_proj_qkvgfab",
+        "fused_qkv_a_g_proj",
+        "gate",
+        "routed_expert_down_proj",
+        "routed_expert_up_proj",
+    }
+)
+
+
+def fp8_direct_linears(decoders) -> list[str]:
+    """The linears among `decoders` that the specialized decode reads itself but
+    that hold FP8 weights (an NVFP4 checkpoint's MXFP8 dense layers): its kernels
+    take BF16 weights."""
+    return [
+        f"layers.{d.layer_idx}.{name}"
+        for d in decoders
+        for name, module in d.named_modules()
+        if name.rsplit(".", 1)[-1] in DIRECT_LINEARS
+        and getattr(getattr(module, "weight", None), "dtype", None)
+        == torch.float8_e4m3fn
+    ]
+
+
 class SpecializedDecode:
     """Built once the weights are loaded; owns every prepared provider, the
     mailboxes and the decode buffers. Reads the backbone, never modifies it (but
@@ -142,9 +183,20 @@ class SpecializedDecode:
         # Steps up to the model's specialized-vs-stock crossover (wider: stock).
         cap = step_cap(config.dsa, config.dcp > 1, get_tp_group().world_size, present)
         cap = min(cap, limit)
-        # K31_NVFP4_WIDE=1 (opt-in, NVFP4 checkpoints): no prepared steps, since
-        # their routed engine is MXFP4-only.
-        if os.environ.get("K31_NVFP4_WIDE") == "1":
+        # NVFP4 checkpoints: no prepared steps, since their routed engine is
+        # MXFP4-only (the wide steps serve them).
+        stage = backbone.layers[backbone.start_layer : backbone.end_layer]
+        self.nvfp4 = nvfp4_routed(stage)
+        if self.nvfp4:
+            fp8 = fp8_direct_linears(stage)
+            if fp8:
+                raise ValueError(
+                    f"NVFP4 checkpoint: the specialized decode reads {len(fp8)} "
+                    f"linears as BF16 weights, but they hold FP8 ones (e.g. "
+                    f"{', '.join(fp8[:3])}). Load the MXFP8 linears as BF16, e.g. "
+                    '--kernel-config \'{"linear_backend_per_quant": '
+                    '{"mxfp8": "emulation"}}\' (dequantized once at load).'
+                )
             cap = 0
         # The decode loop runs only while a CUDA graph is captured (`plan`), so only
         # the captured sizes are prepared; BATCHES when none are known.
@@ -332,8 +384,8 @@ class SpecializedDecode:
                 pack_dsa_projection(d.self_attn)
         self.packed = packed
         prefetch = self.prefetch = PrefetchController(self, layers, packed)
-        nvwide = os.environ.get("K31_NVFP4_WIDE") == "1"
-        # K31_NVFP4_WIDE: no prepared steps; the prepared MoE scratch is unused.
+        nvwide = self.nvfp4
+        # NVFP4 checkpoints: no prepared steps; the prepared MoE scratch is unused.
         state = self.moe_state = MoEScratch(tp, device, batches or (1,))
         mailbox, tail_box, moe_layers = (
             OprojMailbox(*owner),
@@ -354,7 +406,7 @@ class SpecializedDecode:
             boxes = (mailbox, small_batch, twoshot)
             kind = attention_kind(layer.self_attn)
             if not nvwide or (*batches, *self.wide_batches(kind)):
-                # K31_NVFP4_WIDE: kinds with no specialized rows run stock.
+                # NVFP4 checkpoints: kinds with no specialized rows run stock.
                 self.attention[index] = Attention(layer, self, prefetch, *boxes)
             if not layer.is_moe_layer:
                 reduce = all_reduce if module.down_proj.reduce_results else None
@@ -431,7 +483,7 @@ class SpecializedDecode:
                     layer.mlp
                 )
             if layer.layer_idx not in self.attention:
-                continue  # K31_NVFP4_WIDE: this attention kind runs stock
+                continue  # NVFP4 checkpoints: this attention kind runs stock
             core = self.attention[layer.layer_idx].core
             # KDA keeps derived copies; MLA reads the backbone's tensors
             if isinstance(core, PreparedKda):

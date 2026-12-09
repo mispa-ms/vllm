@@ -403,7 +403,7 @@ class WideMoE:
             defers = routed.moe_config.should_defer_moe_finalize(b)
             names[b] = engine(b, defers or not monolithic)
             if experts is None and names[b] == "spec":
-                # No spec routed engine (K31_NVFP4_WIDE): the stock layer serves b.
+                # No spec routed engine (NVFP4 checkpoint): the stock layer serves b.
                 del names[b]
                 continue
             if names[b] == "spec" and self.shared.get(b) == "beside":
@@ -413,7 +413,7 @@ class WideMoE:
             from vllm.logger import init_logger
 
             init_logger(__name__).info_once(
-                "K31_NVFP4_WIDE: wide trtllm MoE plans for %s (monolithic %s); "
+                "NVFP4 checkpoint: wide trtllm MoE plans for %s (monolithic %s); "
                 "other rows stock",
                 tuple(sorted(names)),
                 monolithic,
