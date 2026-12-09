@@ -171,6 +171,26 @@ class KVTransferConfig:
     def get_from_extra_config(self, key, default) -> Any:
         return self.kv_connector_extra_config.get(key, default)
 
+    @property
+    def uses_nixl_push(self) -> bool:
+        """Whether NixlConnector, directly or in MultiConnector, transfers in
+        push mode (`transfer_mode: push`)."""
+        if self.kv_connector == "MultiConnector":
+            configs = self.kv_connector_extra_config.get("connectors", [])
+        else:
+            configs = [
+                {
+                    "kv_connector": self.kv_connector,
+                    "kv_connector_extra_config": self.kv_connector_extra_config,
+                }
+            ]
+        return any(
+            config.get("kv_connector") == "NixlConnector"
+            and config.get("kv_connector_extra_config", {}).get("transfer_mode")
+            == "push"
+            for config in configs
+        )
+
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool
         (custom_mem_pool), directly or in MultiConnector."""

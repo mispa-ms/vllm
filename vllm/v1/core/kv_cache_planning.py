@@ -286,6 +286,29 @@ def _is_windowed_draft(layer_configs: Iterable[KVCacheLayerConfig]) -> bool:
     )
 
 
+def _split_windowed_draft(vllm_config: VllmConfig) -> bool:
+    """Whether a draft's sliding-window layers take one group each in the
+    block-outermost layout, instead of sharing the groups the pattern gives.
+
+    Under pipeline parallelism the last stage holds the whole draft but only
+    its share of the target's layers, so a multi-layer draft group would set
+    a block several draft pages wide for every stage. Without pipeline stages
+    the target's groups hold all their layers, so the draft group widens the
+    block much less, while every extra group costs KV capacity: each group
+    holds its own blocks for the tokens it caches.
+
+    A pipeline-parallel prefill sends its KV in NIXL push mode (pull refuses
+    pipeline stages with packed caches) to a decode instance without stages,
+    and push refuses a layer that is in different cache groups on the two
+    ends. Push mode therefore splits on every instance, so both ends group
+    the draft's layers the same way.
+    """
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        return True
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return kv_transfer_config is not None and kv_transfer_config.uses_nixl_push
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -774,7 +797,8 @@ def _get_packed_kv_cache_groups(
     repeats (picked by `_approximate_gcd` to minimize padding), so all
     groups pack into the same per-block layout. Mamba buckets are additionally
     split to fit the block the attention buckets already need, and a draft's
-    sliding-window layers take one group each.
+    sliding-window layers take one group each where `_split_windowed_draft`
+    says so.
     Returns None when the layout is not block-outermost or all layers already
     share one page size.
     """
@@ -795,6 +819,10 @@ def _get_packed_kv_cache_groups(
         balanced = len(set(map(len, page_size_layers.values()))) == 1
         windowed_draft = _is_windowed_draft(bucket.values())
         bucketed.append((bucket_group, page_size_layers, balanced, windowed_draft))
+    if any(windowed for *_, windowed in bucketed) and not _split_windowed_draft(
+        vllm_config
+    ):
+        bucketed = [(*bucket[:3], False) for bucket in bucketed]
 
     def repeats_in(page_size_layers: dict[int, list[str]]) -> int:
         """Repeats of the layer pattern, for a balanced bucket."""
@@ -828,7 +856,8 @@ def _get_packed_kv_cache_groups(
         page_size_layers: dict[int, list[str]], balanced: bool, windowed_draft: bool
     ) -> int:
         # A draft's window layers take one group each, whatever their page size
-        # (so also across TP sizes): grouped, they would widen every block.
+        # (so also across TP sizes): grouped, they would widen every block of a
+        # pipeline stage.
         if windowed_draft:
             return max(map(len, page_size_layers.values()))
         if balanced and repeats_per_group is not None:
