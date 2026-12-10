@@ -112,10 +112,14 @@ def nvfp4_routed(decoders) -> bool:
     """Whether the MoE layers among `decoders` hold NVFP4 routed experts: E4M3
     block scales, where MXFP4 carries UE8M0 ones. The prepared steps' routed
     engine is MXFP4-only, so an NVFP4 checkpoint takes no prepared steps and
-    decodes through the wide steps (the stock routed experts) alone."""
+    decodes through the wide steps (the stock routed experts) alone. MegaMoE
+    experts (DEP and hybrid EP) serve NVFP4 themselves: False."""
     for d in decoders:
         if getattr(d, "is_moe_layer", False):
-            scale = getattr(d.mlp.experts.routed_experts, "w13_weight_scale", None)
+            routed = getattr(d.mlp.experts, "routed_experts", None)
+            if routed is None:
+                return False
+            scale = getattr(routed, "w13_weight_scale", None)
             return scale is not None and scale.dtype == torch.float8_e4m3fn
     return False
 

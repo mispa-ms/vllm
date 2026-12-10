@@ -49,6 +49,10 @@ def test_nvfp4_routed_from_the_block_scales():
     # MXFP4 routed experts carry UE8M0 scales (uint8 storage).
     assert not decode.nvfp4_routed([dense, _Decoder(1, torch.uint8)])
     assert not decode.nvfp4_routed([dense])
+    # MegaMoE experts (DEP, hybrid EP) have no `routed_experts`.
+    mega = _Decoder(1, torch.float8_e4m3fn)
+    mega.mlp.experts = nn.Module()
+    assert not decode.nvfp4_routed([dense, mega])
 
 
 def test_fp8_direct_linears_lists_only_the_linears_read_directly():
