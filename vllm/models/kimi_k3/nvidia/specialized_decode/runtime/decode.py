@@ -37,7 +37,7 @@ from ..cutedsl.oproj.prepared import OprojMailbox
 from ..recoverssm.state import install_layers as install_recoverssm_layers
 from ..recoverssm.state import install_model_state as install_recoverssm_model_state
 from .logits_gather import install_logits_gather
-from .prefetch import PrefetchController
+from .prefetch import NoPrefetch, PrefetchController
 from .providers import (
     ATTENTION_MAX,
     BATCHES,
@@ -242,7 +242,7 @@ class SpecializedDecode:
         # DEP (TP1 attention per DP rank, EP MoE): the stock layer loop with the
         # TP1-specialized attention layers (runtime.dep), every step a wide one.
         self.dep = self.tp == 1
-        self.hybrid = None
+        self.hybrid, self.prefetch = None, NoPrefetch()
         if self.dep:
             self.build_dep(rounded)
             return

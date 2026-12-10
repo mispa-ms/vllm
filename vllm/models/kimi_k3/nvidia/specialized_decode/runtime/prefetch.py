@@ -172,6 +172,16 @@ class PreparedWeightRanges:
             _checked(cuda.cuLaunchKernelEx(self.config, self.function, self.address, 0))
 
 
+class NoPrefetch:
+    """The prefetch of a step that prefetches nothing (DEP and hybrid steps)."""
+
+    def fork(self, *args):
+        pass
+
+    def join(self):
+        pass
+
+
 class PrefetchController:
     """Prefetch launches per (point, layer, batch) on one side stream."""
 

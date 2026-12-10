@@ -38,6 +38,7 @@ from vllm.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from ..cutedsl.dsa.prepared import PreparedDsa
 from ..cutedsl.gemm.decode import DecodeProjection
 from .dep import mxfp8_linear, output_rows
+from .prefetch import NoPrefetch
 
 
 class MxProjection:
@@ -69,16 +70,6 @@ from .providers import (
 
 # The attention kinds the hybrid step specializes (K3 MLA layers run stock).
 HYBRID_KINDS = ("dsa", "kda")
-
-
-class NoPrefetch:
-    """The hybrid step prefetches nothing (`Attention.run_core` forks)."""
-
-    def fork(self, *args):
-        pass
-
-    def join(self):
-        pass
 
 
 class HybridAttention(Attention):
