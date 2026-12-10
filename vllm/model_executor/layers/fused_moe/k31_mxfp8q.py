@@ -116,11 +116,9 @@ k31_mxfp8_quant_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict_
     const int unit = static_cast<int>(tid % units_per_row);
     const uint4 v4 = *reinterpret_cast<const uint4*>(x + static_cast<long>(row) * k + unit * kElts);
     const __nv_bfloat16* v = reinterpret_cast<const __nv_bfloat16*>(&v4);
-    // Start from the first value, not 0: fmaxf drops NaN, so an all-NaN block keeps a NaN max (UE8M0 254)
-    // as the stock quantizer's max tree gives; any other block is unchanged.
-    float amax = fabsf(__bfloat162float(v[0]));
+    float amax = 0.0f;
     #pragma unroll
-    for (int i = 1; i < kElts; ++ i)
+    for (int i = 0; i < kElts; ++ i)
         amax = fmaxf(amax, fabsf(__bfloat162float(v[i])));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
@@ -168,7 +166,7 @@ def _module():
     os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"  # cvt.e4m3x2 needs sm_89+
     try:
         return load_inline(
-            name="k31_mxfp8q_v2",
+            name="k31_mxfp8q_v1",
             cpp_sources=_CPP,
             cuda_sources=_CUDA,
             functions=["k31_mxfp8_quant"],
