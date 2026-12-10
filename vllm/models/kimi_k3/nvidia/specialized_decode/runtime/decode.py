@@ -108,19 +108,18 @@ def caches_of(attention):
     return [cache] if isinstance(cache, torch.Tensor) else list(cache)
 
 
-def nvfp4_routed(decoders) -> bool:
-    """Whether the MoE layers among `decoders` hold NVFP4 routed experts: E4M3
-    block scales, where MXFP4 carries UE8M0 ones. The prepared steps' routed
-    engine is MXFP4-only, so an NVFP4 checkpoint takes no prepared steps and
-    decodes through the wide steps (the stock routed experts) alone. MegaMoE
-    experts (DEP and hybrid EP) serve NVFP4 themselves: False."""
+def nvfp4_routed(decoders, quant_config) -> bool:
+    """Whether the MoE layers among `decoders` hold NVFP4 routed experts, as the
+    checkpoint's quant config lists them (ModelOpt mixed precision). The
+    prepared steps' routed engine is MXFP4-only, so an NVFP4 checkpoint takes no
+    prepared steps and decodes through the wide steps (the stock routed experts)
+    alone. MegaMoE experts (DEP and hybrid EP) serve NVFP4 themselves: False.
+    Not the scale dtype: MXFP4 backends may store UE8M0 scales as E4M3 views."""
+    resolve = getattr(quant_config, "_resolve_quant_algo", None)
     for d in decoders:
-        if getattr(d, "is_moe_layer", False):
+        if resolve is not None and getattr(d, "is_moe_layer", False):
             routed = getattr(d.mlp.experts, "routed_experts", None)
-            if routed is None:
-                return False
-            scale = getattr(routed, "w13_weight_scale", None)
-            return scale is not None and scale.dtype == torch.float8_e4m3fn
+            return routed is not None and resolve(routed.layer_name) == "NVFP4"
     return False
 
 
@@ -190,7 +189,7 @@ class SpecializedDecode:
         # NVFP4 checkpoints: no prepared steps, since their routed engine is
         # MXFP4-only (the wide steps serve them).
         stage = backbone.layers[backbone.start_layer : backbone.end_layer]
-        self.nvfp4 = nvfp4_routed(stage)
+        self.nvfp4 = nvfp4_routed(stage, get_current_vllm_config().quant_config)
         if self.nvfp4:
             fp8 = fp8_direct_linears(stage)
             if fp8:
