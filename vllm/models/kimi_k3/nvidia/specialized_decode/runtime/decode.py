@@ -652,6 +652,7 @@ class SpecializedDecode:
             eps=final.variance_epsilon,
             output_norm_eps=0.0,
         )
+        self.prefetch.join()
         return self.normalize((hidden, aux) if aux else hidden)
 
     def normalize(self, output):
