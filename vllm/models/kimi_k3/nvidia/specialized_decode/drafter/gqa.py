@@ -14,11 +14,14 @@ summation order of a GEMM):
   that follows (`fused_allreduce_rms_norm`, as the compiled stock model fuses
   them), and at small batches the embedding's all-reduce is fused with the first
   RMSNorm (`comm.DrafterComm.ar_norm`).
+- the context K/V of every layer is written to the caches in one launch.
 
 The draft attention stays the stock sliding-window backend.
 """
 
 import torch
+import triton
+import triton.language as tl
 
 from vllm.compilation.decorators import ignore_torch_compile
 from vllm.config import VllmConfig
@@ -57,6 +60,8 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         self._comm = None
         self._tp = None
         self._embed: list = []  # the target embedding, aliased after the load
+        # (slot mapping, KV cache) pointers per layer -> _store_context_kv_kernel table
+        self._context_kv_tables: dict[tuple, torch.Tensor] = {}
 
     def _project_context_kv_token_major(
         self,
@@ -79,6 +84,93 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         out = torch.empty(num_ctx, gemm.n, dtype=normed.dtype, device=normed.device)
         gemm.run(normed, out)
         return out.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
+
+    def _store_context_kv(
+        self,
+        all_k_final: torch.Tensor,
+        all_v: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None],
+    ) -> None:
+        """`reshape_and_cache_flash` of every layer in one launch."""
+        table = self._context_kv_table(all_k_final, all_v, context_slot_mapping)
+        if table is None:
+            super()._store_context_kv(all_k_final, all_v, context_slot_mapping)
+            return
+        num_layers, num_ctx, num_kv_heads, head_dim = all_k_final.shape
+        cache = self._attn_layers[0].kv_cache
+        _store_context_kv_kernel[(num_ctx, num_layers)](
+            all_k_final,
+            all_v,
+            table,
+            num_ctx,
+            cache.stride(0),
+            cache.stride(1),
+            cache.stride(2),
+            PAGE=cache.shape[2],
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_H=triton.next_power_of_2(num_kv_heads),
+            num_warps=1,
+        )
+
+    def _context_kv_table(
+        self,
+        all_k: torch.Tensor,
+        all_v: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None],
+    ) -> torch.Tensor | None:
+        """The per-layer (slot mapping, KV cache) pointers when every layer's
+        cache update is FlashAttention's plain-dtype `reshape_and_cache_flash` on
+        same-layout caches; None otherwise."""
+        from vllm.v1.attention.backend import AttentionType
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+
+        layers = self._attn_layers
+        slots = (
+            list(context_slot_mapping)
+            if isinstance(context_slot_mapping, (list, tuple))
+            else [context_slot_mapping] * len(layers)
+        )
+        caches = [layer.kv_cache for layer in layers]
+        first = caches[0]
+        num_ctx, head_dim = all_k.shape[1], all_k.shape[-1]
+        if not (
+            all_k.is_contiguous()
+            and all_v.is_contiguous()
+            and all_v.shape == all_k.shape
+            and first.dim() == 4
+            and first.stride(-1) == 1
+            and first.shape[-1] == 2 * head_dim
+            and all(
+                type(layer.impl).do_kv_cache_update
+                is FlashAttentionImpl.do_kv_cache_update
+                and layer.impl.attn_type == AttentionType.DECODER
+                and layer.impl.kv_cache_dtype == "auto"
+                for layer in layers
+            )
+            and all(
+                c.dtype == all_k.dtype
+                and c.shape == first.shape
+                and c.stride() == first.stride()
+                for c in caches
+            )
+            and all(
+                s is not None
+                and s.dtype == torch.int64
+                and s.shape == (num_ctx,)
+                and s.is_contiguous()
+                for s in slots
+            )
+        ):
+            return None
+        key = tuple((s.data_ptr(), c.data_ptr()) for s, c in zip(slots, caches))
+        table = self._context_kv_tables.get(key)
+        if table is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None  # no host-to-device copy in a capture
+            table = torch.tensor(key, dtype=torch.int64, device=all_k.device)
+            self._context_kv_tables[key] = table
+        return table
 
     def forward(
         self,
@@ -132,6 +224,47 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
             hidden = layer.mlp(hidden)
         hidden, _ = fused_allreduce_rms_norm(hidden, residual, self.norm)
         return hidden
+
+
+@triton.jit
+def _store_context_kv_kernel(
+    # [L, num_ctx, NUM_KV_HEADS, HEAD_DIM], contiguous
+    k_ptr,
+    v_ptr,
+    # [L, 2]: slot mapping (int64), KV cache [blocks, heads, PAGE, 2 * HEAD_DIM]
+    layer_table_ptr,
+    num_ctx,
+    cache_stride_block,
+    cache_stride_head,
+    cache_stride_page,
+    PAGE: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    # reshape_and_cache_flash of one context row of one layer: K to the first
+    # half of the row's cache slot, V to the second; negative slots are skipped.
+    row = tl.program_id(0)
+    layer = tl.program_id(1)
+    entry = layer_table_ptr + layer * 2
+    slot_mapping_ptr = tl.load(entry).to(tl.pointer_type(tl.int64))
+    slot = tl.load(slot_mapping_ptr + row)
+    if slot < 0:
+        return
+    cache_ptr = tl.load(entry + 1).to(tl.pointer_type(k_ptr.dtype.element_ty))
+    head = tl.arange(0, BLOCK_H)[:, None]
+    dim = tl.arange(0, HEAD_DIM)[None, :]
+    mask = head < NUM_KV_HEADS
+    src = (layer * num_ctx + row) * NUM_KV_HEADS * HEAD_DIM + head * HEAD_DIM + dim
+    dst = (
+        cache_ptr
+        + (slot // PAGE) * cache_stride_block
+        + head * cache_stride_head
+        + (slot % PAGE) * cache_stride_page
+        + dim
+    )
+    tl.store(dst, tl.load(k_ptr + src, mask=mask), mask=mask)
+    tl.store(dst + HEAD_DIM, tl.load(v_ptr + src, mask=mask), mask=mask)
 
 
 class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
