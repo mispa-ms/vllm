@@ -580,6 +580,66 @@ def get_num_sampled_and_rejected(
 
 
 @triton.jit
+def _get_num_drafted_and_verified_kernel(
+    num_drafted_ptr,
+    num_verified_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    cu_num_logits_ptr,
+    idx_mapping_ptr,
+    num_bonus_tokens,
+    max_num_reqs,
+    NUM_SPEC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    batch_idx = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx).to(tl.int64)
+    # Negative entries index from the end, as tensor indexing does.
+    req_state_idx = tl.where(
+        req_state_idx < 0, req_state_idx + max_num_reqs, req_state_idx
+    )
+    offs = tl.arange(0, BLOCK)
+    draft = tl.load(
+        draft_tokens_ptr + req_state_idx * draft_tokens_stride + offs,
+        mask=offs < NUM_SPEC,
+        other=-1,
+    )
+    # -1 marks a draft slot without a draft token.
+    num_drafted = tl.sum((draft != -1).to(tl.int64), axis=0)
+    num_logits = tl.load(cu_num_logits_ptr + batch_idx + 1) - tl.load(
+        cu_num_logits_ptr + batch_idx
+    )
+    num_in_forward = (num_logits - num_bonus_tokens).to(tl.int64)
+    tl.store(num_drafted_ptr + batch_idx, num_drafted)
+    tl.store(num_verified_ptr + batch_idx, tl.minimum(num_in_forward, num_drafted))
+
+
+def get_num_drafted_and_verified(
+    draft_tokens: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    num_bonus_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_reqs = idx_mapping.shape[0]
+    num_drafted = torch.empty(num_reqs, dtype=torch.int64, device=draft_tokens.device)
+    num_verified = torch.empty_like(num_drafted)
+    num_spec = draft_tokens.shape[1]
+    _get_num_drafted_and_verified_kernel[(num_reqs,)](
+        num_drafted,
+        num_verified,
+        draft_tokens,
+        draft_tokens.stride(0),
+        cu_num_logits,
+        idx_mapping,
+        num_bonus_tokens,
+        draft_tokens.shape[0],
+        NUM_SPEC=num_spec,
+        BLOCK=triton.next_power_of_2(max(num_spec, 1)),
+    )
+    return num_drafted, num_verified
+
+
+@triton.jit
 def _post_update_kernel(
     idx_mapping_ptr,
     num_computed_tokens_ptr,

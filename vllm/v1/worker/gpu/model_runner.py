@@ -139,6 +139,7 @@ from vllm.v1.worker.gpu.input_batch import (
     np1_set,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
+    get_num_drafted_and_verified,
     post_update,
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
@@ -2623,13 +2624,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
-        draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
-        # -1 marks a draft slot without a draft token.
-        num_drafted = (draft_tokens != -1).sum(dim=-1)
-        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
-        num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
-        num_verified = torch.minimum(num_in_forward, num_drafted)
-        return num_drafted, num_verified
+        return get_num_drafted_and_verified(
+            self.req_states.draft_tokens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.model_state.num_new_sampled_tokens_per_step,
+        )
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()
