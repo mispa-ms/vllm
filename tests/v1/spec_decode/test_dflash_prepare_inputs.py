@@ -32,6 +32,8 @@ def _run_prepare(
     draft_dcp_size: int | None = None,
     num_scheduled_tokens: int = 4,
     attn_groups: list | None = None,
+    # More draft KV groups: (block table values, block size) each.
+    extra_groups: tuple[tuple[list[int], int], ...] = (),
 ):
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
@@ -56,14 +58,15 @@ def _run_prepare(
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32, device=device),
         idx_mapping=torch.tensor([2], dtype=torch.int32, device=device),
     )
+    num_groups = 1 + len(extra_groups)
     query_slot_mapping = torch.full(
-        (max_num_tokens,), -2, dtype=torch.int64, device=device
+        (num_groups, max_num_tokens), -2, dtype=torch.int64, device=device
     )
     context_positions = torch.full(
         (max_num_tokens,), -1, dtype=torch.int64, device=device
     )
     context_slot_mapping = torch.full(
-        (max_num_tokens,), -2, dtype=torch.int64, device=device
+        (num_groups, max_num_tokens), -2, dtype=torch.int64, device=device
     )
     sample_indices = torch.full(
         (max_num_reqs * num_speculative_steps,),
@@ -83,7 +86,10 @@ def _run_prepare(
     input_seeds = torch.tensor([0, 0, 17, 0], dtype=torch.int64, device=device)
     last_sampled = torch.tensor([0, 0, 99, 0], dtype=torch.int64, device=device)
     next_prefill_tokens = torch.zeros_like(last_sampled)
-    block_table = torch.tensor([block_table_values], dtype=torch.int32, device=device)
+    block_tables = [
+        torch.tensor([values], dtype=torch.int32, device=device)
+        for values in (block_table_values, *(g[0] for g in extra_groups))
+    ]
 
     class InputsPrepared(Exception):
         pass
@@ -92,7 +98,7 @@ def _run_prepare(
         vllm_config=VllmConfig(),
         input_buffers=input_buffers,
         context_positions=context_positions,
-        _context_slot_mappings=context_slot_mapping.unsqueeze(0),
+        _context_slot_mappings=context_slot_mapping,
         sample_indices=sample_indices,
         sample_pos=sample_pos,
         sample_idx_mapping=sample_idx_mapping,
@@ -105,13 +111,14 @@ def _run_prepare(
         dp_rank=0,
         pcp_manager=None,
         draft_kv_cache_group_id=0,
-        draft_kv_cache_group_ids=[0],
+        draft_kv_cache_group_ids=list(range(num_groups)),
         _layer_group_idx=None,
-        attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]],
+        attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]]
+        + [[SimpleNamespace(kernel_block_stride=0)]] * len(extra_groups),
         block_tables=SimpleNamespace(
-            slot_mappings=query_slot_mapping.unsqueeze(0),
-            input_block_tables=[block_table],
-            block_sizes=[4],
+            slot_mappings=query_slot_mapping,
+            input_block_tables=block_tables,
+            block_sizes=[4, *(g[1] for g in extra_groups)],
             cp_rank=cp_rank,
             cp_size=cp_size,
             cp_interleave=cp_interleave,
@@ -150,9 +157,11 @@ def _run_prepare(
     torch.accelerator.synchronize()
     return SimpleNamespace(
         input_buffers=input_buffers,
-        query_slot_mapping=query_slot_mapping.cpu(),
+        query_slot_mapping=query_slot_mapping[0].cpu(),
+        group_query_slot_mapping=query_slot_mapping.cpu(),
         context_positions=context_positions.cpu(),
-        context_slot_mapping=context_slot_mapping.cpu(),
+        context_slot_mapping=context_slot_mapping[0].cpu(),
+        group_context_slot_mapping=context_slot_mapping.cpu(),
         sample_indices=sample_indices.cpu(),
         sample_pos=sample_pos.cpu(),
         sample_idx_mapping=sample_idx_mapping.cpu(),
@@ -219,6 +228,26 @@ def test_prepare_dflash_inputs_slots_step_by_block_stride():
 
     assert out.context_slot_mapping[:2].tolist() == [72, 73]
     assert out.query_slot_mapping[:3].tolist() == [80, 81, 82]
+
+
+def test_prepare_dflash_inputs_fills_every_kv_group():
+    # One launch prepares every draft KV group: each group's slots come from its
+    # own block table and page size; the shared inputs are the same as with one.
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
+        extra_groups=(([0, 5, 6, 7], 8),),
+    )
+
+    assert out.context_slot_mapping[:2].tolist() == [30, 31]
+    assert out.query_slot_mapping[:3].tolist() == [32, 33, 34]
+    group = out.group_context_slot_mapping[1]
+    assert group[:4].tolist() == [42, 43, PAD_SLOT_ID, PAD_SLOT_ID]
+    assert out.group_query_slot_mapping[1][:3].tolist() == [44, 45, 46]
+    assert (out.group_query_slot_mapping[1][3:] == PAD_SLOT_ID).all()
+    assert out.input_buffers.input_ids[:3].cpu().tolist() == [99, 123, 123]
+    assert out.input_buffers.positions[:3].cpu().tolist() == [12, 13, 14]
+    assert out.sample_idx_mapping[:3].tolist() == [2, 2, 2]
 
 
 def test_prepare_dflash_inputs_never_writes_the_null_block():
