@@ -64,10 +64,11 @@ def k7_wide_tactic(m):
 
 
 def warp_tactic(m, n, k, sms):
-    """Warp split-K tactic of `m` rows of an [n, k] weight: 32-row output tiles
+    """Warp split-K tactic of `m` rows of an [n, k] weight: 16-row output tiles
+    while they fit one wave (more CTAs on the weight stream), else 32-row tiles
     when they fill at most two waves, the smallest token tile holding `m`, 256-wide
     K tiles and the deepest ring that keeps every wave's CTAs resident on an SM."""
-    output = 32 if n % 32 == 0 and n // 32 <= 2 * sms else 16
+    output = 32 if n % 32 == 0 and sms < n // 16 and n // 32 <= 2 * sms else 16
     token = 8 if m <= 8 else 16 if m <= 16 else 32
     k_tile = 256 if k % 256 == 0 and k // 256 != 2 else 128
     ctas = (n // output) * -(-m // token)
