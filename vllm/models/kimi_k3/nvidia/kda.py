@@ -94,8 +94,9 @@ logger = init_logger(__name__)
 
 _KDA_GATE_LOGBOUND_MIN = -5.0
 # Rows per rank from which a sequence-parallel KDA layer quantizes its input to
-# MXFP8 before the all-gather (sp_all_gather_quantized). B300 TP8 microbench:
-# 2048 rows 449 -> 299 us, 896 rows 236 -> 184 us per layer (gather + quantize).
+# MXFP8 before the all-gather (sp_all_gather_quantized). B300 TP8 microbench,
+# gather + quantize per layer: 2048 rows 449 -> 299 us, 1024 rows 250 -> 188 us,
+# 512 rows 150 -> 142 us, 384 rows 127 -> 136 us.
 _SP_QUANT_GATHER_MIN_ROWS = 512
 
 
@@ -1413,17 +1414,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         """The sequence-parallel all-gather of this layer's input, delivered as
         the in_proj's MXFP8 activation, or None (gather BF16 as usual).
 
-        Each rank quantizes its own `x` rows (F8_128x4 swizzled scales, as the
-        FlashInfer CuTe-DSL kernel quantizes its input), then the FP8 values
-        and the scales are gathered in one NCCL group. MXFP8 blocks are 32
-        values of one row, and the swizzled layout stores whole 128-row tiles
-        contiguously, so with a multiple of 128 rows per rank the gathered
-        values and scales are the bytes the kernel would compute from the
-        gathered BF16 rows: same GEMM inputs, about half the bytes on the wire
-        and 1/TP of the quantization work.
+        Each rank quantizes its own `x` rows, then the FP8 values and the
+        scales are gathered in one NCCL group. MXFP8 blocks are 32 values of
+        one row, so the gathered values and scales are the bytes the in_proj
+        kernel would compute from the gathered BF16 rows: same GEMM inputs,
+        about half the bytes on the wire and 1/TP of the quantization work.
+        The kernel takes the scales in the F8_128x4 swizzled layout, which
+        stores whole 128-row tiles contiguously: with a multiple of 128 rows
+        per rank each rank writes its swizzled scales directly, otherwise the
+        row-major scales are gathered and swizzled once.
         """
         rows = x.shape[0]
-        if rows < _SP_QUANT_GATHER_MIN_ROWS or rows % 128:
+        if rows < _SP_QUANT_GATHER_MIN_ROWS:
             return None
         quant_key = self._sp_quant_gather_key(num_tokens)
         if quant_key is None:
@@ -1436,16 +1438,24 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             mxfp8_e4m3_quantize,
         )
 
-        q, sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
-        q_all, sf_all = get_tp_group().all_gatherv(
-            [q.view(torch.uint8), sf.view(torch.uint8).reshape(-1)], dim=0
-        )
-        # Scales of the tiles that hold the num_tokens rows (tile-major).
-        sf_tiles = (num_tokens + 127) // 128
-        sf_all = sf_all[: sf_tiles * (sf_all.numel() // (q_all.shape[0] // 128))]
+        swizzled = rows % 128 == 0
+        q, sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=swizzled)
+        sf = sf.view(torch.uint8)
+        sf = sf.reshape(-1) if swizzled else sf.reshape(rows, -1)
+        q_all, sf_all = get_tp_group().all_gatherv([q.view(torch.uint8), sf], dim=0)
+        if swizzled:
+            # Scales of the tiles that hold the num_tokens rows (tile-major).
+            sf_tiles = (num_tokens + 127) // 128
+            tile = sf_all.numel() // (q_all.shape[0] // 128)
+            scale = sf_all[: sf_tiles * tile]
+        else:
+            from flashinfer import block_scale_interleave
+
+            scale = block_scale_interleave(sf_all[:num_tokens]).view(torch.uint8)
+            scale = scale.reshape(-1)
         return QuantizedActivation(
             data=q_all[:num_tokens].view(torch.float8_e4m3fn),
-            scale=sf_all,
+            scale=scale,
             orig_dtype=x.dtype,
             orig_shape=torch.Size((num_tokens, x.shape[1])),
             quant_key=quant_key,
