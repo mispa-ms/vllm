@@ -1206,10 +1206,19 @@ class KimiDecoderLayer(nn.Module):
 
         M = None
         if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)
-            # Remove SP padding before attention.
-            hidden_states = hidden_states[: positions.shape[0]]
-            M = hidden_states.shape[0]
+            M = positions.shape[0]
+            gather_quantized = getattr(self.self_attn, "sp_all_gather_quantized", None)
+            gathered = (
+                gather_quantized(hidden_states, M)
+                if gather_quantized is not None
+                else None
+            )
+            if gathered is not None:
+                hidden_states = gathered
+            else:
+                hidden_states = sp_all_gather(hidden_states)
+                # Remove SP padding before attention.
+                hidden_states = hidden_states[:M]
 
         # Attention.
         hidden_states = self._run_self_attn(positions, hidden_states)

@@ -93,6 +93,10 @@ from vllm.v1.worker.workspace import (
 logger = init_logger(__name__)
 
 _KDA_GATE_LOGBOUND_MIN = -5.0
+# Rows per rank from which a sequence-parallel KDA layer quantizes its input to
+# MXFP8 before the all-gather (sp_all_gather_quantized). B300 TP8 microbench:
+# 2048 rows 449 -> 299 us, 896 rows 236 -> 184 us per layer (gather + quantize).
+_SP_QUANT_GATHER_MIN_ROWS = 512
 
 
 def a_log_weight_loader(
@@ -1209,12 +1213,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+        )
+
+        # A QuantizedActivation is this layer's in_proj input, quantized before
+        # the sequence-parallel all-gather (sp_all_gather_quantized).
+        pre_quantized = isinstance(hidden_states, QuantizedActivation)
+        if pre_quantized:
+            num_tokens = hidden_states.orig_shape[0]
+            act_dtype = hidden_states.orig_dtype
+            act_device = hidden_states.data.device
+        else:
+            num_tokens = hidden_states.size(0)
+            act_dtype, act_device = hidden_states.dtype, hidden_states.device
         projection_events = self._projection_events
         projection_aux_stream = self._projection_aux_stream
         conv_planes = None
         if (
-            0 < num_tokens <= self._projection_overlap_max_tokens
+            not pre_quantized
+            and 0 < num_tokens <= self._projection_overlap_max_tokens
             and hidden_states.stride() == (self.hidden_size, 1)
             and projection_events is not None
             and projection_aux_stream is not None
@@ -1236,7 +1254,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 dim=-1,
             )
         else:
-            if self._conv_in_proj_on(num_tokens):
+            if not pre_quantized and self._conv_in_proj_on(num_tokens):
                 projected_qkvgfab, conv_planes = self._conv_in_proj(hidden_states)
             else:
                 projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
@@ -1257,8 +1275,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=act_dtype,
+            device=act_device,
         )
         if self._norm_quant_on():
             return self._forward_norm_quant(
@@ -1390,6 +1408,76 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             "(probe bitwise equal to the stock pair)"
         )
         return True
+
+    def sp_all_gather_quantized(self, x: torch.Tensor, num_tokens: int):
+        """The sequence-parallel all-gather of this layer's input, delivered as
+        the in_proj's MXFP8 activation, or None (gather BF16 as usual).
+
+        Each rank quantizes its own `x` rows (F8_128x4 swizzled scales, as the
+        FlashInfer CuTe-DSL kernel quantizes its input), then the FP8 values
+        and the scales are gathered in one NCCL group. MXFP8 blocks are 32
+        values of one row, and the swizzled layout stores whole 128-row tiles
+        contiguously, so with a multiple of 128 rows per rank the gathered
+        values and scales are the bytes the kernel would compute from the
+        gathered BF16 rows: same GEMM inputs, about half the bytes on the wire
+        and 1/TP of the quantization work.
+        """
+        rows = x.shape[0]
+        if rows < _SP_QUANT_GATHER_MIN_ROWS or rows % 128:
+            return None
+        quant_key = self._sp_quant_gather_key(num_tokens)
+        if quant_key is None:
+            return None
+        from vllm.distributed import get_tp_group
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+        )
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            mxfp8_e4m3_quantize,
+        )
+
+        q, sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
+        q_all, sf_all = get_tp_group().all_gatherv(
+            [q.view(torch.uint8), sf.view(torch.uint8).reshape(-1)], dim=0
+        )
+        # Scales of the tiles that hold the num_tokens rows (tile-major).
+        sf_tiles = (num_tokens + 127) // 128
+        sf_all = sf_all[: sf_tiles * (sf_all.numel() // (q_all.shape[0] // 128))]
+        return QuantizedActivation(
+            data=q_all[:num_tokens].view(torch.float8_e4m3fn),
+            scale=sf_all,
+            orig_dtype=x.dtype,
+            orig_shape=torch.Size((num_tokens, x.shape[1])),
+            quant_key=quant_key,
+        )
+
+    def _sp_quant_gather_key(self, num_tokens: int):
+        """The in_proj's MXFP8 input key when this step's in_proj quantizes its
+        input the way sp_all_gather_quantized does (FlashInfer CuTe-DSL MXFP8
+        kernel, stock quantizer at these row counts), else None: other kernels,
+        the fused in_proj + conv, the captured small-batch projection overlap."""
+        if 0 < num_tokens <= self._projection_overlap_max_tokens:
+            return None
+        if self._conv_in_proj_on(num_tokens):
+            return None
+        key = self.__dict__.get("_sp_quant_gather_key_cache", False)
+        if key is False:
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                FlashInferCutedslMxfp8LinearKernel,
+            )
+
+            # compressed-tensors keeps the kernel on the layer's scheme, ModelOpt
+            # on its quant method.
+            layer = self.in_proj_qkvgfab
+            method = getattr(layer, "scheme", None) or layer.quant_method
+            kernel = getattr(method, "kernel", None)
+            key = (
+                kernel.input_quant_key()
+                if type(kernel) is FlashInferCutedslMxfp8LinearKernel
+                else None
+            )
+            self.__dict__["_sp_quant_gather_key_cache"] = key
+        return key
 
     def _conv_in_proj_on(self, num_tokens: int) -> bool:
         """VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ, a prefill-sized step and a
