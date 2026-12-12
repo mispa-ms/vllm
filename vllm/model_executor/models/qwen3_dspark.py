@@ -1114,10 +1114,13 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
         and layer.mlp.gate_up_proj.weight.shape[0] % (2 * tile) == 0
         for layer in layers
     )
+    # The fold leaves the RMSNorms to `_drf_forward`: a backbone with its own
+    # forward (e.g. the specialized GQA drafter) still applies them.
     ok_norm = (
         want_norm
         and ok_act
         and tp > 1
+        and type(backbone).forward is Qwen3DSparkModel.forward
         and backbone._s31_ar_key is None
         and getattr(backbone, "_fused_kv_weight", None) is not None
         and all(
