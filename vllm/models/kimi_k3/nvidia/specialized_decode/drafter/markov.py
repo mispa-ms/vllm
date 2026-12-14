@@ -792,7 +792,8 @@ class ShardedMarkov:
     small Lamport mailboxes) at the first draft outside a graph capture."""
 
     def __init__(self, comm, vocab, max_rows, device):
-        from .comm import PAIR_SENT, ROWS_CAP, LamportRows, compile_gather
+        from .comm import PAIR_SENT, LamportRows, compile_gather
+        from .comm import SAMPLE_ROWS_CAP as ROWS_CAP
 
         self.comm, self.tp, self.rank = comm, comm.tp, comm.rank
         self.vocab, self.vs = vocab, vocab // comm.tp

@@ -44,6 +44,9 @@ def head_gather_rows(tp, dcp):
     table = dict(HEAD_GATHER)
     if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
         table.update(HEAD_GATHER_OPT)
+    # The hybrid decode's TP8 x DCP8 verify rows (same bytes as NCCL's all-gather).
+    if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE:
+        table[(8, 8)] = "1-112:1"
     return table.get((tp, dcp), "")
 
 

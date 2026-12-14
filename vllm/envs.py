@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_HYBRID_WIDE_DECODE: bool = False
     VLLM_PD_ROLE: str = ""
     VLLM_K31_SERVED_DEFAULTS: bool = True
     VLLM_KV_TRANSFER_STEP_FENCE: bool = True
@@ -1797,6 +1798,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Kimi K3 hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE) serving wide batches (about
+    # 150-200 verify rows per DP group): QueryWait polls on 64 CTAs beside the
+    # indexer, the query absorption runs as the bmm at every head and row count, the
+    # split query's Q_B and the indexer's wq_b run as one GEMM over a packed weight,
+    # and the TP8 x DCP8 target-logits head gather and the drafter's sharded Markov
+    # sampling serve up to 112 rows. The bmm absorption and the packed GEMM change
+    # the rounding order (same math).
+    "VLLM_KIMI_K3_HYBRID_WIDE_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_HYBRID_WIDE_DECODE", "0"))
     ),
     # Role of this engine in a P/D disaggregated deployment: "prefill" or
     # "decode". Keys the role-dependent serving defaults of Kimi K3 P/D

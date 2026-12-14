@@ -8,6 +8,7 @@ from typing import Any, NamedTuple
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
@@ -467,7 +468,10 @@ class SpecializedDecode:
         specialized decode's target logits gather (`logits_gather`)."""
         install_recoverssm_model_state(state)
         model = getattr(state, "language_model", None)
-        if model is not None and not self.dep and self.hybrid is None:
+        # The hybrid decode keeps NCCL's gather unless VLLM_KIMI_K3_HYBRID_WIDE_DECODE
+        # (logits_gather.head_gather_rows gives its TP x DCP rows).
+        wide = envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE
+        if model is not None and not self.dep and (self.hybrid is None or wide):
             install_logits_gather(
                 model, self.group, self.tp, self.rank, self.device, self.dcp
             )

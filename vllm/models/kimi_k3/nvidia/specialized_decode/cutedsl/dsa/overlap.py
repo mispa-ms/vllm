@@ -87,6 +87,9 @@ QUERY_OVERLAP = {
     "dcp_split": "1-239:fork,240-1024:wait",
     "tp1": "1-1024:fork",
 }
+# QueryWait's CTAs under fork (it polls beside the indexer); its time scales with
+# 1 / CTAs. The hybrid decode's wide batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE) take 64.
+QW_CTAS = 64 if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE else 32
 # TP without the fused indexer (the late modes follow its select): the TP table the
 # stack ran before them.
 QUERY_OVERLAP_UNFUSED = "1:front,2-9:serial,10:front,11-1024:fork"

@@ -68,6 +68,7 @@ from .overlap import (
     MODES,
     NORM,
     QUERY_OVERLAP_UNFUSED,
+    QW_CTAS,
     overlap_for,
     query_after_front,
     side_stream,
@@ -81,6 +82,8 @@ from .query_stage import (
     compile_query,
     compile_wait,
     gate_columns,
+    merged_pitch,
+    merged_query,
     runs_split,
 )
 from .topk_exchange import reserve as reserve_exchange
@@ -186,7 +189,8 @@ def compile_core(
             release=release,
             pdl=query_pdl,
         )
-        index_kernel = compile_index(batch, heads, pitch, index_kv, w_dtype)
+        iq_pitch = merged_pitch(heads) if merged_query(heads, batch, dcp, fp8) else 0
+        index_kernel = compile_index(batch, heads, pitch, index_kv, w_dtype, iq_pitch)
         if dcp:
             args = heads, dcp, batch, specs[4], pitch, device, sms, q, q_heads
             value_kernel = compile_dcp_value(
@@ -577,7 +581,7 @@ class PreparedDsa:
                 # In stream order ("wait") QueryWait runs alone: every SM polls.
                 sms = torch.cuda.get_device_properties(device).multi_processor_count
                 wide = mode == "wait" or batch >= QUERY_WAIT_WIDE_FROM
-                ctas = sms if wide else 32
+                ctas = sms if wide else QW_CTAS
                 wait = compile_wait(*args, self.box.cap, ctas)
             norm = None
             if mode in NORM:
@@ -612,23 +616,28 @@ class PreparedDsa:
                 stage.run_norm(norm, projected)
             return lambda: stage.run_query(query, projected, cache, slots)
         mailbox = publish[:1]
+        waiting = None
+        if wait is not None:
+            waiting = lambda: wait(*mailbox, stream(self.device))  # noqa: E731
         if mode == "wait":
             stage.run_query(query, projected, cache, slots, publish)
-            if wait is None:
-                return None
-            return lambda: wait(*mailbox, stream(self.device))
+            return waiting
         main = torch.cuda.current_stream(self.device)
         side = side_stream(self.device.index)
         split = self.split[batch, q]
+        project = True
         if split and mode == "fork":  # the split query projects QueryNorm's q_c
             stage.run_norm(norm, projected)
+            if batch in stage.merged:  # QB_MERGED: the packed GEMM on the main stream
+                stage.run_merged(batch)
+                project = False
         side.wait_stream(main)
         if mode == "fork" and not split:
             stage.run_norm(norm, projected)
         with torch.cuda.stream(side):
-            stage.run_query(query, projected, cache, slots, publish)
-            if wait is not None:
-                wait(*mailbox, stream(self.device))
+            stage.run_query(query, projected, cache, slots, publish, project)
+            if waiting is not None:
+                waiting()
         return lambda: main.wait_stream(side)
 
     def run_index(self, kernel, projected, index_slots, q):

@@ -27,6 +27,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Uint16, Uint32
 
+import vllm.envs as envs
+
 from ..common.primitives import (
     alloc,
     at,
@@ -316,6 +318,11 @@ class MlaAbsorb(MlaQuery):
 # MlaAbsorb 21.1).
 QUANT_FROM = 160
 QUANT_HEADS = 64
+# The hybrid decode's wide batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE) take the bmm at
+# every head and row count (the TP1 path's numerics: same math, another rounding order
+# than MlaAbsorb).
+if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE:
+    QUANT_FROM = QUANT_HEADS = 1
 
 
 def absorb_bmm(heads: int, batch: int) -> bool:

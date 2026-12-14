@@ -44,6 +44,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from ...specialized_decode.symm import multicast_rendezvous
@@ -82,6 +83,12 @@ GATHER_THREADS = 256
 # collectives (their time is not latency).
 ROWS_CAP = 64
 CONTEXT_ROWS_CAP = 80
+# The lm_head logits gather's rows and the vocabulary-sharded Markov sampling's
+# requests per call (`markov.ShardedMarkov`) reach 112 in the hybrid decode's wide
+# batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE); above ROWS_CAP they take NCCL's
+# all-gather and the replicated loop. The all-reduce and context paths keep ROWS_CAP.
+# Same kernels, same sampling (data movement only).
+SAMPLE_ROWS_CAP = 112 if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE else ROWS_CAP
 
 
 @cute.jit
@@ -321,7 +328,8 @@ class DrafterComm:
         self.logits = None
         if vocab_shard and vocab_shard % 8 == 0:
             words = vocab_shard * tp // 2
-            self.logits = LamportRows(group, device, (ROWS_CAP, words), PAIR_SENT)
+            shape = (SAMPLE_ROWS_CAP, words)
+            self.logits = LamportRows(group, device, shape, PAIR_SENT)
         self.vocab_shard = vocab_shard
         torch.accelerator.synchronize(device)
         torch.distributed.barrier(group=group)
@@ -398,7 +406,7 @@ class DrafterComm:
             return None
         rows = shard.shape[0]
         return self._gather(
-            self.logits, shard, ROWS_CAP, (rows, shard.shape[1] * self.tp)
+            self.logits, shard, SAMPLE_ROWS_CAP, (rows, shard.shape[1] * self.tp)
         )
 
 
