@@ -31,6 +31,7 @@ import os
 from types import SimpleNamespace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
@@ -153,6 +154,38 @@ def run_dense(mlp, x):
     return all_reduce(out) if mlp.shard_sequence_parallel else out
 
 
+class TpDense:
+    """A hybrid-step dense MLP TP-sharded over the group: every TP rank holds all
+    group rows, so each computes its 1/TP intermediate slice of the stock replicated
+    weights (gate/up rows, down K-columns) and one TP all-reduce sums the partials
+    (the `TpSharedMoe` shared-expert arithmetic)."""
+
+    def __init__(self, mlp, tp, rank):
+        import torch
+
+        inter = output_rows(mlp.gate_up_proj) // 2
+        lo, hi = rank * (inter // tp), (rank + 1) * (inter // tp)
+        self.mlp = mlp
+        self.mx = mxfp8_linear(mlp.gate_up_proj) and mxfp8_linear(mlp.down_proj)
+        if self.mx:
+            dev = mlp.gate_up_proj.weight.device
+            rows = torch.arange(lo, hi)
+            rows = torch.cat([rows, rows + inter])
+            self.gate_up = MxShard(mlp.gate_up_proj, rows=rows.to(dev))
+            self.down = MxShard(mlp.down_proj, cols=slice(lo, hi))
+        else:
+            w = mlp.gate_up_proj.weight
+            gate, up = w[lo:hi], w[inter + lo : inter + hi]
+            down = mlp.down_proj.weight[:, lo:hi]
+            self.gate_up = lambda x: torch.cat(
+                (torch.mm(x, gate.t()), torch.mm(x, up.t())), 1
+            )
+            self.down = lambda x: torch.mm(x, down.t())
+
+    def __call__(self, x):
+        return all_reduce(self.down(self.mlp.act_fn(self.gate_up(x))))
+
+
 def run_stock_moe(module, x):
     """A MoE layer the hybrid step does not specialize: the stock SP sequence on
     this rank's shard, all-gathered back to the group rows."""
@@ -171,6 +204,8 @@ _TPMOE = os.environ.get("VLLM_K31_HYB_TPMOE", "1") == "1"
 _TPMOE_CHECK = int(os.environ.get("VLLM_K31_HYB_TPMOE_CHECK", "0") or 0)
 _TPMOE_SIDE = os.environ.get("VLLM_K31_HYB_TPMOE_SIDE", "1") == "1"
 _TPMOE_SK = os.environ.get("VLLM_K31_HYB_TPMOE_SK", "1") == "1"
+# TpDense on the dense (non-MoE) layers (VLLM_KIMI_K3_HYBRID_WIDE_DECODE).
+_DENSE_TP = envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE
 _SIDE = []
 # Opt-in: K31_HYB_SIDE_PRIO=<p> gives the shared-expert side stream priority p
 # (negative = higher), so its work takes freed SMs before MegaMoE does.
@@ -746,7 +781,7 @@ class HybridStep:
             (m for m in runtime.wide if m <= ATTENTION_MAX), default=0
         )
         runtime.attention, runtime.feed_forward, runtime.wide_moe = {}, {}, {}
-        self.tpmoe = {}
+        self.tpmoe, self.tpdense = {}, {}
         if not runtime.wide:
             return
         if _TPMOE:
@@ -789,6 +824,29 @@ class HybridStep:
                 f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}, "
                 f"sk {sum(t.sk_down is not None for t in self.tpmoe.values())}, "
                 f"m1 {sum(t.m1 for t in self.tpmoe.values())}, side prio {_SIDE_PRIO}",
+                flush=True,
+            )
+        if _DENSE_TP:
+            import torch
+
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rank, tp = get_tensor_model_parallel_rank(), runtime.tp
+            for layer in decoders:
+                mlp = layer.mlp
+                if layer.is_moe_layer or mlp.shard_sequence_parallel:
+                    continue
+                inter = output_rows(mlp.gate_up_proj) // 2
+                mx = mxfp8_linear(mlp.gate_up_proj) and mxfp8_linear(mlp.down_proj)
+                bf16 = not mx and all(
+                    m.weight.dtype == torch.bfloat16
+                    for m in (mlp.gate_up_proj, mlp.down_proj)
+                )
+                if inter % tp == 0 and (bf16 or (mx and (inter // tp) % 32 == 0)):
+                    self.tpdense[layer.layer_idx] = TpDense(mlp, tp, rank)
+            print(
+                f"Hybrid dense TP on: {len(self.tpdense)} dense layers, tp {tp}, "
+                f"mxfp8 {sum(d.mx for d in self.tpdense.values())}",
                 flush=True,
             )
         for layer in decoders:
@@ -847,6 +905,8 @@ class HybridStep:
                     )
                 if layer.is_moe_layer:
                     hidden = run_moe(layer, hidden, self.tpmoe, pbuf)
+                elif index in self.tpdense:
+                    hidden = self.tpdense[index](hidden)
                 else:
                     hidden = run_dense(layer.mlp, hidden)
                 if index + 1 in runtime.aux_layers:

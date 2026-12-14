@@ -1803,9 +1803,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 150-200 verify rows per DP group): QueryWait polls on 64 CTAs beside the
     # indexer, the query absorption runs as the bmm at every head and row count, the
     # split query's Q_B and the indexer's wq_b run as one GEMM over a packed weight,
-    # and the TP8 x DCP8 target-logits head gather and the drafter's sharded Markov
-    # sampling serve up to 112 rows. The bmm absorption and the packed GEMM change
-    # the rounding order (same math).
+    # the TP8 x DCP8 target-logits head gather and the drafter's sharded Markov
+    # sampling serve up to 112 rows, and the dense (non-MoE) MLP layers run TP-sharded
+    # with one all-reduce instead of replicated. The bmm absorption, the packed GEMM
+    # and the dense all-reduce change the rounding order (same math).
     "VLLM_KIMI_K3_HYBRID_WIDE_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_WIDE_DECODE", "0"))
     ),
