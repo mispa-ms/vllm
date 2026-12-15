@@ -1737,7 +1737,9 @@ def _kimi_k3_packed_specs(draft_kv_heads: int) -> dict[str, KVCacheLayerConfig]:
     return specs
 
 
-def _nixl_kv_transfer_config(transfer_mode: str) -> KVTransferConfig:
+def _nixl_kv_transfer_config(
+    transfer_mode: str, connector: str = "NixlConnector"
+) -> KVTransferConfig:
     """NIXL inside MultiConnector, as the Kimi-K3.1 P/D recipes set it."""
     return KVTransferConfig(
         kv_connector="MultiConnector",
@@ -1745,7 +1747,7 @@ def _nixl_kv_transfer_config(transfer_mode: str) -> KVTransferConfig:
         kv_connector_extra_config={
             "connectors": [
                 {
-                    "kv_connector": "NixlConnector",
+                    "kv_connector": connector,
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": {"transfer_mode": transfer_mode},
                 },
@@ -1755,7 +1757,9 @@ def _nixl_kv_transfer_config(transfer_mode: str) -> KVTransferConfig:
     )
 
 
-@pytest.mark.parametrize("split_by", ["pipeline_parallel", "nixl_push"])
+@pytest.mark.parametrize(
+    "split_by", ["pipeline_parallel", "NixlConnector", "NixlPushConnector"]
+)
 @pytest.mark.parametrize("draft_kv_heads", [1, 8])
 def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads, split_by):
     """Under pipeline parallelism, or in NIXL push mode (whose PP prefill pairs
@@ -1768,7 +1772,7 @@ def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads, split_b
     if split_by == "pipeline_parallel":
         vllm_config.parallel_config.pipeline_parallel_size = 2
     else:
-        vllm_config.kv_transfer_config = _nixl_kv_transfer_config("push")
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config("push", split_by)
     specs = _kimi_k3_packed_specs(draft_kv_heads)
 
     groups = kv_cache_planning.get_kv_cache_groups(vllm_config, specs)

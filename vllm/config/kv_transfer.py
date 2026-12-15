@@ -181,8 +181,8 @@ class KVTransferConfig:
 
     @property
     def uses_nixl_push(self) -> bool:
-        """Whether NixlConnector, directly or in MultiConnector, transfers in
-        push mode (`transfer_mode: push`)."""
+        """Whether NIXL, directly or in MultiConnector, transfers in push mode
+        (`NixlPushConnector`, or `NixlConnector` with `transfer_mode: push`)."""
         if self.kv_connector == "MultiConnector":
             configs = self.kv_connector_extra_config.get("connectors", [])
         else:
@@ -193,9 +193,12 @@ class KVTransferConfig:
                 }
             ]
         return any(
-            config.get("kv_connector") == "NixlConnector"
-            and config.get("kv_connector_extra_config", {}).get("transfer_mode")
-            == "push"
+            config.get("kv_connector") == "NixlPushConnector"
+            or (
+                config.get("kv_connector") == "NixlConnector"
+                and config.get("kv_connector_extra_config", {}).get("transfer_mode")
+                == "push"
+            )
             for config in configs
         )
 
