@@ -871,6 +871,9 @@ class _KdaSplitTokens:
             tile, e = i // 2, (i % 2) * 2
             for column in cutlass.range_constexpr(2):
                 value = acc[0, tile, e + column]
+                if cutlass.const_expr(self.gate_mode == 1):
+                    parts = [acc[c, tile, e + column] for c in range(4)]
+                    value = Float32(0) + (((value + parts[1]) + parts[2]) + parts[3])
                 raw_g = Float32(BFloat16(value))
                 raws.append(raw_g)
                 gate = lower_bound * triton_sigmoid(a_exp * (raw_g + dt[i]))
