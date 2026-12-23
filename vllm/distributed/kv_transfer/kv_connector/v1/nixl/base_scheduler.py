@@ -299,6 +299,10 @@ class NixlBaseConnectorScheduler:
             )
         info = self._heartbeat_by_engine[remote_engine_id]
         info.req_ids.add(remote_request_id)
+        info.registration_generation = max(
+            info.registration_generation,
+            params.get("remote_registration_generation", 0),
+        )
         expiry = params.get("remote_blocks_expiry_time")
         extension = params.get("remote_lease_extension")
         if expiry is not None and extension:

@@ -2589,6 +2589,54 @@ def recv_worker():
     return worker
 
 
+def test_heartbeat_handshake_covers_first_read_of_same_generation(recv_worker):
+    """A handshake started by a heartbeat loads the registration its requests
+    announced: their reads must not release the agent and handshake again."""
+    worker = recv_worker
+    worker._evict_stale_engines = MagicMock()
+    worker._hb_handshake_notif_only = False
+    worker._engine_last_active = {}
+    worker._track_remote_engine_replacement = MagicMock()
+    worker._nixl_handshake = MagicMock(return_value=({(0, 0): "agent"}, 0.0))
+    worker._handshake_initiation_executor = MagicMock()
+
+    def submit(fn, *args):
+        fut: Future = Future()
+        fut.set_result(fn(*args))
+        return fut
+
+    worker._handshake_initiation_executor.submit.side_effect = submit
+    worker._cleanup_remote_engine = MagicMock(
+        side_effect=lambda eid, **_: worker._remote_agents.pop(eid)
+    )
+    worker._is_remote_read_expired = MagicMock(return_value=True)
+    worker._handle_failed_transfer = MagicMock()
+    info = HeartbeatInfo(
+        req_ids={"r"}, host="h", port=1, tp_size=1, registration_generation=8
+    )
+    worker._send_heartbeats(SimpleNamespace(heartbeat_by_engine={"p": info}))
+    assert worker._remote_agents == {"p": {(0, 0): "agent"}}
+
+    def read(generation):
+        remote = SimpleNamespace(
+            engine_id="p",
+            request_id="r",
+            host="h",
+            port=1,
+            registration_generation=generation,
+        )
+        meta = SimpleNamespace(remote=remote, tp_size=1, dcp_size=1, pp_size=1)
+        worker._read_blocks_for_req("request", meta)
+
+    worker._ready_requests = queue.Queue()
+    read(8)
+    worker._cleanup_remote_engine.assert_not_called()
+    assert worker._nixl_handshake.call_count == 1
+    read(9)  # Registered again since: load the new metadata.
+    worker._cleanup_remote_engine.assert_called_once()
+    assert worker._nixl_handshake.call_count == 2
+
+
 def test_mixed_memory_read_notifies_after_both_transfers_finish(recv_worker):
     worker = recv_worker
     worker._desc_is_dram_by_block_size = {16: np.array([True, True, False, False])}

@@ -1257,6 +1257,8 @@ class NixlBaseConnectorWorker:
         self._handshake_futures: dict[
             EngineId, Future[tuple[dict[tuple[int, int], str], float]]
         ] = {}
+        # Registration generation of each remote engine's loaded agent.
+        self._remote_registration_generations: dict[EngineId, int] = {}
         # Protects _handshake_futures and _remote_agents.
         self._handshake_lock = threading.RLock()
 
@@ -1738,6 +1740,7 @@ class NixlBaseConnectorWorker:
         dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
+        registration_generation: int = 0,
     ) -> Future[tuple[dict[tuple[int, int], str], float]] | None:
         """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
@@ -1754,6 +1757,16 @@ class NixlBaseConnectorWorker:
             fut = self._handshake_futures.get(engine_id)
             if fut is not None:
                 return fut
+            # The metadata fetched from here on is at least this new, so the
+            # first read of this generation need not release the agent and
+            # handshake again. NIXL >= 1.6 force-closes a released connection
+            # without telling the peer, which breaks the next one.
+            if registration_generation > self._remote_registration_generations.get(
+                engine_id, 0
+            ):
+                self._remote_registration_generations[engine_id] = (
+                    registration_generation
+                )
             fut = self._handshake_initiation_executor.submit(
                 self._nixl_handshake,
                 host,
@@ -4099,6 +4112,7 @@ class NixlBaseConnectorWorker:
                     hb_info.dcp_size,
                     hb_info.pp_size,
                     self._hb_handshake_notif_only and hb_info.pp_size > 1,
+                    registration_generation=hb_info.registration_generation,
                 )
                 is not None
             ):

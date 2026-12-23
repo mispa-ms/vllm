@@ -279,6 +279,8 @@ class HeartbeatInfo:
     # remote req id -> (exported lease deadline, seconds per renewal), when the
     # remote exports both; used to model the lease (`_record_heartbeat_sent`).
     leases: dict[ReqId, tuple[float, int]] = field(default_factory=dict)
+    # Newest `RemoteMeta.registration_generation` among the engine's requests.
+    registration_generation: int = 0
 
 
 @dataclass(slots=True)

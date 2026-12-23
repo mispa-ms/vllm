@@ -50,8 +50,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        # Registration generation of each remote engine's loaded agent.
-        self._remote_registration_generations: dict[EngineId, int] = {}
         # READs waiting for their step fence: (req_id, meta, event), in order.
         self._fenced_reads: list[tuple[str, ReqMeta, Any]] = []
         # Read a request again once, after its remote re-handshakes, when its read
