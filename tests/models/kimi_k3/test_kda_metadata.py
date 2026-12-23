@@ -133,8 +133,8 @@ def _make_builder(
     builder = builder_cls(
         kv_cache_spec=MambaSpec(
             block_size=BLOCK_SIZE,
-            shapes=((16, 64),),
-            dtypes=(torch.float16,),
+            shapes=((16, 64), (2, 8, 8)),
+            dtypes=(torch.float16, torch.float32),
         ),
         layer_names=["layer.0"],
         vllm_config=vllm_config,

@@ -22,6 +22,7 @@ import vllm.envs as envs
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from ..common.host import fake, prepare_shared_carveout, stream, to_cute
+from ..common.policy import tp16_low_latency
 from ..gemm.projection import PreparedProjection, weight_map
 from ..mla.query import MlaQuery
 from ..mla.query_wide import MlaAbsorb, MlaQuant, absorb_bmm, fi_heads, split_query
@@ -31,6 +32,22 @@ from .index import DIM, HEADS, DsaIndex
 from .overlap import QueryNorm, QueryWait
 
 QUERY_HEADS = 64  # FlashMLA sparse FP8 decode reads 64 or 128 query heads
+# VLLM_KIMI_K3_HYBRID_WIDE_DECODE: the split query's Q_B and the indexer's wq_b read
+# the same q_c rows, so they run as one cuBLAS GEMM over [Q_B; wq_b] (the layer's two
+# weights become views of one packed weight: no extra memory) into [B, H * 192 + HEADS
+# * DIM] rows, read in place by the absorption (Q_B columns) and DsaIndex (wq_b
+# columns). One launch and one weight stream instead of two.
+QB_MERGED = envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE
+
+
+def merged_query(heads, batch, dcp, fp8):
+    """Whether `batch` rows run QB_MERGED's packed [Q_B; wq_b] GEMM."""
+    return QB_MERGED and runs_split(heads, batch, dcp, fp8)
+
+
+def merged_pitch(heads):
+    """The row pitch of QB_MERGED's rows: H * 192 Q_B columns, then wq_b's."""
+    return heads * 192 + HEADS * DIM
 
 
 def gate_columns(heads):
@@ -132,7 +149,10 @@ def compile_query(
             None if overlap in ("fork", "late") else compile_norm(batch, heads, pitch)
         )
         box = (dcp, q_heads, cap) if dcp else None
-        absorb = compile_absorb(batch, heads, pitch, fakes, fp8, nvfp4, release, box)
+        q_pitch = merged_pitch(heads) if merged_query(heads, batch, dcp, fp8) else 0
+        absorb = compile_absorb(
+            batch, heads, pitch, fakes, fp8, nvfp4, release, box, q_pitch
+        )
         return WideQuery(norm, absorb, absorb_bmm(heads, batch))
     if fp8:
         query = fake((batch, heads, 576), (heads * 576, 576, 1), torch.uint8)
@@ -169,9 +189,12 @@ def compile_query(
     return kernel
 
 
-def compile_absorb(batch, heads, pitch, fakes, fp8, nvfp4, release, box=None):
+def compile_absorb(
+    batch, heads, pitch, fakes, fp8, nvfp4, release, box=None, q_pitch=0
+):
     """MlaAbsorb of one batch of rows (query_wide); `box`: (DCP size, the q
-    mailbox's padded heads, its rows) to publish into under DCP."""
+    mailbox's padded heads, its rows) to publish into under DCP; `q_pitch`: the
+    Q_B rows' pitch (QB_MERGED's packed rows)."""
     qnorm, kvnorm, _, uk, kv = fakes
     scalar = fake((1,), (1,), torch.float32, 4)
     if fp8:  # the first ``heads`` of the head-padded FlashInfer query rows
@@ -180,7 +203,7 @@ def compile_absorb(batch, heads, pitch, fakes, fp8, nvfp4, release, box=None):
     else:
         query = fake((batch, QUERY_HEADS, 576), (QUERY_HEADS * 576, 576, 1))
     projected = fake((batch, pitch), (pitch, 1))
-    q_rows = fake((batch, heads * 192), (heads * 192, 1))
+    q_rows = fake((batch, heads * 192), (q_pitch or heads * 192, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
     dcp, q_heads, cap = box or (0, 0, 0)
     kind = MlaAbsorb
@@ -232,14 +255,15 @@ def compile_norm(batch, heads, pitch):
 
 
 @cache
-def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64):
+def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64, max_ctas=32):
     """QueryWait of one batch of rows under DCP (else None; `cap`: the q mailbox
-    rows). Shared by every DSA layer: the mailbox is a launch argument."""
+    rows; `max_ctas`: its CTA cap, QueryWait). Shared by every DSA layer: the
+    mailbox is a launch argument."""
     if not dcp:
         return None
     q_bytes = 1 if fp8 else 2
     mailbox = fake((cap, q_heads, 576 * q_bytes), None, torch.uint8)
-    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes)
+    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes, max_ctas)
     return cute.compile(wait, mailbox, make_fake_stream())
 
 
@@ -268,26 +292,30 @@ def compile_front(
     index_kv,
     device,
     normalized=False,
+    w_dtype=torch.bfloat16,
 ):
     """The fused index front of one batch of rows (`wq`, `index_kv`: the
     layouts of the wq_b weight and the indexer cache): from the packed rows (q_a
     RMSNorm, wq_b, DsaIndex), or (`normalized`: IndexFrontMma only) from the q_c
     rows. Shared by every DSA layer of those layouts: the weight, cache and outputs
-    are launch arguments."""
+    are launch arguments. `w_dtype`: the head weights' (FP32 for FP32 indexer
+    logits)."""
     kind, mx = front_kernel(batch), mqa_logits_use_mx_scales()
     args = batch, heads, pitch, wq, index_kv, device, normalized
-    return _compile_front(*args, kind, mx)
+    return _compile_front(*args, kind, mx, w_dtype)
 
 
 @cache
-def _compile_front(batch, heads, pitch, wq, index_kv, device, normalized, kind, mx):
+def _compile_front(
+    batch, heads, pitch, wq, index_kv, device, normalized, kind, mx, w_dtype
+):
     _, key = gate_columns(heads)
     wq, index_kv = fake(*wq), fake(*index_kv)
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
+    w_out = fake((batch, HEADS), None, w_dtype, 4)
     eps = cutlass.Float32(1e-6)
     tail = (norm, norm, index_kv, slots, q_out, w_out, eps, eps)
     if kind == "cluster" and not normalized:
@@ -308,19 +336,29 @@ def _compile_front(batch, heads, pitch, wq, index_kv, device, normalized, kind, 
     return prepare_shared_carveout(kernel, device, 100)
 
 
-def compile_index(batch, heads, pitch, index_kv):
-    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake)."""
+def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16, iq_pitch=0):
+    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake);
+    `w_dtype`: the head weights' (FP32 for FP32 indexer logits); `iq_pitch`: the
+    wq_b rows' pitch (QB_MERGED's packed rows)."""
     _, key = gate_columns(heads)
     index = DsaIndex(key, key + DIM, mx=mqa_logits_use_mx_scales())
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
-    iq = fake((batch, HEADS * DIM), (HEADS * DIM, 1))
+    iq = fake((batch, HEADS * DIM), (iq_pitch or HEADS * DIM, 1))
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
+    w_out = fake((batch, HEADS), None, w_dtype, 4)
     eps = cutlass.Float32(1e-6)
     i_args = (projected, iq, norm, norm, index_kv, slots, q_out, w_out, eps)
     return cute.compile(index, *i_args, make_fake_stream())
+
+
+# K31_TP16_INDEXER: the TP16 x DCP16 8-row indexer chain (IndexFront here, the
+# scorer / select / merge in IndexerStage.merge_rows) from indexer_tp16, bitwise
+# equal to the default chain. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+_TP16_INDEXER = tp16_low_latency("K31_TP16_INDEXER")
+if _TP16_INDEXER:
+    from .indexer_tp16 import glue as _tp16_glue
 
 
 class QueryStage:
@@ -333,6 +371,21 @@ class QueryStage:
         wrapper = attention.mla_attn
         layer, self.indexer = wrapper.mla_attn, attention.dsa_indexer
         self.heads, self.pitches = layer.W_UK_T.shape[0], pitches
+        # The split query's batches (split_query: TP1 at every batch, TP8 at wide
+        # ones). QB_MERGED packs [Q_B; wq_b] into one weight here, before any view or
+        # TMA map of the two below: the layer's weights become views of it and the
+        # old copies are freed (no extra memory, no stale copy for other batches).
+        split = [b for b in pitches if runs_split(self.heads, b, dcp, fp8)]
+        self.merged = {b for b in split if merged_query(self.heads, b, dcp, fp8)}
+        self.n_q = self.heads * 192
+        if self.merged:
+            q_b, wq_b = wrapper.q_b_proj.weight, attention.dsa_indexer.wq_index.weight
+            packed = getattr(attention, "packed_query", None)
+            if packed is None:
+                packed = torch.cat([q_b.data, wq_b.data])
+                q_b.data, wq_b.data = packed[: self.n_q], packed[self.n_q :]
+                attention.packed_query = packed
+            self.packed_query = packed
         norms = wrapper.q_a_layernorm.weight, wrapper.kv_a_layernorm.weight
         self.weights: tuple = (*norms, wrapper.q_b_proj.weight, layer.W_UK_T)
         self.weights += (layer.W_UV,)
@@ -363,10 +416,13 @@ class QueryStage:
         self.wq_view = to_cute(wq)
         # The fused index front's weight TMA map (128-row boxes: one head).
         self.wq_map = weight_map(wq, 128)
-        # The split query's Q_B projection and its rows (split_query: TP1 at every
-        # batch, TP8 at wide ones).
+        # The split query's Q_B projection and its rows.
         self.q_projection = self.q_rows = None
-        split = [b for b in pitches if runs_split(self.heads, b, dcp, fp8)]
+        if self.merged:
+            columns = merged_pitch(self.heads)
+            packed = self.packed_query
+            assert packed.shape[0] == columns, (packed.shape, columns)
+            self.merged_rows = q_rows_buffer(device, max(pitches), columns)
         if split:
             q_b = self.weights[2]
             policies = q_b_policies(sorted(split), self.heads)
@@ -374,10 +430,21 @@ class QueryStage:
             self.q_rows = q_rows_buffer(device, max(pitches), q_b.shape[0])
             if any(absorb_bmm(self.heads, b) for b in split):
                 absorb_rows(device, max(pitches), self.heads)
+        if _TP16_INDEXER:
+            eps = wrapper.q_a_layernorm.variance_epsilon
+            _tp16_glue.register_query_stage(self, eps, knorm.eps)
 
-    def run_query(self, kernel, projected, cache, slots, publish=()):
+    def run_merged(self, batch):
+        """QB_MERGED: q_c @ [Q_B; wq_b]^T -> the packed rows (cuBLAS)."""
+        rows = self.merged_rows[:batch]
+        torch.mm(self.qc[:batch], self.packed_query.t(), out=rows)
+        return rows
+
+    def run_query(self, kernel, projected, cache, slots, publish=(), project=True):
         """MlaQuery: query rows, the KV insert at `slots` and q_c (`publish`:
-        the q mailbox, its multicast address and this rank, under DCP)."""
+        the q mailbox, its multicast address and this rank, under DCP;
+        `project`: QB_MERGED rows run their packed GEMM here, else the caller
+        already ran it)."""
         batch, s = projected.shape[0], stream(self.device)
         qnorm, kvnorm, qb, uk, _ = self.views
         kv = to_cute(cache.view(torch.uint8))
@@ -388,7 +455,12 @@ class QueryStage:
             assert self.q_projection is not None and self.q_rows is not None
             if kernel.norm is not None:
                 self.run_norm(kernel.norm, projected)
-            rows = self.q_projection.run(self.qc[:batch], self.q_rows[:batch])
+            if batch in self.merged:  # QB_MERGED: the packed GEMM's Q_B columns
+                if project:
+                    self.run_merged(batch)
+                rows = self.merged_rows[:batch, : self.n_q]
+            else:
+                rows = self.q_projection.run(self.qc[:batch], self.q_rows[:batch])
             if kernel.bmm:  # W_UK as the stock decode's bmm over the heads
                 heads = self.heads
                 latent = absorb_rows(self.device, max(self.pitches), heads)
@@ -414,6 +486,12 @@ class QueryStage:
         """The fused index front: the FP8 indexer query and head weights straight
         from the packed rows (`normalized`: from the q_c rows), and the key into
         the indexer cache."""
+        if (
+            _TP16_INDEXER
+            and not normalized
+            and _tp16_glue.try_front(self, projected, index_slots)
+        ):
+            return
         batch, s = projected.shape[0], stream(self.device)
         rows = to_cute(self.q_fp8[:batch]), to_cute(self.head_w[:batch], 4)
         key = to_cute(self.indexer.k_cache.kv_cache), to_cute(index_slots[:batch], 8)
@@ -429,7 +507,10 @@ class QueryStage:
         """wq_b, then the FP8 indexer query and head weights and the key into the
         indexer cache."""
         batch = projected.shape[0]
-        iq = self.index_projection.run(self.qc[:batch], self.iq[:batch])
+        if batch in self.merged:  # QB_MERGED: the packed GEMM's wq_b columns
+            iq = self.merged_rows[:batch, self.n_q :]
+        else:
+            iq = self.index_projection.run(self.qc[:batch], self.iq[:batch])
         rows = to_cute(self.q_fp8[:batch]), to_cute(self.head_w[:batch], 4)
         key = to_cute(self.indexer.k_cache.kv_cache), to_cute(index_slots[:batch], 8)
         s = stream(self.device)

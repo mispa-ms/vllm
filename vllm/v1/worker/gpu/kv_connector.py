@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -219,6 +220,7 @@ class ActiveKVConnector(KVConnector):
         self._last_step_time = time.monotonic()
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
+        step_fence.record_pre_forward()
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata

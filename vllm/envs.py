@@ -237,9 +237,30 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_HYBRID_WIDE_DECODE: bool = False
+    VLLM_PD_ROLE: str = ""
+    VLLM_K31_SERVED_DEFAULTS: bool = True
+    VLLM_KV_TRANSFER_STEP_FENCE: bool = True
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
+    VLLM_KIMI_K3_VERIFY_ROWS: int = 0
+    VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
+    VLLM_KIMI_K3_PREFILL_SHARED_GU: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ: bool = False
+    VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: bool = False
+    VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT: bool = True
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_KIMI_K3_DEP_SPLITK_GEMMS: bool = True
+    VLLM_KIMI_K3_FULL_STEP_112_ROWS: bool | None = None
+    VLLM_KIMI_K3_KDA_SPLIT_WS: bool | None = None
+    VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS: bool | None = None
+    VLLM_KIMI_K3_MARKOV_SHARD_ROWS: int | None = None
+    VLLM_MLA_FUSED_Q_QUANT_PAD: bool = False
+    VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
+    VLLM_MLA_FUSED_Q_ABSORB: bool = False
+    VLLM_LONG_PREFILL_FILL_BUDGET: bool = False
+    VLLM_SHORT_PREFILL_FIRST: str = ""
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -272,6 +293,9 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_BOOTSTRAP_PORT: int = 8998
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
+    VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS: bool = False
+    VLLM_MOONCAKE_TAIL_GC_DELAY_S: float = 65.0
+    VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -1169,7 +1193,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum size (in MB) for logits tensor in sparse MLA indexer prefill chunks.
     # Bounds the [M, N] float32 logits tensor to prevent CUDA OOM.
-    # Default: 512 MB
+    # Default: 512 MB; 2048 for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
@@ -1866,14 +1891,109 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
     ),
-    # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
-    # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
+    # Kimi K3 hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE) serving wide batches (about
+    # 150-200 verify rows per DP group): QueryWait polls on 64 CTAs beside the
+    # indexer, the query absorption runs as the bmm at every head and row count, the
+    # split query's Q_B and the indexer's wq_b run as one GEMM over a packed weight,
+    # the TP8 x DCP8 target-logits head gather and the drafter's sharded Markov
+    # sampling serve up to 112 rows, and the dense (non-MoE) MLP layers run TP-sharded
+    # with one all-reduce instead of replicated. The bmm absorption, the packed GEMM
+    # and the dense all-reduce change the rounding order (same math).
+    "VLLM_KIMI_K3_HYBRID_WIDE_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_HYBRID_WIDE_DECODE", "0"))
+    ),
+    # Role of this engine in a P/D disaggregated deployment: "prefill" or
+    # "decode". Keys the role-dependent serving defaults of Kimi K3 P/D
+    # deployments (vllm/k31_served_defaults.py). Empty (default): taken from
+    # --kv-transfer-config (kv_producer -> prefill, kv_consumer -> decode). Set it
+    # when the connectors are kv_both on both sides.
+    "VLLM_PD_ROLE": env_with_choices("VLLM_PD_ROLE", "", ["", "prefill", "decode"]),
+    # Kimi K3 P/D deployments: before the engine starts, fill in the per-role
+    # serving defaults of vllm/k31_served_defaults.py for the role in VLLM_PD_ROLE
+    # (or the KV roles). A variable the user sets keeps its value. 0 = off.
+    "VLLM_K31_SERVED_DEFAULTS": lambda: (
+        os.getenv("VLLM_K31_SERVED_DEFAULTS", "1") == "1"
+    ),
+    # KV transfers into newly allocated blocks, and pushes out of a finished
+    # request's blocks, wait for the GPU work enqueued before the step that handed
+    # them over (vllm/distributed/kv_transfer/kv_connector/v1/step_fence.py).
+    # 0 = off.
+    "VLLM_KV_TRANSFER_STEP_FENCE": lambda: (
+        os.getenv("VLLM_KV_TRANSFER_STEP_FENCE", "1") == "1"
+    ),
+    # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
+    # decode at 1-11 requests per engine, 5-55 verify rows) and TP16 x DCP16
+    # instances that serve one request: turn on the measured low-latency entries
+    # of the specialized decode step (DSA attention chain: the tensor-core sparse
     # decode, the DCP8 value spread, top-k digits and local split, the scorer
-    # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
-    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
-    # reduction order. Validated on GB300 only.
+    # prefetch and tile schedule, 40-row query tiles; KdaSplitB and its
+    # token-owned variant (same bits), four-CTA KDA clusters and merged KDA
+    # flushes; the o_proj options; MoE front/experts/tail,
+    # the TP16 published MoE tails; next-layer prefetch; the TP8 x DCP8
+    # target-logits HeadGather), the drafter's fused linears, all-reduce + RMSNorm
+    # and (TP16) one-launch Markov draft steps, the one-launch next-step
+    # preparation of the GPU model runner and the deferred prompt release after
+    # a response ends. TP16 engines also take the TP16 indexer chain, routed
+    # experts, MoE tail, fused o_proj and fused sparse attention + DcpValue
+    # kernels (K31_TP16_*, vllm/k31_served_defaults.py). Each entry keeps its own
+    # eligibility checks; other TP/DCP sizes and row counts are unchanged. Some
+    # change the reduction order. Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
+    # Kimi K3 specialized decode: verify rows per request (1 + speculative
+    # tokens). The per-batch policy tables are indexed by multiples of 5 rows;
+    # with 6 (k = 5), rows that only 6-token steps have take the entry of the
+    # nearest multiple of 5. Other values remap nothing. Unset: 6 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE and k = 5 (vllm/k31_served_defaults.py),
+    # else 0 (no remapped rows). A value set here is kept.
+    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")),
+    # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
+    # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection
+    # in one SM100 GEMM launch (bitwise equal to the stock cuBLAS GEMMs +
+    # situ_and_mul at the token counts it serves). On for Kimi K3 P/D prefill
+    # engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FRONT_SITU_GEMM": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FRONT_SITU_GEMM", "0"))
+    ),
+    # Kimi K3 MegaMoE layers with an MXFP8 shared expert: run its gate_up GEMM,
+    # SiTU-and-mul and the down projection's MXFP8 activation quantization as one
+    # SM100 GEMM launch (bitwise equal to the stock module; enabled only after an
+    # init probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_SHARED_GU": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_SHARED_GU", "0"))
+    ),
+    # Kimi K3 KDA layers with an MXFP8 o_proj: run the gated o_norm and the
+    # o_proj's MXFP8 activation quantization as one kernel (bitwise equal to the
+    # stock pair; enabled per layer only after a probe matches it). On for Kimi
+    # K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT", "0"))
+    ),
+    # Kimi K3 KDA layers on FlashInfer's persistent FP32 prefill route: run the
+    # causal conv1d in the MXFP8 in_proj GEMM epilogue on pure-prefill steps of at
+    # least 6656 tokens (bitwise equal to the stock in_proj + conv; enabled per
+    # layer only after a probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ", "0"))
+    ),
+    # Kimi K3 KDA layers with the FlashKDA prefill backend: run eager prefill
+    # through FlashInfer's CuTe DSL KDA prefill kernel, which keeps the FP32
+    # recurrent state, instead of FlashKDA. Same recurrence; the outputs and
+    # states are not bitwise equal to FlashKDA. Graph capture and checkpoint
+    # offsets that are not multiples of 32 keep FlashKDA. On for Kimi K3 P/D
+    # prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL", "0"))
+    ),
+    # With VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: batches without prefix
+    # checkpoints use FlashInfer's persistent KDA prefill kernel, launched with
+    # a schedule built from host offsets once per step. 0 keeps the CuTe DSL
+    # chunked kernel for every batch.
+    "VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT", "1"))
     ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
@@ -1885,6 +2005,74 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Kimi K3 specialized decode at DEP (TP1 attention + EP MoE): the BF16
+    # projections the DEP step prepares (DSA input projection, q_b / wq_b and
+    # o_proj, MoE router and latent down projection) and its MXFP8 linears (KDA
+    # in_proj / o_proj, shared expert) run on the engine measured per weight
+    # shape and row count: a cluster split-K CuTe DSL GEMM with all of the
+    # step's rows in one token tile, cuBLAS / cuBLASLt, or the default kernel.
+    # FP32 accumulation throughout; only the split-K summation order differs.
+    # 0 keeps the default kernels.
+    "VLLM_KIMI_K3_DEP_SPLITK_GEMMS": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
+    ),
+    # Kimi K3 specialized decode: TP8 verify steps of 65-112 rows run the full
+    # step. Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off; other
+    # engines (not TP8, or expert parallel) get 0 (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FULL_STEP_112_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
+    ),
+    # Kimi K3 specialized decode: the KDA steps that take the fused WS kernel run
+    # its prep + scan split (bitwise equal). Unset: on with
+    # VLLM_KIMI_K3_HYBRID_EP_MOE or VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+    "VLLM_KIMI_K3_KDA_SPLIT_WS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_KDA_SPLIT_WS")
+    ),
+    # Kimi K3 specialized decode: the TP8 MoE tail's direct-poll entry reaches 32
+    # rows (same output bits). Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+    "VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS")
+    ),
+    # Kimi K3 TP Markov drafter: the most sampled rows its sharded path serves.
+    # Unset: 256 with VLLM_KIMI_K3_HYBRID_EP_MOE, 320 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else 0 (its built-in cap).
+    "VLLM_KIMI_K3_MARKOV_SHARD_ROWS": lambda: maybe_convert_int(
+        os.getenv("VLLM_KIMI_K3_MARKOV_SHARD_ROWS")
+    ),
+    # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
+    # build the padded fp8 query in one kernel instead of a RoPE copy, the
+    # static fp8 quant and a head-padding copy. Bitwise identical. Off by
+    # default; on for Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_Q_QUANT_PAD": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_Q_QUANT_PAD", "0"))
+    ),
+    # MLA output gate (Kimi-K3 g_proj): apply `attn_out * gate.sigmoid()` in
+    # one kernel instead of two. Bitwise identical. Off by default; on for
+    # Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_OUTPUT_GATE": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_OUTPUT_GATE", "0"))
+    ),
+    # With the fused fp8 query (as VLLM_MLA_FUSED_Q_QUANT_PAD, which it
+    # implies), also absorb the NoPE query (the W_UK_T bmm) in the same kernel.
+    # Bitwise identical. Off by default; on for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_Q_ABSORB": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_Q_ABSORB", "0"))
+    ),
+    # Scheduler: when a step still has token budget after the WAITING pass, give
+    # it to RUNNING prefill chunks that the (adaptive) long-prefill threshold
+    # cut. Only chunk boundaries move; off by default while it is measured.
+    "VLLM_LONG_PREFILL_FILL_BUDGET": lambda: bool(
+        int(os.getenv("VLLM_LONG_PREFILL_FILL_BUDGET", "0"))
+    ),
+    # Scheduler: `<short_tokens>[:<reserve_fraction>]` admits WAITING requests
+    # with at most <short_tokens> uncached prefill tokens first and has long
+    # RUNNING prefill chunks leave them up to <reserve_fraction> (default 0.5)
+    # of the step budget; see vllm/v1/core/sched/short_prefill_first.py. Empty
+    # (the default) keeps FCFS admission. Implies VLLM_LONG_PREFILL_FILL_BUDGET.
+    # A WAITING request that has waited 120 s goes ahead of the short ones, so
+    # a long prompt is delayed by at most that bound rather than starved.
+    "VLLM_SHORT_PREFILL_FIRST": lambda: os.getenv("VLLM_SHORT_PREFILL_FIRST", ""),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
@@ -2025,6 +2213,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # hit loads. Requires Mooncake >= 0.3.14.
     "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "False").lower()
+        in ("true", "1")
+    ),
+    # Remove a partial-tail key that a request loaded once the request stores
+    # its own, longer tail. Each multi-turn prompt then keeps one tail in the
+    # store instead of one per turn.
+    "VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS": lambda: (
+        os.getenv("VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS", "False").lower()
+        in ("true", "1")
+    ),
+    # Seconds to wait before removing a superseded tail key. Keep it above the
+    # Mooncake master's KV lease TTL so readers that leased the key finish first.
+    "VLLM_MOONCAKE_TAIL_GC_DELAY_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_TAIL_GC_DELAY_S", "65")
+    ),
+    # With VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS, keep the tail a request
+    # loaded and remove the older tails stored along its prompt instead, so a
+    # prompt that branches back one turn still hits.
+    "VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL": lambda: (
+        os.getenv("VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL", "False").lower()
         in ("true", "1")
     ),
     # Number of parallel KV-load receive threads per worker rank. Lets the

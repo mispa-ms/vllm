@@ -5,7 +5,8 @@ stages over the packed MLA cache and the indexer cache (64-entry pages):
 
   query stage      MlaQuery (dsa) -> wq_b -> DsaIndex (query_stage.py)
   indexer stage    TP on FlashInfer: the fused decode indexer (indexer.py: scores,
-                   exact top-k and the physical rows in two PDL-chained kernels);
+                   exact top-k and the physical rows in two PDL-chained kernels;
+                   BF16 logits, or FP32 with FP32 head weights: select2.py);
                    DCP with the #63 merge: its scorer and local top-N select
                    feed the merge (indexer_stage.py); else the stock decode
                    scoring and top-k (indexer_stage.py)
@@ -37,7 +38,10 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
+
 from ..common.host import fake, layout, stream, to_cute
+from ..common.policy import tp16_low_latency
 from ..mla.dcp import PROJECTED
 from ..mla.prepared import pad_requests
 from ..mla.query_wide import fi_heads
@@ -53,6 +57,7 @@ from .dcp_stage import (
     run_value,
 )
 from .indexer import PAGE as INDEX_PAGE
+from .indexer import MAX_REQUESTS as FUSED_MAX_REQUESTS
 from .indexer import FusedIndexer
 from .indexer import reserve as reserve_fused_indexer
 from .indexer import static_unsupported as fused_indexer_static_unsupported
@@ -64,6 +69,7 @@ from .overlap import (
     MODES,
     NORM,
     QUERY_OVERLAP_UNFUSED,
+    QW_CTAS,
     overlap_for,
     query_after_front,
     side_stream,
@@ -77,6 +83,8 @@ from .query_stage import (
     compile_query,
     compile_wait,
     gate_columns,
+    merged_pitch,
+    merged_query,
     runs_split,
 )
 from .topk_exchange import reserve as reserve_exchange
@@ -118,6 +126,11 @@ FUSED_INDEX = 64
 # The q = 8 scorer with the split epilogue (score_epilogue: one accumulator, two
 # epilogue warpgroups) lets the fused indexer serve q = 8 at TP too.
 FUSED_TP_MAX_Q = 8
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: from this many rows the forked QueryWait polls
+# the q mailbox on every SM instead of 32 CTAs. Beside the indexer its 32 CTAs end
+# after the top-k merge at these widths, so the sparse decode waits on the poll;
+# only the launch shape changes.
+QUERY_WAIT_WIDE_FROM = 80 if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else 1 << 30
 
 
 @cache
@@ -140,6 +153,7 @@ def compile_core(
     release=True,
     pushed=False,
     query_pdl=True,
+    w_dtype=torch.bfloat16,
 ):
     """CuTe kernels (query, index, value) of one batch of rows (`q` per request).
     `specs`: the layouts of the weights, the MLA cache and the indexer cache.
@@ -152,7 +166,8 @@ def compile_core(
     cache (FlashInfer prims_ts). `overlap`: the query overlap mode (overlap.py).
     `partials`: the DcpBox's partial rows. `release`: the query launches the
     next kernel early (PDL). `pushed`: DcpValue only merges (the sparse decode
-    pushes the rows, attn_sparse). `query_pdl`: the query launches with PDL."""
+    pushes the rows, attn_sparse). `query_pdl`: the query launches with PDL.
+    `w_dtype`: the indexer head weights' dtype (FP32 for FP32 indexer logits)."""
     qnorm, kvnorm, qb, uk, uv, kv, index_kv = (
         fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
         for shape, stride, dtype in specs
@@ -175,7 +190,8 @@ def compile_core(
             release=release,
             pdl=query_pdl,
         )
-        index_kernel = compile_index(batch, heads, pitch, index_kv)
+        iq_pitch = merged_pitch(heads) if merged_query(heads, batch, dcp, fp8) else 0
+        index_kernel = compile_index(batch, heads, pitch, index_kv, w_dtype, iq_pitch)
         if dcp:
             args = heads, dcp, batch, specs[4], pitch, device, sms, q, q_heads
             value_kernel = compile_dcp_value(
@@ -224,8 +240,10 @@ def kv_cache_blocks():
 
 class PreparedDsa:
     """One K3.1 DSA layer. `attention`: the KimiK3DSAAttention; `pitches`: the
-    packed projection pitch per batch; `queries`: the query lengths q (1 + the
-    draft length under DSpark verify) prepared for every batch divisible by q;
+    packed projection pitch per batch; `scratch`: the shared rows (dsa_scratch),
+    whose head weights' dtype is the indexer logits' (FP32 or BF16); `queries`:
+    the query lengths q (1 + the draft length under DSpark verify) prepared for
+    every batch divisible by q;
     `kernels`: the FlashInfer sparse MLA kernels to pick from per batch (default:
     attn_fi.fi_kernels); `prims_ts_rows`: the prims_ts plans' row capacities
     (default: every batch on its own plan);
@@ -282,6 +300,11 @@ class PreparedDsa:
         self.query_stage = QueryStage(
             attention, pitches, shared, self.fp8, self.nvfp4, dcp_size
         )
+        # The indexer logits' dtype: the head weights' (FP32 where the build
+        # follows the indexer's FP32 logits: the DEP decode, dsa_scratch).
+        self.logits_dtype = self.query_stage.head_w.dtype
+        f32 = self.logits_dtype == torch.float32
+        assert not (f32 and self.dcp > 1), "FP32 indexer logits: DCP 1 only"
         # Under DCP on FlashInfer: the #63 merge's owned-row outputs (indexer_stage).
         merge_rows = max(pitches) if self.dcp > 1 and self.fp8 else 0
         self.indexer_stage = IndexerStage(self.indexer, merge_rows)
@@ -292,7 +315,16 @@ class PreparedDsa:
         if self.indexer_stage.local_topk:
             args = dcp.group, self.device, dcp.size, dcp.rank, dcp.cap
             self.exchange = reserve_exchange(*args, self.indexer_stage.local_topk)
-        self.shapes = [(b, q) for b in pitches for q in queries if b % q == 0]
+        # Every batch divisible by q, but none of more requests than the fused
+        # indexer holds (b // q > FUSED_MAX_REQUESTS): such a step needs more running
+        # requests than any deployment admits (e.g. 768 single-token rows), and one
+        # unsupported shape would turn the fused indexer off for all of them.
+        self.shapes = [
+            (b, q)
+            for b in pitches
+            for q in queries
+            if b % q == 0 and b // q <= FUSED_MAX_REQUESTS
+        ]
         self.fi = None
         # The split query (mla.query_wide): TP1 (many heads) at every batch, TP8
         # and DCP8 from SPLIT_FROM rows.
@@ -387,6 +419,7 @@ class PreparedDsa:
                 max(pitches),
                 local_topk,
                 blocks=kv_cache_blocks(),
+                logits_dtype=self.logits_dtype,
             )
         # DCP "proj" partials: every gathered head's W_UV (collective), and the
         # rows of its bmm (dcp_stage.projected_rows).
@@ -411,7 +444,10 @@ class PreparedDsa:
         weights = self.query_stage.weights
         specs = tuple(layout(w) for w in (*weights, *caches))
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
-        unsupported = [fused_indexer_unsupported(self.indexer, *s) for s in self.shapes]
+        f32 = self.logits_dtype == torch.float32
+        unsupported = [
+            fused_indexer_unsupported(self.indexer, *s, f32) for s in self.shapes
+        ]
         fused = self.box is None and self.fp8 and not self.stock_indexer
         fused = fused and not any(unsupported)
         if not fused:  # the late query follows the fused indexer's select
@@ -443,6 +479,7 @@ class PreparedDsa:
                 release=(batch, q) not in self.held(LATE),
                 pushed=pushed,
                 query_pdl=(batch, q) not in self.after_front,
+                w_dtype=self.logits_dtype,
             )
             if overlap != "serial" or batch <= FUSED_INDEX:
                 self.overlap_kernels[batch, q] = self.compile_overlap(
@@ -464,7 +501,9 @@ class PreparedDsa:
             # The select maps keys to rows of the MLA cache's pages (kv.shape[1]
             # tokens: 64, or the hybrid model's attention page, e.g. 9216).
             args = self.indexer, self.shapes, self.device, rows
-            self.fused = FusedIndexer(*args, hold=hold, page=kv.shape[1])
+            self.fused = FusedIndexer(
+                *args, hold=hold, page=kv.shape[1], logits_dtype=self.logits_dtype
+            )
         stage = self.indexer_stage
         if stage.local_topk and not any(unsupported):
             stage.fused = FusedIndexer(
@@ -549,7 +588,11 @@ class PreparedDsa:
         with torch.accelerator.device_index(device.index):
             if self.box is not None:
                 args = batch, self.heads, self.dcp, self.box.q_heads, self.fp8
-                wait = compile_wait(*args, self.box.cap)
+                # In stream order ("wait") QueryWait runs alone: every SM polls.
+                sms = torch.cuda.get_device_properties(device).multi_processor_count
+                wide = mode == "wait" or batch >= QUERY_WAIT_WIDE_FROM
+                ctas = sms if wide else QW_CTAS
+                wait = compile_wait(*args, self.box.cap, ctas)
             norm = None
             if mode in NORM:
                 norm = compile_norm(batch, self.heads, pitch)
@@ -559,7 +602,13 @@ class PreparedDsa:
                 specs = layout(weight), index_spec
                 normalized = mode not in FRONT
                 first = compile_front(
-                    batch, self.heads, pitch, *specs, device.index, normalized
+                    batch,
+                    self.heads,
+                    pitch,
+                    *specs,
+                    device.index,
+                    normalized,
+                    w_dtype=self.logits_dtype,
                 )
         return first, wait, norm
 
@@ -577,23 +626,28 @@ class PreparedDsa:
                 stage.run_norm(norm, projected)
             return lambda: stage.run_query(query, projected, cache, slots)
         mailbox = publish[:1]
+        waiting = None
+        if wait is not None:
+            waiting = lambda: wait(*mailbox, stream(self.device))  # noqa: E731
         if mode == "wait":
             stage.run_query(query, projected, cache, slots, publish)
-            if wait is None:
-                return None
-            return lambda: wait(*mailbox, stream(self.device))
+            return waiting
         main = torch.cuda.current_stream(self.device)
         side = side_stream(self.device.index)
         split = self.split[batch, q]
+        project = True
         if split and mode == "fork":  # the split query projects QueryNorm's q_c
             stage.run_norm(norm, projected)
+            if batch in stage.merged:  # QB_MERGED: the packed GEMM on the main stream
+                stage.run_merged(batch)
+                project = False
         side.wait_stream(main)
         if mode == "fork" and not split:
             stage.run_norm(norm, projected)
         with torch.cuda.stream(side):
-            stage.run_query(query, projected, cache, slots, publish)
-            if wait is not None:
-                wait(*mailbox, stream(self.device))
+            stage.run_query(query, projected, cache, slots, publish, project)
+            if waiting is not None:
+                waiting()
         return lambda: main.wait_stream(side)
 
     def run_index(self, kernel, projected, index_slots, q):
@@ -738,3 +792,14 @@ class PreparedDsa:
             return out
         value(to_cute(latent[:, : self.heads]), uv, gate, lens, to_cute(out), s)
         return out
+
+
+# K31_TP16_SPARSE_DCP: DCP16 8-row steps of one request run the sparse decode and the
+# pushed DcpValue as one fused kernel (sparse_dcp_tp16, bitwise equal). Default on
+# with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+if tp16_low_latency("K31_TP16_SPARSE_DCP"):
+    import sys as _sys
+
+    from . import sparse_dcp_tp16 as _tp16_sparse
+
+    _tp16_sparse.install(_sys.modules[__name__])
