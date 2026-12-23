@@ -296,6 +296,23 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS: bool = False
     VLLM_MOONCAKE_TAIL_GC_DELAY_S: float = 65.0
     VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: bool = False
+    K31_M1: str | None = None
+    K31_M1C: str | None = None
+    K31_MXFP8_FASTQ: str | None = None
+    K31_MXFP8_TACTICS: str | None = None
+    K31_NVFP4_DEPMOE: str | None = None
+    K31_DEPMOE_F3: str | None = None
+    K31_F3: str | None = None
+    K31_DEPMOE_SIDE_PRIO: str | None = None
+    K31_TP16_INDEXER: str | None = None
+    K31_TP16_EXPERTS: str | None = None
+    K31_TP16_TAIL: str | None = None
+    K31_TP16_OPROJ: str | None = None
+    K31_TP16_SPARSE_DCP: str | None = None
+    VLLM_MOONCAKE_SHORT_TAIL_TTL_S: float = 0.0
+    VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS: int = 16384
+    VLLM_MOONCAKE_ALIGNED_STATE_TTL_S: float = 0.0
+    VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS: int = 3
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -2234,6 +2251,61 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL", "False").lower()
         in ("true", "1")
     ),
+    # Kimi K3 MegaMoE decode, NVFP4 routed experts: run the dispatch head of a
+    # launch as its own early kernel (K31_M1), with the route stage of the input
+    # staging inside it (K31_M1C). "1" = on. Unset: on with
+    # VLLM_KIMI_K3_HYBRID_EP_MOE; K31_M1 also on for DEP decode engines
+    # (vllm/k31_served_defaults.py); else off.
+    "K31_M1": lambda: os.getenv("K31_M1"),
+    "K31_M1C": lambda: os.getenv("K31_M1C"),
+    # Kimi K3 MXFP8 linears at decode rows: a one-kernel activation quantizer
+    # (bitwise equal, checked on first use) and fixed GEMM tactics (same bits as
+    # the default tactic). "1" = on. Unset: as K31_M1.
+    "K31_MXFP8_FASTQ": lambda: os.getenv("K31_MXFP8_FASTQ"),
+    "K31_MXFP8_TACTICS": lambda: os.getenv("K31_MXFP8_TACTICS"),
+    # Kimi K3 DEP decode (TP1 attention, experts sharded over the data-parallel
+    # ranks), on there by default (vllm/k31_served_defaults.py), else off.
+    # K31_NVFP4_DEPMOE: prepared MoE step for NVFP4 routed experts with an MXFP8
+    # shared expert. K31_DEPMOE_F3 and K31_F3: fuse the shared expert's SiTU with
+    # the down projection's MXFP8 quantization, as a CuTe DSL and as a CUDA
+    # kernel; each is used only after a bitwise probe. "1" = on.
+    "K31_NVFP4_DEPMOE": lambda: os.getenv("K31_NVFP4_DEPMOE"),
+    "K31_DEPMOE_F3": lambda: os.getenv("K31_DEPMOE_F3"),
+    "K31_F3": lambda: os.getenv("K31_F3"),
+    # With K31_NVFP4_DEPMOE: run the shared expert on its own CUDA stream of this
+    # priority (negative = higher). Default: -2 for DEP decode engines, else unset
+    # (the default side stream).
+    "K31_DEPMOE_SIDE_PRIO": lambda: os.getenv("K31_DEPMOE_SIDE_PRIO"),
+    # Kimi K3 TP16 x DCP16 low-latency decode: the TP16 indexer chain, routed
+    # experts (needs K31_TP16_TAIL), MoE tail, fused o_proj and fused sparse
+    # attention kernels. "0" or empty = off, else on. Default: on for TP16 engines
+    # with VLLM_KIMI_K3_LOW_LATENCY_DECODE (vllm/k31_served_defaults.py).
+    "K31_TP16_INDEXER": lambda: os.getenv("K31_TP16_INDEXER"),
+    "K31_TP16_EXPERTS": lambda: os.getenv("K31_TP16_EXPERTS"),
+    "K31_TP16_TAIL": lambda: os.getenv("K31_TP16_TAIL"),
+    "K31_TP16_OPROJ": lambda: os.getenv("K31_TP16_OPROJ"),
+    "K31_TP16_SPARSE_DCP": lambda: os.getenv("K31_TP16_SPARSE_DCP"),
+    # Mooncake store: seconds after which a rank removes the prompt-tail keys it
+    # put for prompts below VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS (16384) tokens. A
+    # removed key only means recomputation. 0 = keep. Default: 60 for Kimi K3 P/D
+    # engines (vllm/k31_served_defaults.py), else 0. The connector's
+    # `short_tail_ttl_s` extra config overrides it.
+    "VLLM_MOONCAKE_SHORT_TAIL_TTL_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_SHORT_TAIL_TTL_S", "0")
+    ),
+    "VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS", "16384")
+    ),
+    # The same for block-aligned Mamba states at or beyond
+    # VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS (3) blocks. Default: 20 for Kimi
+    # K3 prefill engines, 600 for decode engines, else 0. The connector's
+    # `aligned_state_ttl_s` extra config overrides it.
+    "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_ALIGNED_STATE_TTL_S", "0")
+    ),
+    "VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS": lambda: int(
+        os.getenv("VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS", "3")
+    ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
     # request overlap with the RDMA transfer of another, keeping the transfer
@@ -2974,6 +3046,25 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Read by their modules from os.environ; documented above. They pick
+        # kernels in eager or CUDA graph regions, or store retention.
+        "K31_M1",
+        "K31_M1C",
+        "K31_MXFP8_FASTQ",
+        "K31_MXFP8_TACTICS",
+        "K31_NVFP4_DEPMOE",
+        "K31_DEPMOE_F3",
+        "K31_F3",
+        "K31_DEPMOE_SIDE_PRIO",
+        "K31_TP16_INDEXER",
+        "K31_TP16_EXPERTS",
+        "K31_TP16_TAIL",
+        "K31_TP16_OPROJ",
+        "K31_TP16_SPARSE_DCP",
+        "VLLM_MOONCAKE_SHORT_TAIL_TTL_S",
+        "VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS",
+        "VLLM_MOONCAKE_ALIGNED_STATE_TTL_S",
+        "VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS",
     }
 
     from vllm.config.utils import normalize_value
