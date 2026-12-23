@@ -512,11 +512,15 @@ class FlashInferMoeEp:
             epilogue = FlashInferMoeEpEpilogue()
         ep_group = get_ep_group()
         # The CuTeDSL megakernels broadcast the NVSHMEM unique id over this group
-        # once at start-up, which needs no NCCL communicator for the EP group.
+        # once at start-up, which needs no NCCL communicator for the EP group. The
+        # Kimi K3 one allocates symmetric memory over it, so it gets the device group.
         # DeepGEMM gets the group in get_symm_buffer_for_mega_moe: the device
         # group, as in vLLM's own DeepGEMM MegaMoE.
+        use_kimi_k3 = spec.kernel == "cutedsl" and self._use_kimi_k3(moe, weights)
         process_group = (
-            ep_group.cpu_group if spec.kernel == "cutedsl" else ep_group.device_group
+            ep_group.cpu_group
+            if spec.kernel == "cutedsl" and not use_kimi_k3
+            else ep_group.device_group
         )
         bootstrap = api.BootstrapConfig(
             world_size=ep_group.world_size,
@@ -525,7 +529,7 @@ class FlashInferMoeEp:
             device=torch.accelerator.current_device_index(),
         )
         max_tokens_per_rank = moe.max_num_tokens
-        if spec.kernel == "cutedsl" and self._use_kimi_k3(moe, weights):
+        if use_kimi_k3:
             # Sequence-parallel prefill hands each rank 1/TP of a step's tokens;
             # the Kimi workspace is sized by this capacity (13.45 GiB at 16384),
             # so cap it (VLLM_K31_KIMI_MEGAMOE_CAPACITY).
@@ -567,7 +571,7 @@ class FlashInferMoeEp:
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
             )
-        elif spec.kernel == "cutedsl" and self._use_kimi_k3(moe, weights):
+        elif use_kimi_k3:
             if api.Sm100_KimiK3_MegaMoeConfig is None:
                 raise RuntimeError(
                     "VLLM_K31_KIMI_MEGAMOE=1 needs FlashInfer with "
