@@ -4,6 +4,7 @@
 
 import math
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -19,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _RegionPairs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import GatherJob
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    k31_hdcp_check as _k31_hdcp,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     NixlConnectorMetadata,
@@ -52,6 +56,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # READs waiting for their step fence: (req_id, meta, event), in order.
         self._fenced_reads: list[tuple[str, ReqMeta, Any]] = []
+        # VLLM_K31_PULL_EARLY_FENCE: pre-forward fences of recent steps by
+        # SchedulerOutput.step_seq, in step order (see _k31_recv_fence).
+        self._k31_step_fences: OrderedDict[int, Any] = OrderedDict()
+        self._k31_early_fence_reads = 0
+        self._k31_own_fence_reads = 0
         # Read a request again once, after its remote re-handshakes, when its read
         # failed because the connection was lost (kv_reread_on_disconnect).
         self._reread_on_disconnect = bool(
@@ -71,15 +80,36 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
         self._send_heartbeats(metadata)
+        # DCP pair mode: stop on a peer the handshake found mismatched, and
+        # before any READ wait for earlier steps' exchanges that may still be
+        # rewriting blocks an abort freed and this step's pulls reuse.
+        self._raise_peer_config_mismatch()
+        self._drain_pair_events(metadata)
+        if _k31_hdcp.CKSUM_DIR and metadata.k31_hdcp_cksum:
+            self._k31_hdcp_p_cksum(metadata.k31_hdcp_cksum)
         # READs deferred by earlier steps go first (their fences are older).
         self._post_fenced_reads()
         fence = step_fence.current_event()
+        step_seq = getattr(metadata, "k31_step_seq", None)
+        if step_seq is not None:
+            self._k31_step_fences[step_seq] = fence
+            while len(self._k31_step_fences) > 64:
+                self._k31_step_fences.popitem(last=False)
+        recv_fence_seq = getattr(metadata, "k31_recv_fence_seq", None) or {}
 
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids, self._physical_blocks_per_logical_kv_block
             )
             assert meta.remote is not None
+            if _k31_hdcp.CKSUM_DIR:
+                if self._k31_hdcp_recv is None:
+                    self._k31_hdcp_recv = {}
+                self._k31_hdcp_recv[req_id] = (
+                    meta.remote.request_id,
+                    meta.remote.num_tokens,
+                    meta.local_num_computed_blocks,
+                )
             # Remote block IDs are kept logical here; expanded in
             # _read_blocks_for_req using the remote engine's phys ratio.
             remote_engine_id = meta.remote.engine_id
@@ -99,11 +129,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Aborted cleanup requests have already been removed from the scheduler.
             if meta.awaiting_kvs or any(meta.local_block_ids):
                 self._recving_metadata[req_id] = meta
-            self._read_blocks_when_fenced(req_id, meta, fence)
+                self._k31h_recv_wd().track(req_id)  # [KV-harden]
+            self._read_blocks_when_fenced(
+                req_id, meta, self._k31_recv_fence(recv_fence_seq.get(req_id), fence)
+            )
 
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
-            self._read_blocks_when_fenced(*self._ready_requests.get_nowait(), fence)
+            ready_id, ready_meta = self._ready_requests.get_nowait()
+            # [KV-harden] A recv failed by the watchdog no longer owns its blocks.
+            if self._k31h_recv_wd().was_failed(ready_id):
+                continue
+            self._read_blocks_when_fenced(ready_id, ready_meta, fence)
+        # One zeroing launch for every pull posted above that leaves local
+        # attention pages unwritten (none for pulls that write all of them).
+        self._flush_unwritten_zeroing()
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -147,6 +187,26 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._reqs_to_send[req_id] = expiration_time
 
         self._step_housekeeping()
+
+    def _k31_recv_fence(self, fence_seq: int | None, own_fence: Any) -> Any:
+        """The fence of step `fence_seq` or of a later recorded step (a later
+        pre-forward event covers all GPU work before it), else `own_fence`."""
+        if fence_seq is not None:
+            for seq, event in self._k31_step_fences.items():
+                if seq >= fence_seq:
+                    self._k31_early_fence_reads += 1
+                    if self._k31_early_fence_reads in (1, 10, 100, 1000):
+                        logger.info(
+                            "K31 pull early fence: READ waits for step %d's fence "
+                            "(this step %s); early %d, own %d so far.",
+                            seq,
+                            next(reversed(self._k31_step_fences)),
+                            self._k31_early_fence_reads,
+                            self._k31_own_fence_reads,
+                        )
+                    return event
+        self._k31_own_fence_reads += 1
+        return own_fence
 
     def _read_blocks_when_fenced(self, req_id: str, meta: ReqMeta, fence) -> None:
         # A READ into newly allocated blocks waits for the GPU work of the steps
@@ -341,6 +401,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             return
 
+        # DCP pair mode only: the scheduler expands no block ids otherwise.
+        peer = self._sub_block_peers.get(engine_id)
+        sub_blocks = peer.sub_blocks if peer is not None else 1
+        if self._dcp_pair_exchange is True and self._sub_block_skew(meta, sub_blocks):
+            error = RuntimeError(
+                f"NIXL sub-block skew for {req_id}: the scheduler expanded P's "
+                f"blocks x{meta.remote.sub_blocks}, the handshake with engine "
+                f"{engine_id} found x{sub_blocks}"
+            )
+            self._log_failure(
+                failure_type="sub_block_mismatch",
+                req_id=req_id,
+                msg=str(error),
+                error=error,
+                dst_engine_id=engine_id,
+            )
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, error=error
+            )
+            return
+
         # Update last activity from this remote. Mind that cleanup is done on main
         # thread (this one), so we don't race on this structure.
         self._engine_last_active[engine_id] = time.perf_counter()
@@ -400,6 +481,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 for g in range(num_groups)
             ]
 
+        # Units each group's posted reads write (kernel blocks, or remote-sized
+        # sub-blocks with a block size ratio); the rest are zeroed. Region-mapped
+        # pulls keep their own plan (region_blocks_to_zero).
+        written: list[set[int]] | None = None
+        # Draft groups of a sub-block peer: (group, remote rank, local, remote).
+        draft_reads: list[tuple[int, int, list[int], list[int]]] = []
         if not local_block_ids:
             # Region expansion cannot index empty groups. Pass empty specs to
             # _read_blocks so its existing cache-hit notification path runs.
@@ -491,6 +578,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             ]
         elif not dcp_active and different_block_sizes:
             assert meta.remote.num_tokens is not None
+            written = [set() for _ in local_block_ids]
             meta.remote.block_ids = self._logical_to_kernel_block_ids(
                 meta.remote.block_ids,
                 remote_info.remote_physical_blocks_per_logical,
@@ -513,6 +601,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 for rank in plan.all_source_ranks
             ]
         else:
+            written = [set() for _ in local_block_ids]
             remote_logical_block_ids = meta.remote.block_ids
             meta.remote.block_ids = self._logical_to_kernel_block_ids(
                 remote_logical_block_ids,
@@ -520,6 +609,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
 
             read_specs = []
+            draft_head_handles = self._draft_head_dst_handles.get(engine_id)
             for rank in plan.all_source_ranks:
                 if dcp_active:
                     local_ids = group_ids(meta.local_block_ids, rank)
@@ -528,6 +618,30 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         if not local_ids[g] or not _is_attention_spec(
                             self._group_spec_types[g]
                         ):
+                            continue
+                        if g in self._dcp_replicated_draft_groups:
+                            # A head-sharded draft at DCP 1: every rank holds
+                            # every token of its heads, read from their owners
+                            # (the group's source ranks), paired from the end.
+                            local_ids[g], remote_ids[g] = self._pair_blocks_from_end(
+                                local_ids[g],
+                                remote_ids[g],
+                                self._num_unsharded_group_blocks(
+                                    g, meta.remote.num_tokens
+                                ),
+                            )
+                            if sub_blocks > 1 and local_ids[g]:
+                                # A sub-block's heads are not contiguous: read
+                                # them per head (_read_draft_heads).
+                                assert draft_head_handles is not None
+                                assert rank in draft_head_handles, (
+                                    f"no draft-head dlists for remote rank {rank}"
+                                )
+                                draft_reads.append(
+                                    (g, rank, local_ids[g], remote_ids[g])
+                                )
+                                written[g].update(local_ids[g])
+                                local_ids[g], remote_ids[g] = [], []
                             continue
                         if g in self._dcp_replicated_groups:
                             # Every remote rank holds the whole group: read it
@@ -583,6 +697,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     )
                 )
 
+        # Head reads first, so the main reads below defer P's notification
+        # until every transfer of the request has finished.
+        if draft_reads and not self._read_draft_heads(req_id, engine_id, draft_reads):
+            return
+
         # D may have to perform multiple reads from different remote ranks.
         # Pure MLA reads once because its cache is replicated. Hybrid
         # MLA+SSM still needs one read per SSM source rank. With DCP, pure
@@ -590,6 +709,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if self.use_mla and tp_ratio < 0 and not self._has_mamba and not dcp_active:
             assert len(read_specs) == 1
 
+        # Long PP4 -> DCP8 pulls can exhaust transport resources in a
+        # single READ. Registration divides the peer's logical page into
+        # eight physical sub-blocks. Restrict splitting to this layout.
+        bound_read = (
+            self.dcp_size == 8
+            and len(stages) == 4
+            and peer is not None
+            and peer.block_size == 11264
+            and sub_blocks == 8
+            and remote_info.remote_block_size == 1408
+            and sum(map(len, meta.remote.block_ids)) >= 560
+        )
         for i, spec in enumerate(read_specs):
             remote_block_size = remote_info.remote_block_size
             logger.debug(
@@ -637,26 +768,35 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     local_xfer_side_handle=local_xfer_side_handle,
                     local_dram_handle=local_dram_handle,
                     remote_xfer_side_handle=stage.xfer_side_handles[spec.remote_rank],
-                    expected_consumers=plan.local_consumers,
+                    expected_consumers=plan.consumers_for(spec.remote_rank),
                     awaiting_kvs=meta.awaiting_kvs,
                     region_pairs=stage.pairs,
                     remote_region_num_blocks=stage.region_num_blocks,
                     remote_agent=self._remote_agents[engine_id][
                         (stage.pp_rank, spec.remote_rank)
                     ],
+                    written=written,
+                    defer_notif=bool(draft_reads),
+                    bound_read=bound_read,
                 ):
                     return
+
+        if written is not None:
+            self._queue_unwritten_zeroing(req_id, meta, written, block_size_ratio)
 
         if self.use_mla and tp_ratio < 0 and len(read_specs) == 1:
             # ..but we still need to notify the other remote ranks that we
             # have the blocks we need so they can update the request state.
             # Same thing for DCP (tp_size == dcp_size), so the raw tp_ratio already
             # reflects whether any remote replica is left unchosen.
-            notif_id = f"{meta.remote.request_id}:{plan.local_consumers}".encode()
             remote_agents = self._remote_agents[meta.remote.engine_id]
             for rank_to_notify, agent in remote_agents.items():
                 # Every PP stage of the chosen rank was read and notified.
                 if rank_to_notify[1] != read_specs[0].remote_rank:
+                    notif_id = (
+                        f"{meta.remote.request_id}:"
+                        f"{plan.consumers_for(rank_to_notify[1])}"
+                    ).encode()
                     try:
                         self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
                     except Exception as e:
@@ -821,6 +961,75 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             else:
                 gather.post_round(job)
 
+    def _read_draft_heads(
+        self,
+        request_id: str,
+        engine_id: str,
+        draft_reads: list[tuple[int, int, list[int], list[int]]],
+    ) -> bool:
+        """Post the per-head READs of a sub-block peer's draft groups (see
+        `_draft_head_dlists`), without notifying P. Returns False when the
+        request was routed to failure reporting. Port of VR 8f397367b8."""
+        regions = sorted(self._head_sharded_draft_regions)
+        local_offsets = self._draft_head_region_offsets
+        remote_offsets = self._draft_head_dst_region_offsets[engine_id]
+        handle = None
+        try:
+            for g, rank, local_ids, remote_ids in draft_reads:
+                positions = [
+                    regions.index(r) for r in self._group_region_indices[g] or ()
+                ]
+                local_desc_ids = np.concatenate(
+                    [local_offsets[k] + np.asarray(local_ids) for k in positions]
+                ).astype(np.int32)
+                remote_desc_ids = np.concatenate(
+                    [remote_offsets[k] + np.asarray(remote_ids) for k in positions]
+                ).astype(np.int32)
+                remote_handles = self._draft_head_dst_handles[engine_id][rank]
+                for local_handle, remote_handle in zip(
+                    self._draft_head_src_handles, remote_handles, strict=True
+                ):
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ",
+                        local_handle,
+                        local_desc_ids,
+                        remote_handle,
+                        remote_desc_ids,
+                    )
+                    self.nixl_wrapper.transfer(handle)
+                    self._recving_transfers.setdefault(request_id, []).append(
+                        handle
+                    )
+                    handle = None
+            return True
+        except Exception as e:
+            self._log_failure(
+                failure_type="transfer_setup_failed",
+                req_id=request_id,
+                msg="Draft head read setup failed",
+                error=e,
+                dst_engine_id=engine_id,
+            )
+            if not self._handle_failed_transfer(
+                request_id, handle, self._recv_failures, error=e
+            ):
+                assert handle is not None
+                self._recving_transfers[request_id].append(handle)
+            return False
+
+    @staticmethod
+    def _sub_block_skew(meta: ReqMeta, sub_blocks: int) -> bool:
+        """Whether the scheduler expanded this request's P block ids for a
+        different sub-block count than the handshake found (P/D skew, e.g. an
+        older P that does not advertise its block size): reading would
+        scramble KV. A request with no local blocks (aborted before it was
+        scheduled) never went through the expansion and only notifies P to
+        free its blocks, so it is never skewed."""
+        assert meta.remote is not None
+        return meta.remote.sub_blocks != sub_blocks and any(
+            len(group) > 0 for group in meta.local_block_ids
+        )
+
     def _read_blocks(
         self,
         read_spec: ReadSpec,
@@ -836,6 +1045,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_region_num_blocks: list[int],
         remote_agent: str,
         defer_notif: bool = False,
+        written: list[set[int]] | None = None,
+        bound_read: bool = False,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -845,7 +1056,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         Returns True when the read was posted (or was unnecessary), False
         when the request was routed to failure reporting — the caller must
-        not post further transfers for it.
+        not post further transfers for it. `written` collects, per group, the
+        local units the read writes: kernel blocks, or remote-sized sub-blocks
+        when the remote block is smaller.
         """
         assert self.transfer_topo is not None
         remote_rank = read_spec.remote_rank
@@ -878,6 +1091,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if self._has_mamba
             else set(pairs.local if by_region else pairs.group)
         )
+        if defer_notif and not any(
+            len(ids) > 0 and key in read_keys for key, ids in enumerate(local_block_ids)
+        ):
+            # Only other transfers of the request read from P (draft heads):
+            # notify P once they finish (get_transfer_results).
+            self._pending_recv_notifs.setdefault(request_id, []).append(
+                (remote_agent, notif_id)
+            )
+            self._recving_transfers.setdefault(request_id, [])
+            return True
         if not any(
             len(ids) > 0 and key in read_keys for key, ids in enumerate(local_block_ids)
         ):
@@ -920,6 +1143,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         remote_info.remote_physical_blocks_per_logical
                     ),
                 )
+            if written is not None:
+                for group_written, group_ids in zip(written, local_block_ids):
+                    group_written.update(group_ids)
 
         # NOTE (nicolo) With homogeneous TP, each TP worker loads KV from
         # corresponding rank. With heterogeneous TP, fixing D>P, the D tp
@@ -948,6 +1174,34 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
 
+        if len(local_block_descs_ids) == 0:
+            # A PP stage may hold no layer of the groups this request reads
+            # (e.g. only the last stage's draft group has new blocks): there is
+            # nothing to read from it, but it must still be notified.
+            if defer_notif:
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (remote_agent, notif_id)
+                )
+                self._recving_transfers.setdefault(request_id, [])
+                return True
+            try:
+                self.nixl_wrapper.send_notif(remote_agent, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout. "
+                    "This may indicate network issues.",
+                    req_id=request_id,
+                    error=e,
+                    dst_engine_id=dst_engine_id,
+                    remote_rank=remote_rank,
+                    remote_agent_name=remote_agent,
+                )
+                self.xfer_stats.record_failed_notification()
+            if awaiting_kvs:
+                self._recving_transfers.setdefault(request_id, [])
+            return True
+
         # Prepare transfer with Nixl.
         handle = None
         try:
@@ -962,6 +1216,26 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_block_descs_ids=remote_block_descs_ids,
                     notif_agent=remote_agent,
                     notif_id=notif_id,
+                )
+                return True
+            limit = 512
+            if bound_read and len(local_block_descs_ids) > limit:
+                # Each part owns a handle. Notify the stage just once after
+                # all parts (and any draft reads) have completed.
+                for offset in range(0, len(local_block_descs_ids), limit):
+                    # A preparation failure must not release a prior part.
+                    handle = None
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ",
+                        local_xfer_side_handle,
+                        local_block_descs_ids[offset : offset + limit],
+                        remote_xfer_side_handle,
+                        remote_block_descs_ids[offset : offset + limit],
+                    )
+                    self.nixl_wrapper.transfer(handle)
+                    self._recving_transfers[request_id].append(handle)
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (remote_agent, notif_id)
                 )
                 return True
             if defer_notif:

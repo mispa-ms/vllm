@@ -152,9 +152,12 @@ class K7SplitKGemmQ(K7SplitKGemm):
         bar_mma_epilog = _smem(cutlass.Int64, 1, 8).iterator
         bar_tmem_alloc = _smem(cutlass.Int64, 1, 8).iterator
         tmem_base_ptr = _smem(cutlass.Int32, 1, 4).iterator
-        mailbox, bar_reduce = sA, bar_mma_epilog
+        mailbox, bar_reduce, bar_free = sA, bar_mma_epilog, bar_mma_epilog
         if cutlass.const_expr(self.split_k > 1):
-            mailbox = _smem(cutlass.Float32, self.mailbox_elements, 128)
+            if cutlass.const_expr(self.alias):
+                bar_free = _smem(cutlass.Int64, 1, 8).iterator  # K7 alias
+            else:
+                mailbox = _smem(cutlass.Float32, self.mailbox_elements, 128)
             bar_reduce = _smem(cutlass.Int64, self.subtiles, 8).iterator
 
         if warp_idx == 0:
@@ -168,6 +171,8 @@ class K7SplitKGemmQ(K7SplitKGemm):
                 if cutlass.const_expr(self.split_k > 1):
                     for j in range(self.subtiles):
                         cute.arch.mbarrier_init(bar_reduce + j, 1)
+                    if cutlass.const_expr(self.alias):
+                        cute.arch.mbarrier_init(bar_free, self.split_k)
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.split_k > 1):
@@ -205,6 +210,7 @@ class K7SplitKGemmQ(K7SplitKGemm):
                 cute.arch.thread_idx()[0] - 128, mC.element_type,
                 utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, split_rank,
                 xq, xsf, xq_stride, xsf_stride, ntok, bidx * self.cta_m, n_idx * self.cta_n, yq, y_stride,
+                sB, bar_free,
             )  # fmt: skip
 
     @cute.experimental.jit
@@ -238,6 +244,7 @@ class K7SplitKGemmQ(K7SplitKGemm):
         mailbox, bar_reduce, split_rank: cutlass.Int32,
         xq: cutlass.Int64, xsf: cutlass.Int64, xq_stride: cutlass.Int32, xsf_stride: cutlass.Int32,
         ntok: cutlass.Int32, feat0: cutlass.Int32, tok0: cutlass.Int32, yq: cutlass.Int64, y_stride: cutlass.Int32,
+        sB=None, bar_free=None,
     ):  # fmt: skip
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -265,10 +272,38 @@ class K7SplitKGemmQ(K7SplitKGemm):
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _fence_tcgen05()
+        mbase = self.alias_free(epi_tid, mailbox, sB, bar_free)
         vpt, vpp = self.vpt, self.vpp
         blk, nsub = self.owned, self.subtiles
         rot = ((split_rank + Int32(1)) * blk) % nsub
-        for jj in cutlass.range_constexpr(nsub):
+        if cutlass.const_expr(self.dyn_epi):
+            # K7 dyn_epi: one copy of the peer / owner (+ NVFP4 quant) code, runtime
+            # subtile loop in the unrolled loop's order
+            for jj in cutlass.range(nsub, unroll=1):
+                j = (jj + rot) % nsub
+                cute_ext.partition_and_copy(thr_t2r, acc_epi[None, None, 0, j], rAcc)
+                if jj == nsub - 1:
+                    cute.arch.fence_view_async_tmem_load()
+                    _fence_tcgen05(before=True)
+                    cute.arch.mbarrier_arrive(bar_tmem_alloc)
+                owner = j // blk
+                base = (j - owner * blk) * (self.split_k - 1) * vpp
+                if split_rank != owner:
+                    peer = split_rank
+                    if split_rank > owner:
+                        peer = split_rank - Int32(1)
+                    self.send_partial(
+                        rAcc, mailbox, mbase, base, peer, epi_tid, bar_reduce + j, owner
+                    )
+                else:
+                    self.owner_reduce(rAcc, mailbox, mbase, base, epi_tid, bar_reduce + j)
+                    rD.store(rAcc.load().to(c_dtype))
+                    cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, j])
+                    self.quant_store(
+                        epi_tid, yq, y_stride, xq, xsf, xq_stride, xsf_stride, ntok,
+                        feat0, tok0 + j * self.epi_n,
+                    )  # fmt: skip
+        for jj in cutlass.range_constexpr(0 if self.dyn_epi else nsub):
             j = jj
             if cutlass.const_expr(self.split_k > 1):
                 j = (Int32(jj) + rot) % nsub
@@ -284,31 +319,42 @@ class K7SplitKGemmQ(K7SplitKGemm):
                     peer = split_rank
                     if split_rank > owner:
                         peer = split_rank - Int32(1)
-                    for i in cutlass.range_constexpr(0, vpt, 4):
-                        words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
-                        slot = (
-                            mailbox.iterator
-                            + base
-                            + peer * vpp
-                            + (i // 4) * (4 * self.epilog_threads)
-                        )
-                        slot = slot + epi_tid * 4
-                        _store_shared_remote_v4(*words, slot, bar_reduce + j, owner)
-                else:
-                    if epi_tid == 0:
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            bar_reduce + j, self.subtile_bytes
-                        )
-                    _wait_cluster(bar_reduce + j, Int32(0))
-                    for p in cutlass.range_constexpr(self.split_k - 1):
-                        for i in cutlass.range_constexpr(vpt):
-                            chunk = (
-                                base
-                                + p * vpp
+                    if cutlass.const_expr(self.alias):
+                        self.send_partial(
+                            rAcc, mailbox, mbase, base, peer, epi_tid, bar_reduce + j,
+                            owner,
+                        )  # fmt: skip
+                    else:
+                        for i in cutlass.range_constexpr(0, vpt, 4):
+                            words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
+                            slot = (
+                                mailbox.iterator
+                                + base
+                                + peer * vpp
                                 + (i // 4) * (4 * self.epilog_threads)
-                                + i % 4
                             )
-                            rAcc[i] = rAcc[i] + mailbox[chunk + epi_tid * 4]
+                            slot = slot + epi_tid * 4
+                            _store_shared_remote_v4(*words, slot, bar_reduce + j, owner)
+                else:
+                    if cutlass.const_expr(self.alias):
+                        self.owner_reduce(
+                            rAcc, mailbox, mbase, base, epi_tid, bar_reduce + j
+                        )
+                    else:
+                        if epi_tid == 0:
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                bar_reduce + j, self.subtile_bytes
+                            )
+                        _wait_cluster(bar_reduce + j, Int32(0))
+                        for p in cutlass.range_constexpr(self.split_k - 1):
+                            for i in cutlass.range_constexpr(vpt):
+                                chunk = (
+                                    base
+                                    + p * vpp
+                                    + (i // 4) * (4 * self.epilog_threads)
+                                    + i % 4
+                                )
+                                rAcc[i] = rAcc[i] + mailbox[chunk + epi_tid * 4]
                     rD.store(rAcc.load().to(c_dtype))
                     cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, j])
                     self.quant_store(

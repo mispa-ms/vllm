@@ -31,9 +31,32 @@ import types
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 B = Q = 8
+# K31_TP32_TOPK16=1 (opt-in, default off): at DCP32 the score -> select -> exchange
+# merge also serves 16- and 32-row verify steps (2 / 4 requests x q 8, TP32-WIDE steps), with
+# the default (QueryStage) front. Default: 8 rows only, unchanged.
+# tk16c: read through vllm.v1.worker.gpu.k31_ab (a same-boot K31_AB A/B captures both): the
+# wide handles are provisioned when any variant sets the switch (k31_ab.values), and each
+# capture / step takes the wide path only when its own arm sets it (k31_ab.env). Without
+# K31_AB_CTL both are plain os.environ reads (served path unchanged).
+from vllm.v1.worker.gpu import k31_ab as _k31_ab
+WIDE_ROWS = (16, 32) if "1" in _k31_ab.values("K31_TP32_TOPK16", "0") else ()
+# The same at DCP16 for 2-4 requests, with the default front.
+WIDE16_ROWS = (16, 24, 32) if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY else ()
+
+
+def _wide_only(fused):
+    """Four requests of six rows (k = 5): only the wide handle, no 8-row chain."""
+    shapes = fused.exchange_kernels
+    wide = bool(WIDE16_ROWS) and fused.exchange.world == 16
+    return wide and (B, Q) not in shapes and (24, 6) in shapes
+
+
+def _wide_on(world):
+    return world == 16 or _k31_ab.env("K31_TP32_TOPK16", "0") == "1"
 _said = set()
 logger = init_logger(__name__)
 
@@ -88,15 +111,22 @@ def _why_not(istage, fused, qstage):
     ex = getattr(fused, "exchange", None)
     if ex is None or not fused.packed or fused.workspace is None:
         return "no NVLink exchange"
-    if (B, Q) not in fused.exchange_kernels:
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import exchange_only
+
+    wide = exchange_only(ex.world)  # DCP32: no default-path exchange kernels
+    wide = wide or _wide_only(fused)
+    if (B, Q) not in fused.exchange_kernels and not wide:
         return f"(rows, q) = ({B}, {Q}) is not on the exchange path"
     if not fused.fp4:
         return "not an MXFP4 indexer cache"
-    if ex.world != 16 or istage.local_topk != 192 or istage.topk != 2048:
+    if ex.world not in (16, 32) or istage.local_topk != 192 or istage.topk != 2048:
         return f"world {ex.world}, N {istage.local_topk}, top-k {istage.topk}"
-    if qstage.heads != 6 or B not in qstage.pitches:
+    # MLA heads per rank: 6 at TP16, 3 at TP32 (the front reads the key at
+    # gate_columns(heads)[1]; the indexer's 32 heads are not split under DCP).
+    heads = {16: 6, 32: 3}[ex.world]
+    if qstage.heads != heads or (24 if _wide_only(fused) else B) not in qstage.pitches:
         return f"heads {qstage.heads}, pitches {sorted(qstage.pitches)}"
-    if gate_columns(qstage.heads)[1] != 2880 or front_kernel(B) != "cluster":
+    if gate_columns(heads)[1] != 2112 + 128 * heads or front_kernel(B) != "cluster":
         return "front layout"
     if not mqa_logits_use_mx_scales():
         return "no MX-scaled indexer cache"
@@ -163,7 +193,7 @@ def on_fused(istage, fused):
         rows=B,
         q=Q,
         heads=qstage.heads,
-        pitch=qstage.pitches[B],
+        pitch=qstage.pitches.get(B),
         key_col=gate_columns(qstage.heads)[1],
         topk=istage.topk,
         local_topk=istage.local_topk,
@@ -180,19 +210,37 @@ def on_fused(istage, fused):
         head_w=qstage.head_w,
     )
     with torch.accelerator.device_index(dev.index):
-        h = adapter.prepare(layer, ctx)
+        h = None if _wide_only(fused) else adapter.prepare(layer, ctx)
+        wide_h = {}
+        for rows in WIDE_ROWS if ex.world == 32 else WIDE16_ROWS:
+            if rows > min(ex.rows, fused.workspace.max_rows):
+                continue
+            q = Q
+            if ex.world == 16:  # the step's verify rows per request
+                qs = [s for r, s in fused.exchange_kernels if r == rows and s > 1]
+                if not qs:
+                    continue
+                q = qs[0]
+            wctx = types.SimpleNamespace(**vars(ctx))
+            wctx.rows, wctx.q, wctx.front = rows, q, False
+            wctx.pitch = qstage.pitches.get(rows, ctx.pitch)
+            wide_h[rows] = adapter.prepare(layer, wctx)
+    h = h or wide_h[24]
     indexer._tp16_idx = _Layer(h, istage, qstage)
+    indexer._tp16_idx.wide = wide_h
+    if wide_h:
+        say(f"K31_TP32_TOPK16: device {dev.index} wide handles rows {sorted(wide_h)}", once=("wideprep", dev.index))
     n = getattr(on_fused, "layers", 0) + 1
     on_fused.layers = n
     say(
-        f"device {dev.index} rank {ex.rank}: layer handles {n} (pitch {ctx.pitch}, "
+        f"device {dev.index} rank {ex.rank}: layer handles {n} (pitch {h.ctx.pitch}, "
         f"logits pitch {fused.pitch}, page {fused.page}, "
         f"loaded {','.join(h.loaded)})",
         once=("prep", dev.index, n if n in (1, 24) else 0),
     )
 
 
-def _step(k):
+def _step(k, rows_ok=(B,)):
     """The step's indexer decode metadata when its 8 rows take merge_rows' exchange path
     (merge_rows' own
     conditions plus the row count), else None. The front cannot see q: try_merge also
@@ -215,7 +263,7 @@ def _step(k):
         decode is None
         or decode.global_seq_lens is None
         or index_md.num_prefills
-        or rows != B
+        or rows not in rows_ok
         or decode.requires_padding
         or rows % decode.decode_lens.shape[0]
         or indexer.cp_kv_cache_interleave_size != 1
@@ -228,13 +276,34 @@ def _step(k):
     return decode
 
 
+def mark_wide(qstage, rows):
+    """K31_TP32_TOPK16: mark a 16/32-row DCP32 verify step pending for the wide
+    index in try_merge, whichever front ran (IndexFront via try_front at 16 rows; at 32
+    rows the split query's fork mode runs QueryStage.run_index, wq_b + DsaIndex, which
+    writes the same q_fp8 / head_w rows and index keys). True when this is a wide shape
+    (the layer is then pending iff the step qualifies); False otherwise (no change)."""
+    k = getattr(qstage.indexer, "_tp16_idx", None)
+    if k is None or rows not in getattr(k, "wide", {}):
+        return False
+    k.pending = False
+    k.pending_rows = 0
+    if _wide_on(k.h.ctx.world):
+        k.pending = _step(k, (rows,)) is not None
+        k.pending_rows = rows if k.pending else 0
+    return True
+
+
 def try_front(qstage, projected, index_slots):
     """QueryStage.run_front: True when this front ran (the layer is then pending)."""
     k = getattr(qstage.indexer, "_tp16_idx", None)
     if k is None:
         return False
     k.pending = False
-    if projected.shape[0] != B:
+    if mark_wide(qstage, projected.shape[0]):
+        # K31_TP32_TOPK16: default front (returns False), wide index in try_merge
+        return False
+    k.pending_rows = 0
+    if projected.shape[0] != B or k.h.B != B:
         return False
     decode = _step(k)
     if decode is None:
@@ -271,10 +340,21 @@ def try_merge(istage, metadata, stride_rows, batch, q):
     if k is None or not k.pending:
         return None
     k.pending = False
-    if batch != B or q != Q:
+    rows_w = getattr(k, "pending_rows", 0)
+    h = k.h
+    if rows_w:
+        h = k.wide[rows_w]
+        if batch != rows_w or q != h.Q:
+            return None
+        decode = _step(k, (rows_w,))
+    elif batch != B or q != Q:
         return None
-    decode = _step(k)
-    if decode is None or (batch, q) not in istage.fused.exchange_kernels:
+    else:
+        decode = _step(k)
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import exchange_only
+
+    fused_x = istage.fused.exchange_kernels
+    if decode is None or ((batch, q) not in fused_x and not exchange_only(h.ctx.world)):
         return None
     from . import adapter
 
@@ -292,6 +372,9 @@ def try_merge(istage, metadata, stride_rows, batch, q):
         stride_rows=stride_rows,
     )
     assert metadata.block_size == fused.page, (metadata.block_size, fused.page)
-    adapter.index(k.h, call)
+    adapter.index(h, call)
+    if rows_w:
+        _k31_ab.note(f"tk16_wide{rows_w}")
+        say(f"K31_TP32_TOPK16 engaged: wide TP16 index rows {rows_w} (score -> select -> exchange merge)", once=("wide", rows_w))
     say("active: first TP16 index (score -> select -> exchange merge)", once="index")
     return istage.dcp_rows[:batch], istage.dcp_valid[:batch]

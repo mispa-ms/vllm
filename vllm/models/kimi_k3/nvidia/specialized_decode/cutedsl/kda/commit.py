@@ -24,17 +24,20 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
+import vllm.envs as envs
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from ..common.host import architecture, dynamic_fake
 from ..common.primitives import (
     alloc,
+    copy_g2s,
     fma,
     launch,
     load_f32x4,
     load_words,
     prefetch_bytes,
     store_f32x4,
+    wait,
     warp_sum,
 )
 from .kernel import triton_exp, triton_sigmoid
@@ -253,11 +256,17 @@ class KdaFlushF32:
     pending counts [B], the conv state base addresses and block / dim / token
     strides [L], the lower bound and the null slot; `grouped`: layers of several
     KDA cache groups in one launch, a trailing slot_addrs [L] operand giving each
-    layer's state-slot tensor ([B] int32, unit stride; `slots` sizes the grid)."""
+    layer's state-slot tensor ([B] int32, unit stride; `slots` sizes the grid).
+    `staged`: one bulk copy brings the page to shared memory while the keys are
+    built, instead of a global load per column pass. Same operations and bits."""
 
-    def __init__(self, heads, window, history, conv_dtype, grouped=False):
-        assert 1 <= window <= 8 and 1 <= history
+    def __init__(
+        self, heads, window, history, conv_dtype, grouped=False, rows=1, staged=False
+    ):
+        assert 1 <= window <= 8 and history >= 1
         self.heads, self.window, self.history = heads, window, history
+        assert rows == 1 or (grouped and rows == 4)
+        self.rows, self.staged = rows, staged
         self.conv_dtype, self.grouped = conv_dtype, grouped
 
     @cute.jit
@@ -281,6 +290,12 @@ class KdaFlushF32:
         keys = alloc(smem, Float32, (Q, K))  # kn_t
         suffix = alloc(smem, Float32, (Q + 1, K))  # P_t; row Q: D_n
         norms = alloc(smem, Float32, (Q, 4))
+        if cutlass.const_expr(self.staged):
+            staged = alloc(smem, Float32, (K, K))
+            landed = alloc(smem, cutlass.Uint64, 1, 8)
+            if tid == 0:
+                cute.arch.mbarrier_init(landed.iterator, 1)
+                cute.arch.mbarrier_init_fence()
 
         cute.arch.griddepcontrol_wait()
         source = Int64(0)
@@ -298,50 +313,68 @@ class KdaFlushF32:
             n = Int32(Q)
         if n < 0:
             n = Int32(0)
+        # One writer publishes the accepted history offset for every KDA layer.
+        # Keep the static ABI check separate from the device predicate.
+        if cutlass.const_expr(len(args) == 19):  # noqa: SIM102
+            if (layer == 0) & (head == 0) & (tid == 0):
+                window = Int32(0)
+                if n > 0:
+                    window = n - 1
+                args[18][request] = window
         live = (n > 0) & (source > Int64(null_slot))
         if live:
             state_base = Int64(state_addrs[layer])
             stride = Int64(state_strides[layer]) * 4  # bytes per slot
             page = Int64(head) * PAGE_BYTES
-            row, half = tid // 2, tid % 2
+            # Share each key and suffix vector across R state rows. With R=4
+            # eight adjacent lanes cover 32 columns instead of eight per pass.
+            R: cutlass.Constexpr = self.rows
+            row, part = tid // (2 * R), tid % (2 * R)
             address = state_base + source * stride + page
             pointer = cute.make_ptr(
                 Float32, address, cute.AddressSpace.gmem, assumed_align=16
             )
             src = cute.make_tensor(pointer, cute.make_layout((K, K), stride=(K, 1)))
             if tid == 0:
-                prefetch_bytes(src.iterator, PAGE_BYTES)
+                if cutlass.const_expr(self.staged):
+                    cute.arch.mbarrier_arrive_and_expect_tx(landed.iterator, PAGE_BYTES)
+                    copy_g2s(
+                        staged.iterator, src.iterator, PAGE_BYTES, landed.iterator
+                    )
+                else:
+                    prefetch_bytes(src.iterator, PAGE_BYTES)
 
-            # The conv compaction of this head's q, k and v channels: loads now,
-            # stores after the state's.
-            conv_bytes: cutlass.Constexpr = self.conv_dtype.width // 8
-            dim: cutlass.Constexpr = self.heads * K
-            parts: cutlass.Constexpr = -(-3 * K // THREADS)
-            conv_base = Int64(conv_addrs[layer])
-            conv_block = Int64(conv_blocks[layer])
-            conv_dim = Int64(conv_dims[layer])
-            conv_token = Int64(conv_tokens[layer]) * conv_bytes
-            conv_taps = cute.make_rmem_tensor((parts, H), self.conv_dtype)
-            conv_rows = []
-            for i in cutlass.range_constexpr(parts):
-                conv_part = tid + THREADS * i
-                conv_safe = conv_part % (3 * K)
-                conv_channel = (conv_safe // K) * dim + head * K + conv_safe % K
-                conv_row = (
-                    conv_base
-                    + (source * conv_block + Int64(conv_channel) * conv_dim)
-                    * conv_bytes
-                )
-                conv_rows.append(conv_row)
-                if conv_part < 3 * K:
-                    for h in cutlass.range_constexpr(H):
-                        conv_at = conv_row + Int64(n - 1 + h) * conv_token
-                        conv_ptr = cute.make_ptr(
-                            self.conv_dtype, conv_at, cute.AddressSpace.gmem
-                        )
-                        conv_taps[i, h] = cute.make_tensor(
-                            conv_ptr, cute.make_layout(1)
-                        )[0]
+            if cutlass.const_expr(len(args) != 19):
+                # The conv compaction of this head's q, k and v channels: loads now,
+                # stores after the state's.
+                conv_bytes: cutlass.Constexpr = self.conv_dtype.width // 8
+                dim: cutlass.Constexpr = self.heads * K
+                parts: cutlass.Constexpr = -(-3 * K // THREADS)
+                conv_base = Int64(conv_addrs[layer])
+                conv_block = Int64(conv_blocks[layer])
+                conv_dim = Int64(conv_dims[layer])
+                conv_token = Int64(conv_tokens[layer]) * conv_bytes
+                conv_taps = cute.make_rmem_tensor((parts, H), self.conv_dtype)
+                conv_rows = []
+                for i in cutlass.range_constexpr(parts):
+                    conv_part = tid + THREADS * i
+                    conv_safe = conv_part % (3 * K)
+                    conv_channel = (conv_safe // K) * dim + head * K + conv_safe % K
+                    conv_row = (
+                        conv_base
+                        + (source * conv_block + Int64(conv_channel) * conv_dim)
+                        * conv_bytes
+                    )
+                    conv_rows.append(conv_row)
+                    if conv_part < 3 * K:
+                        for h in cutlass.range_constexpr(H):
+                            conv_at = conv_row + Int64(n - 1 + h) * conv_token
+                            conv_ptr = cute.make_ptr(
+                                self.conv_dtype, conv_at, cute.AddressSpace.gmem
+                            )
+                            conv_taps[i, h] = cute.make_tensor(
+                                conv_ptr, cute.make_layout(1)
+                            )[0]
 
             corr_ptr = cute.make_ptr(
                 Float32, corr_addrs[layer], cute.AddressSpace.gmem, assumed_align=16
@@ -362,11 +395,12 @@ class KdaFlushF32:
                 kg_slot + head * Q * 2 * K,
                 cute.make_layout((Q, 2 * K), stride=(2 * K, 1)),
             )
-            u = cute.make_rmem_tensor(Q, Float32)
-            for t in cutlass.range_constexpr(Q):
-                u[t] = Float32(0)
-                if t < n:
-                    u[t] = corr[t, row]
+            u = cute.make_rmem_tensor((R, Q), Float32)
+            for j in cutlass.range_constexpr(R):
+                for t in cutlass.range_constexpr(Q):
+                    u[j, t] = Float32(0)
+                    if t < n:
+                        u[j, t] = corr[t, row + j * (K // R)]
 
             channel = tid % K
             kv = cute.make_rmem_tensor(Q, Float32)
@@ -405,35 +439,62 @@ class KdaFlushF32:
                 result_type=Float32,
                 word_type="f32",
             )
-            for c in cutlass.range_constexpr(CHUNKS):
-                column = 8 * c + 4 * half
-                initial = load_f32x4(src.iterator + row * K + column)
-                final = [Float32(0) for _ in range(4)]
+            if cutlass.const_expr(self.staged):
+                wait(landed.iterator, 0, scope="cta")
+            for c in cutlass.range_constexpr(CHUNKS // R):
+                column = 8 * R * c + 4 * part
+                initial = []
+                for j in cutlass.range_constexpr(R):
+                    if cutlass.const_expr(self.staged):
+                        initial.append(
+                            load_shared(staged, row + j * (K // R), column)
+                        )
+                    else:
+                        initial.append(
+                            load_f32x4(src.iterator + (row + j * (K // R)) * K + column)
+                        )
+                final = [Float32(0) for _ in range(4 * R)]
                 for r in cutlass.range_constexpr(Q):
                     t = Q - 1 - r
                     kn = load_shared(keys, t, column)
                     p = load_shared(suffix, t, column)
-                    for e in cutlass.range_constexpr(4):
-                        update = u[t] * kn[e]  # 0 past n
-                        final[e] = fma(update, p[e], final[e])
+                    for j in cutlass.range_constexpr(R):
+                        for e in cutlass.range_constexpr(4):
+                            update = u[j, t] * kn[e]
+                            final[4 * j + e] = fma(update, p[e], final[4 * j + e])
                 decay_n = load_shared(suffix, Q, column)
-                values = [fma(initial[e], decay_n[e], final[e]) for e in range(4)]
-                store_f32x4(src.iterator + row * K + column, values)
-            for i in cutlass.range_constexpr(parts):
-                if tid + THREADS * i < 3 * K:
-                    for h in cutlass.range_constexpr(H):
-                        conv_at = conv_rows[i] + Int64(h) * conv_token
-                        conv_ptr = cute.make_ptr(
-                            self.conv_dtype, conv_at, cute.AddressSpace.gmem
-                        )
-                        conv_dst = cute.make_tensor(conv_ptr, cute.make_layout(1))
-                        conv_dst[0] = conv_taps[i, h]
+                for j in cutlass.range_constexpr(R):
+                    values = [
+                        fma(initial[j][e], decay_n[e], final[4 * j + e])
+                        for e in range(4)
+                    ]
+                    store_f32x4(
+                        src.iterator + (row + j * (K // R)) * K + column, values
+                    )
+            if cutlass.const_expr(len(args) != 19):
+                for i in cutlass.range_constexpr(parts):
+                    if tid + THREADS * i < 3 * K:
+                        for h in cutlass.range_constexpr(H):
+                            conv_at = conv_rows[i] + Int64(h) * conv_token
+                            conv_ptr = cute.make_ptr(
+                                self.conv_dtype, conv_at, cute.AddressSpace.gmem
+                            )
+                            conv_dst = cute.make_tensor(conv_ptr, cute.make_layout(1))
+                            conv_dst[0] = conv_taps[i, h]
         cute.arch.griddepcontrol_launch_dependents()
 
 
 @cache
 def _flush_compiled(
-    heads: int, window: int, history: int, arch: str, param_dtype, conv_dtype
+    heads: int,
+    window: int,
+    history: int,
+    arch: str,
+    param_dtype,
+    conv_dtype,
+    rows=1,
+    taps=False,
+    staged=False,
 ):
     from cutlass.cute.runtime import make_fake_stream
 
@@ -447,11 +508,14 @@ def _flush_compiled(
     )
     cute_conv = {torch.float32: Float32, torch.bfloat16: cutlass.BFloat16}[conv_dtype]
     return cute.compile(
-        KdaFlushF32(heads, window, history, cute_conv, grouped=True),
+        KdaFlushF32(
+            heads, window, history, cute_conv, grouped=True, rows=rows, staged=staged
+        ),
         *fakes,
         cutlass.Float32(0),
         cutlass.Int32(0),
         dynamic_fake(1, i64),  # slot_addrs [L]
+        *((dynamic_fake(1, i32),) if taps else ()),
         make_fake_stream(use_tvm_ffi_env_stream=True),
         options=f"--gpu-arch={arch} --enable-tvm-ffi",
     )
@@ -459,8 +523,9 @@ def _flush_compiled(
 
 def merge_enabled() -> bool:
     """K31_S24FM=1: a step's deferred flushes of every KDA cache group in one launch
-    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12 and
-    TP16's 6).
+    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12,
+    TP16's 6 and TP32's 3; at TP32 without 3 every cache group ran its own plan +
+    compact + commit, 3 x ~17 us serial per served step).
     Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off."""
     from ..common.policy import low_latency
 
@@ -470,18 +535,38 @@ def merge_enabled() -> bool:
 def merge_heads() -> set:
     import os
 
-    spec = os.environ.get("K31_S24FL_HEADS", "12,6")
+    spec = os.environ.get("K31_S24FL_HEADS", "12,6,3")
     return {int(h) for h in spec.split(",") if h.strip()}
 
 
+_TAP: dict = {}
 _MERGED: dict = {}  # (context ids, slot tensor addresses) -> merged operands
 
 
 def _merge_key(contexts, slots):
-    return tuple(id(c) for c in contexts), tuple(s.data_ptr() for s in slots)
+    # The heads set is part of the key: an env arm that changes K31_S24FL_HEADS on a
+    # running server (rebuilt decode, possibly the same context ids / slot buffer) must
+    # not reuse the other arm's merged-or-not decision.
+    return (tuple(id(c) for c in contexts), tuple(s.data_ptr() for s in slots),
+            tuple(sorted(merge_heads())))
 
 
-def prepare_merged(contexts, slots) -> bool:
+def _reuse_rows(config, state, window):
+    if config is None or window != 6 or state.shape[1] != 12:
+        return False
+    from .... import nvfp4_view
+
+    pc = config.parallel_config
+    return (
+        pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
+        and pc.pipeline_parallel_size == pc.data_parallel_size == 1
+        and not pc.enable_expert_parallel
+        and not nvfp4_view.enabled(config.model_config.hf_config)
+        and torch.cuda.get_device_capability(state.device) == (10, 3)
+    )
+
+
+def prepare_merged(contexts, slots, *, config=None) -> bool:
     """Concatenate the per-layer flush operands of `contexts` (the KDA cache groups
     of one step, with their [B] state-slot tensors `slots`) and compile the grouped
     KdaFlushF32: at metadata build (outside graph capture), once per combination."""
@@ -535,7 +620,7 @@ def prepare_merged(contexts, slots) -> bool:
         )
     )
     slot_addrs = torch.tensor(addrs, dtype=torch.int64, device=state.device)
-    compiled = _flush_compiled(
+    params = (
         state.shape[1],
         first.spec_query_len,
         first.conv_history_len,
@@ -543,19 +628,36 @@ def prepare_merged(contexts, slots) -> bool:
         first.A_log.dtype,
         first.conv_states[0].dtype,
     )
-    _MERGED[key] = (compiled, operands, convs, slot_addrs, first.lower_bound)
+    compiled = _flush_compiled(*params)
+    # Slot buffers are reused at different graph sizes. Cache both variants.
+    reuse = None
+    if _reuse_rows(config, state, first.spec_query_len):
+        reuse = _flush_compiled(*params, rows=4)
+        if sum(counts) == 69 and params[2] == 3 and params[-1] == torch.bfloat16:
+            _TAP[key] = _flush_compiled(*params, rows=4, taps=True)
+    elif envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY and state.shape[1] == 6:
+        reuse = _flush_compiled(*params, rows=4, staged=True)
+    _MERGED[key] = (compiled, operands, convs, slot_addrs, first.lower_bound, reuse)
     return True
 
 
-def flush_merged(contexts, slots, record_rows, pending) -> bool:
+def ready_for_taps(contexts, slots):
+    return _merge_key(contexts, slots) in _TAP
+
+
+def flush_merged(contexts, slots, record_rows, pending, *, window=None) -> bool:
     """The grouped KdaFlushF32 over every layer of `contexts` (prepared by
     `prepare_merged`), request b's record slot `record_rows[b]`; False if not
     prepared."""
     entry = _MERGED.get(_merge_key(contexts, slots))
     if entry is None:
         return False
-    compiled, operands, convs, slot_addrs, lower_bound = entry
+    compiled, operands, convs, slot_addrs, lower_bound, reuse = entry
     batch = slots[0].shape[0]
+    if reuse is not None and batch in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        compiled = reuse
+    if window is not None:
+        compiled = _TAP[_merge_key(contexts, slots)]
     compiled(
         *operands,
         slots[0],
@@ -565,6 +667,7 @@ def flush_merged(contexts, slots, record_rows, pending) -> bool:
         lower_bound,
         NULL_BLOCK_ID,
         slot_addrs,
+        *((window,) if window is not None else ()),
     )
     return True
 

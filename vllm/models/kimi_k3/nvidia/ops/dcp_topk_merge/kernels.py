@@ -375,6 +375,7 @@ def _make_radix_select(
     emit_ids: bool,
     block_size: int,
     planes: int = 1,
+    delayed: bool = False,
 ) -> Any:
     """Top-`topk` of the CTA's register keys `(ord16 << gid_bits) | ~gid`
     (0 = empty) under (score desc, global id asc): writes the ids and/or this
@@ -432,6 +433,8 @@ def _make_radix_select(
             shift = (num_passes - 1 - p) * radix_bits
             if scalars[3] == Int32(0):
                 prefix = prefix_ptr.load()
+                if cutlass.const_expr(delayed):
+                    prefix = prefix >> Uint64(shift + radix_bits)
                 hist[tid] = Int32(0)
                 cute.arch.sync_threads()
                 for i in cutlass.range_constexpr(keys_per_thread):
@@ -454,7 +457,15 @@ def _make_radix_select(
                 # bins above the threshold (and the threshold bin when done).
                 # Every thread read scalars[0] before the scan's barriers.
                 if count > Int32(0) and incl >= need and incl - count < need:
-                    scalars[2] = Int32(num_bins - 1) - tid
+                    if cutlass.const_expr(delayed):
+                        # One winning lane publishes the inclusive cutoff in
+                        # full key space. Low bits are zero on an early exit.
+                        bin_id = Uint64(Int32(num_bins - 1) - tid)
+                        prefix_ptr.store(
+                            ((prefix << Uint64(radix_bits)) | bin_id) << Uint64(shift)
+                        )
+                    else:
+                        scalars[2] = Int32(num_bins - 1) - tid
                     if incl == need:
                         scalars[3] = Int32(1)
                         scalars[0] = scalars[0] + incl
@@ -467,26 +478,44 @@ def _make_radix_select(
                     scalars[0] = scalars[0] + incl
                 cute.arch.sync_threads()
 
-                thr = scalars[2]
-                done = scalars[3] != Int32(0)
-                for i in cutlass.range_constexpr(keys_per_thread):
-                    key = keys[i]
-                    selected = False
-                    if (
-                        key != Uint64(0)
-                        and (key >> Uint64(shift + radix_bits)) == prefix
-                    ):
-                        b = Int32((key >> Uint64(shift)) & Uint64(num_bins - 1))
-                        selected = b > thr or (done and b == thr)
-                    if selected:
-                        score = Int32(key >> Uint64(gid_bits))
-                        if score < sel_min:
-                            sel_min = score
-                        sel_bits[i // 64] = sel_bits[i // 64] | Uint64(1 << (i % 64))
-                cute.arch.sync_threads()
-                if tid == Int32(0) and not done:
-                    prefix_ptr.store((prefix << Uint64(radix_bits)) | Uint64(thr))
-                cute.arch.sync_threads()
+                if cutlass.const_expr(not delayed):
+                    thr = scalars[2]
+                    done = scalars[3] != Int32(0)
+                    for i in cutlass.range_constexpr(keys_per_thread):
+                        key = keys[i]
+                        selected = False
+                        if (
+                            key != Uint64(0)
+                            and (key >> Uint64(shift + radix_bits)) == prefix
+                        ):
+                            b = Int32((key >> Uint64(shift)) & Uint64(num_bins - 1))
+                            selected = b > thr or (done and b == thr)
+                        if selected:
+                            score = Int32(key >> Uint64(gid_bits))
+                            if score < sel_min:
+                                sel_min = score
+                            sel_bits[i // 64] = sel_bits[i // 64] | Uint64(
+                                1 << (i % 64)
+                            )
+                    cute.arch.sync_threads()
+                    if tid == Int32(0) and not done:
+                        prefix_ptr.store((prefix << Uint64(radix_bits)) | Uint64(thr))
+                    cute.arch.sync_threads()
+
+        if cutlass.const_expr(delayed):
+            # Each valid global id occurs once, so the final bin cannot
+            # straddle the requested rank. If there are fewer than topk
+            # candidates, pass zero kept the zero cutoff and selects all.
+            cutoff = Uint64(prefix_ptr.load())
+            if scalars[3] == Int32(0):
+                cutoff = cutoff + Uint64(1)  # Preserve strict comparison for a split tie.
+            for i in cutlass.range_constexpr(keys_per_thread):
+                key = keys[i]
+                if key != Uint64(0) and key >= cutoff:
+                    score = Int32(key >> Uint64(gid_bits))
+                    if score < sel_min:
+                        sel_min = score
+                    sel_bits[i // 64] = sel_bits[i // 64] | Uint64(1 << (i % 64))
 
         if cutlass.const_expr(emit_ids):
             count = Int32(0)

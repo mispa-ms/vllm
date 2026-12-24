@@ -100,6 +100,7 @@ class KdaSplitPS(KdaSplitWS):
     decides it); the scan on persistent CTAs (one per SM at most)."""
 
     GLOBAL_BLOCK, PREP_MIN_BLOCKS, EARLY_FB2 = True, 6, False
+    DOT_TILE = 0
     # Ring depths: the tail warpgroup holds item j's operand block while the scan
     # group works on item j + 1, so the block ring is one slot deeper.
     PAGES, BLOCKS = 2, 3
@@ -110,6 +111,9 @@ class KdaSplitPS(KdaSplitWS):
     # Prep latency (see KdaSplitWS; CPF is set per device in __init__).
     SMEM_DECAYS = PREP_BULK = NORMD = FBFRAG = A_EXP_AFTER_WAIT = True
     FAS_PAD = 16
+    # The CTAs walk the items of the real requests only: a padded row takes no turn
+    # in the rounds (its outputs are the prep's zeros).
+    PACK = False
 
     def __init__(
         self, heads, tokens, gate_mode, has_bias, conv_dim_first, window, items, rq,
@@ -123,8 +127,13 @@ class KdaSplitPS(KdaSplitWS):
         # shape only.
         rounds = -(-items // sms)
         self.ctas = min(sms, -(-items // rounds))
+        self.sms = sms
         # The prep's conv / record prefetch distance: its first wave of CTAs.
         self.CPF = self.PREP_MIN_BLOCKS * sms
+
+    def grid(self):
+        # The number of real items is known on the device only: every SM takes part.
+        return min(self.sms, self.items) if self.PACK else self.ctas
 
     @cute.jit
     def __call__(self, *args):
@@ -135,15 +144,48 @@ class KdaSplitPS(KdaSplitWS):
             PREP_THREADS,
             min_blocks_per_mp=self.PREP_MIN_BLOCKS,
         )
-        launch(self.pscan_kernel, args, self.ctas, THREADS, min_blocks_per_mp=1)
+        launch(self.pscan_kernel, args, self.grid(), THREADS, min_blocks_per_mp=1)
 
     @cute.jit
-    def page_load(self, args, pages, page_full, j, first, stride):
+    def pack_requests(self, args, order, count, tid):
+        """Warp 0: the real requests in order (`order`) and their number."""
+        requests: cutlass.Constexpr = args[10].shape[0] // self.tokens
+        words: cutlass.Constexpr = -(-requests // 32)
+        real = cute.make_rmem_tensor(words, Int32)
+        before = Int32(0)
+        for w in cutlass.range_constexpr(words):
+            request = 32 * w + tid
+            real[w] = Int32(0)
+            if request < requests:
+                real[w] = Int32(Int32(args[8][request, 0]) > 0)
+        for w in cutlass.range_constexpr(words):
+            position, total = real[w], real[w]  # inclusive prefix sum over the lanes
+            for k in cutlass.range_constexpr(5):
+                other = cute.arch.shuffle_sync_bfly(total, 1 << k)
+                if tid & (1 << k):
+                    position += other
+                total += other
+            if real[w] != 0:
+                order[before + position - 1] = 32 * w + tid
+            before += total
+        if tid == 0:
+            count[0] = before
+
+    @cute.jit
+    def locate(self, order, j, first, stride):
+        """(head, request) of this CTA's item j."""
+        item = first + j * stride
+        head, request = item % self.heads, item // self.heads
+        if cutlass.const_expr(self.PACK):
+            request = order[request]
+        return head, request
+
+    @cute.jit
+    def page_load(self, args, order, pages, page_full, j, first, stride):
         """Request item j's state page into ring slot j % PAGES (no bytes for a
         padded row)."""
         P: cutlass.Constexpr = self.PAGES
-        item = first + j * stride
-        head, request = item % self.heads, item // self.heads
+        head, request = self.locate(order, j, first, stride)
         slot = Int32(args[8][request, 0])
         full = page_full + j % P
         if slot > 0:
@@ -159,11 +201,10 @@ class KdaSplitPS(KdaSplitWS):
             cute.arch.mbarrier_arrive_and_expect_tx(full, 0)
 
     @cute.jit
-    def page_prefetch(self, args, j, first, stride, count):
+    def page_prefetch(self, args, order, j, first, stride, count):
         """Item j's state page into L2 (no bytes for a padded row)."""
         if j < count:
-            item = first + j * stride
-            head, request = item % self.heads, item // self.heads
+            head, request = self.locate(order, j, first, stride)
             slot = Int32(args[8][request, 0])
             if slot > 0:
                 source = args[9][Int64(slot), None, None, None]
@@ -172,21 +213,21 @@ class KdaSplitPS(KdaSplitWS):
                     prefetch_bytes(at(source, head, i * rows, 0), COPY_BYTES)
 
     @cute.jit
-    def block_load(self, args, raws, blk_full, j, first, stride):
+    def block_load(self, args, order, raws, blk_full, j, first, stride):
         Bn: cutlass.Constexpr = self.BLOCKS
-        item = first + j * stride
+        head, request = self.locate(order, j, first, stride)
+        item = request * self.heads + head
         full = blk_full + j % Bn
         cute.arch.mbarrier_arrive_and_expect_tx(full, self.block_bytes)
         copy_g2s(at(raws, j % Bn, 0), at(args[22], item, 0), self.block_bytes, full)
 
     @cute.jit
-    def ckpt_store(self, args, pages, ckpt, j, first, stride):
+    def ckpt_store(self, args, order, pages, ckpt, j, first, stride):
         """Item j's checkpoint from its page slot to the state cache (the slot it
         was read from), when the scan wrote one (n > 0); returns once the copy has
         read the slot."""
         P: cutlass.Constexpr = self.PAGES
-        item = first + j * stride
-        head, request = item % self.heads, item // self.heads
+        head, request = self.locate(order, j, first, stride)
         slot = Int32(args[8][request, 0])
         if ckpt[j % P] != 0 and slot > 0:
             destination = args[9][Int64(slot), None, None, None]
@@ -209,8 +250,8 @@ class KdaSplitPS(KdaSplitWS):
         cta, _, _ = cute.arch.block_idx()
         requests: cutlass.Constexpr = output.shape[0] // T
         total: cutlass.Constexpr = H * requests
-        first, stride = Int32(cta), Int32(self.ctas)
-        count = (Int32(total) - first + stride - 1) // stride
+        ctas: cutlass.Constexpr = self.grid()
+        first, stride = Int32(cta), Int32(ctas)
 
         smem = cutlass.utils.SmemAllocator()
         pages = alloc(smem, Float32, (P, K * K), align=1024)
@@ -219,6 +260,10 @@ class KdaSplitPS(KdaSplitWS):
         out_sums = alloc(smem, Float32, (2, 8, 4))
         bars = alloc(smem, cutlass.Uint64, 2 * P + 2 * Bn + 8, align=8).iterator
         ckpt = alloc(smem, Int32, (P,))  # the page slot holds a checkpoint to store
+        order, items = None, Int32(total)
+        if cutlass.const_expr(self.PACK):
+            order = alloc(smem, Int32, (requests,))
+            real = alloc(smem, Int32, (1,))
         oq_s, oq_info = None, None
         if cutlass.const_expr(self.QUANT_OUT):
             # Each item's staged BF16 outputs (two buffers) and (first row, head).
@@ -241,7 +286,13 @@ class KdaSplitPS(KdaSplitWS):
                 cute.arch.mbarrier_init(dots_full + i, GROUP_THREADS)
                 cute.arch.mbarrier_init(dots_empty + i, TAIL_THREADS)
             cute.arch.mbarrier_init_fence()
+        if cutlass.const_expr(self.PACK):  # noqa: SIM102
+            if tid < 32:
+                self.pack_requests(args, order, real, tid)
         cute.arch.barrier()
+        if cutlass.const_expr(self.PACK):
+            items = H * real[0]
+        count = (items - first + stride - 1) // stride
 
         if tid < PRODUCER_THREADS:
             set_max_registers(PRODUCER_REGISTERS, increase=False)
@@ -251,33 +302,35 @@ class KdaSplitPS(KdaSplitWS):
                 if count < P:
                     ahead = count
                 for j in cutlass.range(ahead, unroll=1):
-                    self.page_load(args, pages, page_full, j, first, stride)
+                    self.page_load(args, order, pages, page_full, j, first, stride)
                 for d in cutlass.range_constexpr(self.PF_AHEAD):
-                    self.page_prefetch(args, P + d, first, stride, count)
+                    self.page_prefetch(args, order, P + d, first, stride, count)
                 cute.arch.griddepcontrol_wait()
                 ahead_b = Int32(Bn)
                 if count < Bn:
                     ahead_b = count
                 for j in cutlass.range(ahead_b, unroll=1):
-                    self.block_load(args, raws, blk_full, j, first, stride)
+                    self.block_load(args, order, raws, blk_full, j, first, stride)
                 # Blocks run Bn - P items ahead of the pages (jb >= Bn: every later
                 # block is loaded exactly once).
                 for j in cutlass.range(P, count, unroll=1):
                     wait(page_empty + j % P, (j // P - 1) % 2, scope="cta")
-                    self.ckpt_store(args, pages, ckpt, j - P, first, stride)
-                    self.page_load(args, pages, page_full, j, first, stride)
-                    self.page_prefetch(args, j + self.PF_AHEAD, first, stride, count)
+                    self.ckpt_store(args, order, pages, ckpt, j - P, first, stride)
+                    self.page_load(args, order, pages, page_full, j, first, stride)
+                    self.page_prefetch(
+                        args, order, j + self.PF_AHEAD, first, stride, count
+                    )
                     jb = j + (Bn - P)
                     if jb < count:
                         wait(blk_empty + jb % Bn, (jb // Bn - 1) % 2, scope="cta")
-                        self.block_load(args, raws, blk_full, jb, first, stride)
+                        self.block_load(args, order, raws, blk_full, jb, first, stride)
                 cute.arch.griddepcontrol_launch_dependents()
                 last = count - P
                 if last < 0:
                     last = Int32(0)
                 for j in cutlass.range(last, count, unroll=1):
                     wait(page_empty + j % P, (j // P) % 2, scope="cta")
-                    self.ckpt_store(args, pages, ckpt, j, first, stride)
+                    self.ckpt_store(args, order, pages, ckpt, j, first, stride)
                 wait_bulk_all()
             if cutlass.const_expr(self.QUANT_OUT):  # noqa: SIM102
                 if tid >= 32:
@@ -356,50 +409,104 @@ class KdaSplitPS(KdaSplitWS):
                     ckpt[pslot] = Int32(n > 0)
                 fence_async_shared()
                 cute.arch.mbarrier_arrive(page_empty + pslot)
-                # The 2q dot products of each row, DR rows per operand load.
-                for half in cutlass.range_constexpr(ROWS // DR):
-                    acc = zeros((DR, 2 * T, 2), Float32)
-                    for c in cutlass.range_constexpr(CHUNKS):
-                        key = 4 * (lane_in + LANES * c)
-                        for jj in cutlass.range_constexpr(2 * T):
-                            x4 = load_shared_f32x4(at(xv_s, b, jj, key))
-                            for rr in cutlass.range_constexpr(DR):
-                                r = DR * half + rr
-                                for pp in cutlass.range_constexpr(2):
-                                    pair = fma2(
-                                        (
-                                            history[r, c, 2 * pp],
-                                            history[r, c, 2 * pp + 1],
-                                        ),
-                                        (x4[2 * pp], x4[2 * pp + 1]),
-                                        (acc[rr, jj, 0], acc[rr, jj, 1]),
-                                    )
-                                    acc[rr, jj, 0], acc[rr, jj, 1] = pair
-                    for rr in cutlass.range_constexpr(DR):
-                        red = [Float32(0) for _ in range(16)]
-                        for jj in cutlass.range_constexpr(2 * T):
-                            red[jj] = acc[rr, jj, 0] + acc[rr, jj, 1]
-                        selected = Int32(0)
-                        size = 16
-                        for offset in (4, 2, 1):
-                            size //= 2
-                            upper = (lane_in & offset) != 0
-                            for i in cutlass.range_constexpr(size):
-                                send = red[i] if upper else red[i + size]
-                                keep = red[i + size] if upper else red[i]
-                                red[i] = keep + cute.arch.shuffle_sync_bfly(
-                                    send, offset
+                if cutlass.const_expr(self.DOT_TILE == 3):
+                    # Split along output columns. Keep history resident across passes.
+                    assert T == 8
+                    W: cutlass.Constexpr = T
+                    for stripe in cutlass.range_constexpr(2):
+                        acc = zeros((4, W, 2), Float32)
+                        for c in cutlass.range_constexpr(CHUNKS):
+                            key = 4 * (lane_in + LANES * c)
+                            for jj in cutlass.range_constexpr(W):
+                                x4 = load_shared_f32x4(
+                                    at(xv_s, b, 2 * jj + stripe, key)
                                 )
-                            if upper:
-                                selected += size
-                        row = base_row + 32 * (DR * half + rr)
-                        if cutlass.const_expr(half == 0 and rr == 0):  # noqa: SIM102
-                            # The tail has read item j - 2 out of this buffer.
-                            if j >= 2:
-                                wait(dots_empty + j % 2, (j // 2 - 1) % 2, scope="cta")
-                        for i in cutlass.range_constexpr(2):
-                            if selected + i < 2 * T:
-                                dbuf[row, selected + i] = red[i]
+                                for rr in cutlass.range_constexpr(4):
+                                    r = rr
+                                    for pp in cutlass.range_constexpr(2):
+                                        pair = fma2(
+                                            (
+                                                history[r, c, 2 * pp],
+                                                history[r, c, 2 * pp + 1],
+                                            ),
+                                            (x4[2 * pp], x4[2 * pp + 1]),
+                                            (acc[rr, jj, 0], acc[rr, jj, 1]),
+                                        )
+                                        acc[rr, jj, 0], acc[rr, jj, 1] = pair
+                        for pair_row in cutlass.range_constexpr(4):
+                            red = [Float32(0) for _ in range(8)]
+                            for jj in cutlass.range_constexpr(W):
+                                red[jj] = acc[pair_row, jj, 0] + acc[pair_row, jj, 1]
+                            size = 8
+                            for offset in (4, 2, 1):
+                                size //= 2
+                                upper = (lane_in & offset) != 0
+                                for i in cutlass.range_constexpr(size):
+                                    send = red[i] if upper else red[i + size]
+                                    keep = red[i + size] if upper else red[i]
+                                    red[i] = keep + cute.arch.shuffle_sync_bfly(
+                                        send, offset
+                                    )
+                            if cutlass.const_expr(stripe == 0 and pair_row == 0):  # noqa: SIM102
+                                if j >= 2:
+                                    wait(
+                                        dots_empty + j % 2,
+                                        (j // 2 - 1) % 2,
+                                        scope="cta",
+                                    )
+                            if lane_in < T:
+                                dbuf[base_row + 32 * pair_row, 2 * lane_in + stripe] = (
+                                    red[0]
+                                )
+                else:
+                    # The 2q dot products of each row, DR rows per operand load.
+                    for half in cutlass.range_constexpr(ROWS // DR):
+                        acc = zeros((DR, 2 * T, 2), Float32)
+                        for c in cutlass.range_constexpr(CHUNKS):
+                            key = 4 * (lane_in + LANES * c)
+                            for jj in cutlass.range_constexpr(2 * T):
+                                x4 = load_shared_f32x4(at(xv_s, b, jj, key))
+                                for rr in cutlass.range_constexpr(DR):
+                                    r = DR * half + rr
+                                    for pp in cutlass.range_constexpr(2):
+                                        pair = fma2(
+                                            (
+                                                history[r, c, 2 * pp],
+                                                history[r, c, 2 * pp + 1],
+                                            ),
+                                            (x4[2 * pp], x4[2 * pp + 1]),
+                                            (acc[rr, jj, 0], acc[rr, jj, 1]),
+                                        )
+                                        acc[rr, jj, 0], acc[rr, jj, 1] = pair
+                        for rr in cutlass.range_constexpr(DR):
+                            red = [Float32(0) for _ in range(16)]
+                            for jj in cutlass.range_constexpr(2 * T):
+                                red[jj] = acc[rr, jj, 0] + acc[rr, jj, 1]
+                            selected = Int32(0)
+                            size = 16
+                            for offset in (4, 2, 1):
+                                size //= 2
+                                upper = (lane_in & offset) != 0
+                                for i in cutlass.range_constexpr(size):
+                                    send = red[i] if upper else red[i + size]
+                                    keep = red[i + size] if upper else red[i]
+                                    red[i] = keep + cute.arch.shuffle_sync_bfly(
+                                        send, offset
+                                    )
+                                if upper:
+                                    selected += size
+                            row = base_row + 32 * (DR * half + rr)
+                            if cutlass.const_expr(half == 0 and rr == 0):  # noqa: SIM102
+                                # The tail has read item j - 2 out of this buffer.
+                                if j >= 2:
+                                    wait(
+                                        dots_empty + j % 2,
+                                        (j // 2 - 1) % 2,
+                                        scope="cta",
+                                    )
+                            for i in cutlass.range_constexpr(2):
+                                if selected + i < 2 * T:
+                                    dbuf[row, selected + i] = red[i]
             # The dots (or nothing, for a padded row) to the tail warpgroup, which
             # also releases the block; a padded row writes no dots, so it waits for
             # the buffer here.

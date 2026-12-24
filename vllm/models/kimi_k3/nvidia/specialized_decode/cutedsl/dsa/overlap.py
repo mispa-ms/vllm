@@ -17,6 +17,7 @@ The main stream joins the side stream just before the sparse core."""
 
 from functools import cache
 
+import os
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -25,6 +26,7 @@ from cutlass import Float32
 import vllm.envs as envs
 
 from ..common.policy import batch_table
+from ..common import watchdog as wd
 from ..common.primitives import (
     alloc,
     at,
@@ -87,8 +89,9 @@ QUERY_OVERLAP = {
     "dcp_split": "1-239:fork,240-1024:wait",
     "tp1": "1-1024:fork",
 }
-# QueryWait's CTAs under fork (it polls beside the indexer); its time scales with
-# 1 / CTAs. The hybrid decode's wide batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE) take 64.
+# CTAs of the DCP query poll (QueryWait, or the BF16 query wire's receiver) when it
+# runs beside the indexer (fork, front); its time scales with 1 / CTAs. The hybrid
+# decode's wide batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE) take 64.
 QW_CTAS = 64 if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE else 32
 # TP without the fused indexer (the late modes follow its select): the TP table the
 # stack ran before them.
@@ -113,6 +116,11 @@ WIDE_MODES = ("serial", "fork")
 # DCP8 entries (TP8 + DCP8, DSpark k = 4, 1-3 requests = 5-15 rows): set by a
 # decode-step A/B there.
 QUERY_AFTER_FRONT = {16: "6-8:1", 8: "5-15:1"}
+# K31_TP32_QAF=1 (k31-gb300 TP32PORT-B, default off): DCP32 8-row steps fork their
+# MlaQuery after IndexFront as DCP16 does (TP32 as ported forked it before IndexFront,
+# where it co-runs with IndexFront and the scorer). Launch order only.
+if os.environ.get("K31_TP32_QAF", "0") == "1":
+    QUERY_AFTER_FRONT[32] = "6-8:1"
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: DCP8 verify batches of 16-20 rows (four
 # requests at k = 4) also fork their MlaQuery after IndexFront. Only the launch order
 # changes, not what any kernel computes. Also on in the hybrid decode
@@ -272,5 +280,66 @@ class QueryWait:
             loads = [load_volatile(source, count=4) for source in sources]
             for i in cutlass.range_constexpr(n):  # the loads above are in flight
                 words = loads[i]
+                wd_t4 = wd.start()
                 while not published(words, sentinel=Q_SENT):
                     words = load_volatile(sources[i], count=4)
+                    wd.check(
+                        wd_t4,
+                        "dsa.overlap.qpoll",
+                        src=i,
+                        seen=words[0],
+                        address=wd.addr(sources[i]),
+                    )
+                wd.passed("dsa.overlap.qpoll")
+
+
+class TileQueryWait:
+    """Poll 96 live heads per padded FP8 DCP8 row, checking every vector.
+
+    k5 splits each row over two CTAs of 288 threads with six loads each.
+    The k7 full-row CTA has 128 threads issuing three bursts of nine loads.
+    """
+
+    def __init__(self, batch, block, waves):
+        self.block = block
+        self.waves = waves
+        self.burst = 9 if waves == 27 else waves
+        self.parts = 3456 // (block * waves)
+        assert self.parts * block * waves == 3456
+        self.ctas = batch * self.parts
+
+    @cute.jit
+    def __call__(self, *args):
+        launch(self.kernel, args, self.ctas, self.block)
+
+    @cute.kernel
+    def kernel(self, args):
+        (mailbox,) = args
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        base = (
+            (cta // self.parts) * 4608
+            + (cta % self.parts) * (3456 // self.parts)
+            + tid
+        )
+        for i0 in cutlass.range_constexpr(0, self.waves, self.burst):
+            n: cutlass.Constexpr = self.burst
+            sources = [
+                mailbox.iterator + (base + (i0 + i) * self.block) * 16 for i in range(n)
+            ]
+            loads = [load_volatile(source, count=4) for source in sources]
+            for i in cutlass.range_constexpr(n):  # the loads above are in flight
+                words = loads[i]
+                wd_t4 = wd.start()
+                while not published(words, sentinel=Q_SENT):
+                    words = load_volatile(sources[i], count=4)
+                    wd.check(
+                        wd_t4,
+                        "dsa.overlap.qpoll",
+                        src=i,
+                        seen=words[0],
+                        address=wd.addr(sources[i]),
+                    )
+                wd.passed("dsa.overlap.qpoll")

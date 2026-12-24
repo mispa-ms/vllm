@@ -3,7 +3,7 @@
 """Metadata dataclasses and helpers for the NIXL connector."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import ResolvedRevision
 
@@ -14,6 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_pair_exchange import (
+        PairUnit,
+    )
 
 logger = init_logger(__name__)
 
@@ -66,10 +71,14 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
-#  18: PUSH_REG and push matching carry the router's transfer_id when set
-#  19: Push WRITE completion notifs can carry KV checksums
+#  18: (rebase line) pull-mode lease pin message; not carried on GB dev
+#  19: Add cp_kv_cache_interleave_size, mamba_state_geometry and
+#      region_dcp_sharded to NixlAgentMetadata (hybrid pulls across DCP sizes,
+#      DCP-replicated draft pairing)
+#  20: PUSH_REG and push matching carry the router's transfer_id when set
+#  21: Push WRITE completion notifs can carry KV checksums
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -92,6 +101,10 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # DCP token interleave of the attention KV (cp_kv_cache_interleave_size).
+    # Peers with different DCP sizes match blocks by global position, which
+    # needs block-sized interleave on each DCP-sharded side. None: unknown.
+    cp_kv_cache_interleave_size: int | None = None
     # Page length of the PLE short-conv state (None when the model has none).
     ple_block_len: int | None = None
     # Layer names sharing each advertised region, in region order.
@@ -100,6 +113,18 @@ class NixlAgentMetadata:
     layer_group_ids: dict[str, int] = field(default_factory=dict)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # K31 (VLLM_K31_NIXL_REG_CHUNK_GB): start addresses of this agent's VRAM KV
+    # registration pieces; peers split their strided descs at them.
+    k31_reg_cuts: list[int] | None = None
+    # Per-rank Mamba state page geometry: (TP size, state shapes, state dtypes).
+    # Dim 0 of each shape is the TP-sharded one; peers must agree on the rest
+    # (e.g. conv rows = conv width - 1 + num_speculative_tokens). None: no Mamba.
+    mamba_state_geometry: tuple[int, list[list[int]], list[str]] | None = None
+    # Per region, whether DCP shards its token positions (KVCacheSpec.dcp_sharded
+    # of its attention layers). False for state and for a drafter that runs at
+    # DCP 1 under a DCP target: each rank holds every token of its own heads.
+    # None: unknown.
+    region_dcp_sharded: list[bool] | None = None
 
 
 @dataclass
@@ -294,6 +319,9 @@ class RemoteMeta:
     num_tokens: int | None = None
     # Bumped each time the remote publishes a changed KV cache registration.
     registration_generation: int = 0
+    # Sub-blocks per remote block the scheduler expanded `block_ids` into
+    # (DCP pair mode with a larger remote per-rank block); 1 when unexpanded.
+    sub_blocks: int = 1
 
 
 @dataclass(slots=True)
@@ -322,6 +350,11 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Worker-only, group -> local attention kernel blocks the pull leaves
+    # unwritten. Set only with a host buffer, whose h2d sync would restore the
+    # stale bytes: zeroed on the device after that sync. Device pulls zero them
+    # when the reads are posted.
+    unwritten_blocks: dict[int, list[int]] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -354,6 +387,22 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): requests whose earlier `push_finished_blocks`
         # entry is withdrawn (e.g. preempted after an early announcement).
         self.push_revoked_blocks: set[ReqId] = set()
+        # K31 VLLM_K31_PUSH_F1 (P side): requests of push_finished_blocks whose
+        # push takes the F1 path (k31_push_f1.py), decided by the scheduler.
+        self.k31_f1_reqs: set[ReqId] = set()
+        # DCP pair mode (D side): the blocks each finished pull exchanges with
+        # the partner rank, run by finalize_loaded_kv before the next forward.
+        self.reqs_to_pair_exchange: dict[ReqId, list[PairUnit]] = {}
+        # K31 hetero-DCP debug gate (VLLM_K31_HDCP_CKSUM, P side): finished
+        # requests' block ids per group and computed token count.
+        self.k31_hdcp_cksum: dict[ReqId, tuple[list[list[int]], int]] = {}
+        # K31 early pull fence (VLLM_K31_PULL_EARLY_FENCE, D side, pull): this
+        # step's sequence number (SchedulerOutput.step_seq) and, per pull of
+        # reqs_to_recv, the step whose pre-forward fence its READ waits for
+        # (the oldest step not yet processed when this one was built). A pull
+        # absent from the map keeps this step's own fence.
+        self.k31_step_seq: int | None = None
+        self.k31_recv_fence_seq: dict[ReqId, int] = {}
 
     def _add_new_req(
         self,
@@ -409,5 +458,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             registration_generation=kv_transfer_params.get(
                 "remote_registration_generation", 0
             ),
+            sub_blocks=kv_transfer_params.get("remote_sub_blocks", 1),
         )
         self.reqs_to_recv[request_id] = req

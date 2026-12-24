@@ -536,12 +536,15 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
     worker.host_xfer_buffers = {}
     worker.device_kv_caches = {}
     worker.pp_size = 2 if push_pp else 1
+    worker._pull_pp_producer = False
     worker._is_hma_required = True
     worker._has_packed_cache = False
     worker.dcp_size = 1
     worker.pcp_size = 1
     worker.kv_buffer_device = "cuda"
     worker._layer_specs = {name: spec for name in caches}
+    worker._group_spec_types = (MLAAttentionSpec,) * len(layer_names)
+    worker._k31_reg_cuts = None
     worker.kv_cache_config = kv_cache_config
 
     with (
@@ -948,6 +951,8 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         worker = NixlPullConnectorWorker(
             vllm_config, "local-engine", as_single_stage(kv_cache_config)
         )
+        # Register the views themselves, as a CPU platform does.
+        worker.use_host_buffer = False
         worker.use_mla = isinstance(spec, MLAAttentionSpec)
         worker.register_kv_caches(kv_caches)
     return worker, [kv_caches[name] for name in layer_names]

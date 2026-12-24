@@ -255,6 +255,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def take_deferred_recving(self) -> set[str]:
+        # DCP pair mode: pulls withheld until their exchange is queued.
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_deferred_recving()
+
     def request_finished(
         self,
         request: "Request",
@@ -368,6 +373,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def shutdown(self):
         if self.connector_worker is not None:
+            # Collective teardown is only safe on the explicit shutdown path,
+            # while the DCP CPU group exists. Never wait from a destructor.
+            exchanger = self.connector_worker._pair_exchanger
+            if exchanger is not None:
+                exchanger.close_fabric()
             self.connector_worker.shutdown()
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
@@ -449,6 +459,21 @@ class NixlPullConnector(NixlBaseConnector):
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        # DCP pair mode: this step's pair exchanges (no-op otherwise).
+        assert self.connector_worker is not None
+        assert isinstance(metadata, NixlConnectorMetadata)
+        self.connector_worker.finalize_loaded_kv(metadata)
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        # The model runner binds right before the forward: stop it if this
+        # step's DCP pair exchanges did not run (see finalize_loaded_kv).
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, NixlConnectorMetadata
+        ):
+            self.connector_worker.check_pair_exchanges_ran(connector_metadata)
+        super().bind_connector_metadata(connector_metadata)
 
 
 class NixlPushConnector(NixlBaseConnector):

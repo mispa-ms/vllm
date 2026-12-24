@@ -5,6 +5,8 @@ the specialized decode when `decode_backend=latency_specialized` selects it."""
 
 import torch
 
+from vllm import envs
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -242,7 +244,7 @@ def _post_sample_kernel(
         )  # fmt: skip
 
 
-def _post_sample_groups(step, num_reqs: int):
+def _post_sample_groups(step, num_reqs: int, *, allow_eager=False):
     """The fused path's per-group operands, or None when a group needs the stock
     sequence (eager commit rows, request indices, the Triton backend, ...)."""
     from .specialized_decode.recoverssm.context import FP32_DEFERRED
@@ -260,7 +262,9 @@ def _post_sample_groups(step, num_reqs: int):
         if not isinstance(step_ctx, _DeferredStepCommit):
             return None
         ctx, deferred = step_ctx.context, step_ctx.deferred
-        if ctx.backend != FP32_DEFERRED or deferred.eager is not None:
+        if ctx.backend != FP32_DEFERRED or (
+            not allow_eager and deferred.eager is not None
+        ):
             return None
         n = md.num_spec_decodes
         align = commit.align
@@ -358,15 +362,97 @@ class KimiK3ModelState(MambaHybridModelState):
         self._post_sample_side = _post_sample_side_stream_enabled()
         self._post_sample_stream = None
         self._post_sample_done = None
+        pc = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        self._overlap_eager = (
+            vllm_config.kv_transfer_config is None
+            and vllm_config.ec_transfer_config is None
+            and spec is not None
+            and spec.method == "dspark"
+            and vllm_config.cache_config.use_kda_recoverssm
+            and not self._use_replayssm_trackers
+            and self._post_sample_side
+            and spec.num_speculative_tokens == 5
+            and pc.pipeline_parallel_size == 1
+            and pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
+            and pc.enable_expert_parallel
+            and pc.data_parallel_size == 6
+            and pc.prefill_context_parallel_size == 1
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        )
+        self._eager_commit_done = None
         if model.specialized_decode_config is not None:
             model.build_specialized_decode()
             model.specialized_decode.bind_model_state(self)
+
+    # Set by GPUModelRunner.sample_tokens around `sample` (this step's DP
+    # agreement), None otherwise.
+    sample_dp_sync_state = None
+
+    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """K31_LMHEAD_TP4=1: on a step whose DP agreement says every rank samples at
+        <= cap rows, the target lm_head runs vocab-parallel over each node's DP ranks
+        (runtime/lmhead_tp4.py); otherwise (and by default) the stock head."""
+        from .specialized_decode.runtime import lmhead_tp4
+
+        if lmhead_tp4.ON:
+            rows = lmhead_tp4.verify_rows(self.sample_dp_sync_state)
+            if rows:
+                with lmhead_tp4.verify(rows):
+                    return super().compute_sample_logits(hidden_states)
+        return super().compute_sample_logits(hidden_states)
+
+    def defer_to_logits_input(self, dp_sync_state, launch) -> bool:
+        """K31_DRF_CTX_LMHEAD_FIRST: this step's node-parallel lm_head calls `launch`
+        once its input is gathered. False: the step does not run that lm_head."""
+        from .specialized_decode.runtime import lmhead_tp4
+
+        if not envs.K31_DRF_CTX_LMHEAD_FIRST or not lmhead_tp4.verify_rows(
+            dp_sync_state
+        ):
+            return False
+        lmhead_tp4.on_verify_input(launch)
+        return True
 
     def initialize_kv_cache(self, kv_cache_config, block_tables):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         decode = self.language_model.specialized_decode
         if decode is not None:
             decode.prepare_kv()
+
+    # -- Request-owner MLA (VLLM_K31_MLA_REQ_OWNER) -----------------------------------
+    @property
+    def _mla_owner(self):
+        return getattr(self.language_model.specialized_decode, "mla_owner", None)
+
+    def add_request(self, req_index, new_req_data) -> None:
+        super().add_request(req_index, new_req_data)
+        if (owner := self._mla_owner) is not None:
+            owner.admit(new_req_data)
+
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        if (owner := self._mla_owner) is not None:
+            owner.release(req_id)
+
+    def prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        *args,
+        for_capture=False,
+        **kwargs,
+    ):
+        args = block_tables, slot_mappings, attn_groups, *args
+        args = input_batch, cudagraph_mode, *args
+        metadata = super().prepare_attn(*args, for_capture=for_capture, **kwargs)
+        if (owner := self._mla_owner) is not None:
+            graph = cudagraph_mode == CUDAGraphMode.FULL
+            owner.prepare(input_batch, metadata, attn_groups, graph, for_capture)
+        return metadata
 
     # -- Fused post-sample state update (K31_HP_PS) ---------------------------------
     def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
@@ -397,6 +483,16 @@ class KimiK3ModelState(MambaHybridModelState):
             return False
         found = _post_sample_groups(step, num_reqs)
         if found is None:
+            if (
+                self._overlap_eager
+                and num_reqs in (8, 11, 12, 16)
+                and not self._use_replayssm_trackers
+                and not torch.cuda.is_current_stream_capturing()
+                and self._try_overlap_eager(
+                    step, idx_mapping, num_sampled, num_computed_tokens
+                )
+            ):
+                return True
             self._post_sample_fallbacks += 1
             return False
         groups, spec_len = found
@@ -491,9 +587,41 @@ class KimiK3ModelState(MambaHybridModelState):
             )
         return True
 
+    def _try_overlap_eager(self, step, idx_mapping, num_sampled, num_computed_tokens):
+        """Run the unmodified boundary commit alongside the independent drafter."""
+        found = _post_sample_groups(step, idx_mapping.shape[0], allow_eager=True)
+        if found is None or found[1] != 6:
+            return False
+        eager = [md.recoverssm_context.deferred.eager for md in step]
+        if not any(mask is not None for mask in eager):
+            return False
+        assert self._eager_commit_done is None
+        if self._post_sample_stream is None:
+            self._post_sample_stream = torch.cuda.Stream(device=idx_mapping.device)
+        side = self._post_sample_stream
+        side.wait_stream(torch.cuda.current_stream(idx_mapping.device))
+        # The stock method consumes recoverssm._step. Record transient inputs
+        # on the consumer stream before dropping any metadata references.
+        for tensor in [idx_mapping, num_sampled, num_computed_tokens, *eager] + [
+            x for g in found[0] for x in g[:4] + g[6:]
+        ]:
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                tensor.record_stream(side)
+        with torch.cuda.stream(side):
+            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+            self._eager_commit_done = side.record_event()
+        return True
+
+    def join_eager_commit(self):
+        """Order the current stream after the boundary commit."""
+        if self._eager_commit_done is not None:
+            torch.cuda.current_stream().wait_event(self._eager_commit_done)
+
     def join_post_sample(self) -> None:
         """Order the current stream after a pending side-stream post-sample update;
         a no-op otherwise."""
+        self.join_eager_commit()
+        self._eager_commit_done = None
         done, self._post_sample_done = self._post_sample_done, None
         if done is not None:
             torch.cuda.current_stream().wait_event(done)

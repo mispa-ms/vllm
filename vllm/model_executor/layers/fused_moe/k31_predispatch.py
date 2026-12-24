@@ -44,6 +44,15 @@ import torch
 
 _HEADER_MARK = "kK31PreWordIdx"
 _FOLD_MARK = "kK31FoldBit"
+# K31 M1 wide (K31_M1_WIDE=1, K2 set 1): pre-dispatch above 32 EP ranks. The NVFP4 MegaMoE header must have the
+# DG_K31_M1_WIDE path and the DeepGEMM host must emit the define (cmake/patches/deepgemm_nvfp4_mega_moe_m1wide_k31.patch)
+_M1_WIDE_MARK = "DG_K31_M1_WIDE"
+_M1_ASSERT = 'static_assert(kNumExperts <= kK31XReadyBaseIdx and kNumRanks <= 32, "M1 spare words");'
+_M1_ASSERT_WIDE = (
+    "static_assert(kNumExperts <= kK31XReadyBaseIdx and kK31XReadyBaseIdx + kNumRanks <= kK31EpochWordIdx and "
+    'kNumRanks <= 126, "M1 spare words (wide: one ready word per source rank below the epoch word)");'
+)
+M1_WIDE_MAX_RANKS = 126
 FOLD_TP = 8
 
 _CPP = (
@@ -72,9 +81,9 @@ _CPP = (
     "c10::optional<torch::Tensor> eplb_unpadded, int64_t num_logical, int64_t map_stride, int64_t num_physical, "
     "int64_t rows, int64_t slice, torch::Tensor x_scales, double static_x_scale, torch::Tensor w2_global_scale, "
     "torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales, torch::Tensor l1_global_scale, "
-    "torch::Tensor l1_alpha_out);\n"
+    "torch::Tensor l1_alpha_out, int64_t fold_flags);\n"
     "void k31_px_stage_part(torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, double static_x_scale, "
-    "std::vector<int64_t> peers, int64_t rank);\n"
+    "std::vector<int64_t> peers, int64_t rank, int64_t fold_flags);\n"
 )
 
 _CUDA = r"""
@@ -124,8 +133,9 @@ struct K31Px {
     uint32_t rows, slice, num_local_experts;
     // 0: one launch (CTA 0 routes, CTAs 1.. stage); 1: routing CTA only; 2: staging CTAs only. Arrivals of the launch
     // (both parts for modes 1 and 2)
-    uint32_t mode, total_ctas;
+    uint32_t mode, total_ctas, fold_flags;
 };
+static_assert(sizeof(K31Px) == 112, "unexpected PX ABI");
 
 __device__ __forceinline__ int64_t k31_ld_int(const void* p, const int64_t i, const int bytes) {
     if (bytes == 8) return static_cast<const int64_t*>(p)[i];
@@ -138,9 +148,19 @@ __device__ __forceinline__ int64_t k31_ld_int(const void* p, const int64_t i, co
 // E2M1 codes by its thresholds); row r's slice at bytes r * slice / 2 and scale bytes r * slice / 16
 constexpr uint32_t kK31PxBlocksPerCta = kNumThreads / 4;
 
+// Split routing and staging must agree on the arrival count.
+inline bool k31_small_stage(const K31Px& px) {
+    return (px.fold_flags & 8u) != 0 and kNumRanks == 48 and px.slice == 448 and px.rows == 80;
+}
+inline uint32_t k31_split_ctas(const K31Px& px) {
+    const uint32_t blocks = k31_small_stage(px) ? 64 : kK31PxBlocksPerCta;
+    return (px.rows * (px.slice / 16) + blocks - 1) / blocks;
+}
+
+template <bool small = false>
 __device__ __forceinline__ void k31_px_stage(const K31Px& px, const uint32_t cta, const uint32_t thread_idx) {
     const uint32_t blocks_per_row = px.slice / 16;
-    const uint32_t block_idx = cta * kK31PxBlocksPerCta + thread_idx / 4, part = thread_idx % 4;
+    const uint32_t block_idx = cta * (small ? 64 : kK31PxBlocksPerCta) + thread_idx / 4, part = thread_idx % 4;
     const bool active = block_idx < px.rows * blocks_per_row;
     const uint32_t row = active ? block_idx / blocks_per_row : 0, block = active ? block_idx % blocks_per_row : 0;
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -166,12 +186,13 @@ __device__ __forceinline__ void k31_px_stage(const K31Px& px, const uint32_t cta
     uint32_t bits = 0;
     #pragma unroll
     for (uint32_t k = 0; k < 4; ++ k) {
-        const float q = __fdiv_rn(v[k], sf);
+        // Positive E4M3 times each binary E2M1 midpoint is exact in FP32.
+        const float q = small ? v[k] : __fdiv_rn(v[k], sf);
         const float m = fabsf(q);
-        uint32_t code = static_cast<uint32_t>(m > 0.25f) + static_cast<uint32_t>(m >= 0.75f) +
-                        static_cast<uint32_t>(m > 1.25f) + static_cast<uint32_t>(m >= 1.75f) +
-                        static_cast<uint32_t>(m > 2.5f) + static_cast<uint32_t>(m >= 3.5f) +
-                        static_cast<uint32_t>(m > 5.0f);
+        uint32_t code = static_cast<uint32_t>(m > (small ? __fmul_rn(sf, 0.25f) : 0.25f)) + static_cast<uint32_t>(m >= (small ? __fmul_rn(sf, 0.75f) : 0.75f)) +
+                        static_cast<uint32_t>(m > (small ? __fmul_rn(sf, 1.25f) : 1.25f)) + static_cast<uint32_t>(m >= (small ? __fmul_rn(sf, 1.75f) : 1.75f)) +
+                        static_cast<uint32_t>(m > (small ? __fmul_rn(sf, 2.5f) : 2.5f)) + static_cast<uint32_t>(m >= (small ? __fmul_rn(sf, 3.5f) : 3.5f)) +
+                        static_cast<uint32_t>(m > (small ? __fmul_rn(sf, 5.0f) : 5.0f));
         if (q < 0.0f and code != 0)
             code |= 8;
         bits |= code << (4 * k);
@@ -190,9 +211,12 @@ __device__ uint32_t k31_px_arrivals;
 // The last CTA to arrive takes this launch's epoch and releases one input-ready word into every destination: it
 // covers every CTA's writes (source indices and counts from the first CTA, staged inputs from the others) through
 // the acquire-release arrival count, so the MegaMoE kernel needs no before-pull barrier and no totals from here
+template <bool preload = false>
 __device__ __forceinline__ void k31_px_arrive(const layout::Workspace& workspace,
                                               const layout::SymBuffer<kNumRanks>& sym_buffer,
-                                              const uint32_t thread_idx, const uint32_t total_ctas) {
+                                              const uint32_t thread_idx,
+                                              const uint32_t total_ctas,
+                                              const uint32_t fold_flags, uint64_t prior = 0) {
 #if defined(__CUDA_ARCH__)  // SymBuffer's map exists only in the device pass
     __shared__ uint32_t last_smem;
     __shared__ uint64_t epoch_smem;
@@ -204,7 +228,7 @@ __device__ __forceinline__ void k31_px_arrive(const layout::Workspace& workspace
         last_smem = old + 1 == total_ctas ? 1u : 0u;
         if (last_smem) {
             k31_px_arrivals = 0;
-            epoch_smem = words[kK31EpochWordIdx] + 1;
+            epoch_smem = (preload ? prior : words[kK31EpochWordIdx]) + 1;
             words[kK31EpochWordIdx] = epoch_smem;
         }
     }
@@ -215,11 +239,13 @@ __device__ __forceinline__ void k31_px_arrive(const layout::Workspace& workspace
     if (thread_idx < kNumRanks)
         ptx::st_rel_sys(sym_buffer.map(words + kK31XReadyBaseIdx + sym_buffer.rank_idx, thread_idx), epoch);
     if (thread_idx == 0)
-        words[kK31PreWordIdx] = kK31PreBit | kK31FoldBit | kK31PxBit | epoch;
+        words[kK31PreWordIdx] = kK31PreBit | kK31FoldBit | kK31PxBit | epoch |
+            ((static_cast<uint64_t>(fold_flags) & 1ull) << 63) |
+            ((static_cast<uint64_t>(fold_flags) & 2ull) << 60);
 #endif
 }
 
-template <typename id_t, bool kRoute, bool kPx = false>
+template <typename id_t, bool kRoute, bool kPx = false, bool small = false, bool preload = false>
 __global__ void __launch_bounds__(kNumThreads, 1)
 k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id_t* route_ids,
                             const float* route_weights, const bool* route_padding, const uint32_t num_tokens,
@@ -247,10 +273,25 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
     }
     __syncthreads();
 #endif
+    if constexpr (small) {
+        static_assert(kPx);
+        // Only the final arrival can update the epoch. Each load precedes
+        // its own arrival and the final arrival acquires all earlier ones.
+        uint64_t prior = 0;
+        if (preload && thread_idx == 0) {
+            auto* words = workspace.signals->expert_send_count;
+            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                         : "=l"(prior) : "l"(&words[kK31EpochWordIdx]) : "memory");
+        }
+        k31_px_stage<true>(px, blockIdx.x, thread_idx);
+        k31_px_arrive<preload>(workspace, sym_buffer, thread_idx, px.total_ctas, px.fold_flags, prior);
+        return;
+    }
     if constexpr (kPx) {
         if (px.mode == 2 or (px.mode == 0 and blockIdx.x != 0)) {
             k31_px_stage(px, px.mode == 2 ? blockIdx.x : blockIdx.x - 1, thread_idx);
-            k31_px_arrive(workspace, sym_buffer, thread_idx, px.total_ctas);
+            k31_px_arrive(workspace, sym_buffer, thread_idx,
+                          px.total_ctas, px.fold_flags);
             return;
         }
     }
@@ -370,7 +411,7 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
             }
             px.l1_alpha[i] = __fmul_rn(first ? k31_g10 : px.l1_global_scale[i], px.static_x_scale);
         }
-        k31_px_arrive(workspace, sym_buffer, thread_idx, px.total_ctas);
+        k31_px_arrive(workspace, sym_buffer, thread_idx, px.total_ctas, px.fold_flags);
         return;
     }
 
@@ -643,7 +684,8 @@ void k31_px_route_part(torch::Tensor topk_idx, torch::Tensor topk_weights_out, t
                        int64_t num_logical, int64_t map_stride, int64_t num_physical, int64_t rows, int64_t slice,
                        torch::Tensor x_scales, double static_x_scale, torch::Tensor w2_global_scale,
                        torch::Tensor l2_alpha, c10::optional<torch::Tensor> a2_scales,
-                       torch::Tensor l1_global_scale, torch::Tensor l1_alpha_out) {
+                       torch::Tensor l1_global_scale, torch::Tensor l1_alpha_out,
+                       int64_t fold_flags) {
     K31Eplb eplb{};
     if (eplb_map.has_value()) {
         auto int_bytes = [](const torch::Tensor& t) {
@@ -692,7 +734,8 @@ void k31_px_route_part(torch::Tensor topk_idx, torch::Tensor topk_weights_out, t
     px.slice = static_cast<uint32_t>(slice);
     px.num_local_experts = static_cast<uint32_t>(l2_alpha.numel());
     px.mode = 1;
-    px.total_ctas = 1 + (px.rows * (px.slice / 16) + kK31PxBlocksPerCta - 1) / kK31PxBlocksPerCta;
+    px.fold_flags = static_cast<uint32_t>(fold_flags);
+    px.total_ctas = 1 + k31_split_ctas(px);
     TORCH_CHECK(static_cast<uint32_t>(peers.size()) == kNumRanks);
     const layout::SymBuffer<kNumRanks> sym_buffer(peers, static_cast<uint32_t>(rank));
     const auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -710,7 +753,7 @@ void k31_px_route_part(torch::Tensor topk_idx, torch::Tensor topk_weights_out, t
 }
 
 void k31_px_stage_part(torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, double static_x_scale,
-                       std::vector<int64_t> peers, int64_t rank) {
+                       std::vector<int64_t> peers, int64_t rank, int64_t fold_flags) {
     TORCH_CHECK(xk.scalar_type() == torch::kBFloat16 and xk.dim() == 2 and xk.stride(1) == 1);
     TORCH_CHECK(xk.size(1) % 64 == 0 and xk.stride(0) % 8 == 0 and reinterpret_cast<uintptr_t>(xk.data_ptr()) % 16 == 0);
     TORCH_CHECK(xk.size(0) % kK31FoldTP == 0);
@@ -725,13 +768,19 @@ void k31_px_stage_part(torch::Tensor xk, torch::Tensor x, torch::Tensor x_sf, do
     px.rows = static_cast<uint32_t>(xk.size(0));
     px.slice = static_cast<uint32_t>(xk.size(1));
     px.mode = 2;
-    const uint32_t n = (px.rows * (px.slice / 16) + kK31PxBlocksPerCta - 1) / kK31PxBlocksPerCta;
+    px.fold_flags = static_cast<uint32_t>(fold_flags);
+    const uint32_t n = k31_split_ctas(px);
     px.total_ctas = 1 + n;
     TORCH_CHECK(static_cast<uint32_t>(peers.size()) == kNumRanks);
     const layout::SymBuffer<kNumRanks> sym_buffer(peers, static_cast<uint32_t>(rank));
     K31Eplb no_eplb{};
-    k31_mega_predispatch_kernel<int32_t, true, true><<<n, kNumThreads, 0, c10::cuda::getCurrentCUDAStream().stream()>>>(
-        nullptr, nullptr, nullptr, nullptr, nullptr, 0u, sym_buffer, no_eplb, 1u, px);
+    if (k31_small_stage(px)) {
+        k31_mega_predispatch_kernel<int32_t, true, true, true, true><<<n, 256, 0, c10::cuda::getCurrentCUDAStream().stream()>>>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, sym_buffer, no_eplb, 1u, px);
+    } else {
+        k31_mega_predispatch_kernel<int32_t, true, true><<<n, kNumThreads, 0, c10::cuda::getCurrentCUDAStream().stream()>>>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, sym_buffer, no_eplb, 1u, px);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 """
@@ -772,8 +821,14 @@ def header_supports_m1() -> bool:
 
 @functools.cache
 def _module(ranks: int, experts: int, topk: int, maxt: int, sms: int):
+    cuda = _CUDA
+    if ranks > 32:
+        # K31 M1 wide: only reached with K31_M1_WIDE=1 (deep_gemm_mega_moe.k31_m1_enabled); fold and staged launches
+        # require the appropriate header and hybrid routing gates
+        assert cuda.count(_M1_ASSERT) == 1
+        cuda = cuda.replace(_M1_ASSERT, _M1_ASSERT_WIDE)
     src = (
-        _CUDA.replace("@RANKS@", str(ranks))
+        cuda.replace("@RANKS@", str(ranks))
         .replace("@EXPERTS@", str(experts))
         .replace("@TOPK@", str(topk))
         .replace("@MAXT@", str(maxt))
@@ -791,6 +846,31 @@ def _module(ranks: int, experts: int, topk: int, maxt: int, sms: int):
             os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
         else:
             os.environ["TORCH_CUDA_ARCH_LIST"] = old
+
+
+def m1_wide_unsupported(ranks: int) -> str | None:
+    """K31 M1 wide (K31_M1_WIDE=1): why pre-dispatch cannot run at `ranks` > 32 EP ranks (None: it can). Needs the
+    DG_K31_M1_WIDE header path, a DeepGEMM host that emits the define, and DG_K31_M1_WIDE=1 in this process's env
+    before the first MegaMoE JIT (set by deep_gemm_mega_moe at import)."""
+    if os.environ.get("K31_M1_WIDE") == "0" or os.environ.get("DG_K31_M1_WIDE") != "1":
+        return "K31_M1_WIDE=0, or DG_K31_M1_WIDE=1 not set before the first MegaMoE JIT"
+    if ranks > M1_WIDE_MAX_RANKS:
+        return f"more than {M1_WIDE_MAX_RANKS} ranks"
+    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    try:
+        with open(path) as f:
+            if _M1_WIDE_MARK not in f.read():
+                return "the DeepGEMM NVFP4 MegaMoE header has no DG_K31_M1_WIDE path"
+    except OSError:
+        return "no DeepGEMM NVFP4 MegaMoE header"
+    import glob
+
+    root = os.path.dirname(_dg().__file__)
+    for so in glob.glob(os.path.join(root, "_C*.so")):
+        with open(so, "rb") as f:
+            if _M1_WIDE_MARK.encode() in f.read():
+                return None
+    return "the DeepGEMM host extension does not emit DG_K31_M1_WIDE (m1wide host patch missing)"
 
 
 def header_lazy_end() -> bool:
@@ -813,7 +893,8 @@ def _load(src, inc, ranks, experts, topk, maxt, sms):
     lazy = header_lazy_end()
     return load_inline(
         name=(
-            f"k31_mega_predispatch_pxs{'l' if lazy else ''}"
+            "k31_mega_predispatch_pxs_fold_v2"
+            f"{'l' if lazy else ''}{'w' if ranks > 32 else ''}"
             f"_r{ranks}_e{experts}_k{topk}_t{maxt}_s{sms}"
         ),
         cpp_sources=_CPP,
@@ -1082,6 +1163,18 @@ def header_supports_situ() -> bool:
 
 
 @functools.cache
+def header_supports_two_warp_px() -> bool:
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        with open(path) as f:
+            return "K31_PX_TWO_WARP" in f.read()
+    except OSError:
+        return False
+
+
+@functools.cache
 def header_supports_px() -> bool:
     """Whether the loaded DeepGEMM package has the staged-launch NVFP4 MegaMoE header."""
     path = os.path.join(
@@ -1213,6 +1306,42 @@ def px_route(
     return True
 
 
+@functools.cache
+def header_supports_ep48_fold() -> bool:
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        with open(path) as f:
+            return "K31_EP48_FOLD_V1" in f.read()
+    except OSError:
+        return False
+
+
+@functools.cache
+def header_supports_ep48_small_fold() -> bool:
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        with open(path) as f:
+            return "K31_EP48_FOLD_SMALL_V1" in f.read()
+    except OSError:
+        return False
+
+
+@functools.cache
+def header_supports_ep48_cohort() -> bool:
+    path = os.path.join(
+        _include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        with open(path) as f:
+            return "K31_EP48_COHORT_V1" in f.read()
+    except OSError:
+        return False
+
+
 def px_route_part(
     symm_buffer,
     topk_ids,
@@ -1228,6 +1357,7 @@ def px_route_part(
     l1_global_scale,
     l1_alpha_out,
     eplb_args=None,
+    fold_flags=0,
 ) -> bool:
     """K31_PX=2: the routing CTA of a staged launch (call right after the router top-k); px_stage_part(xk) must
     follow for the same launch. Returns False (nothing launched) when the inputs do not have the layout the kernel
@@ -1318,11 +1448,12 @@ def px_route_part(
         a2_scales,
         l1_global_scale,
         l1_alpha_out,
+        fold_flags,
     )
     return True
 
 
-def px_stage_part(symm_buffer, xk, static_x_scale) -> None:
+def px_stage_part(symm_buffer, xk, static_x_scale, *, fold_flags=0) -> None:
     """K31_PX=2: the staging CTAs of the staged launch whose routing px_route_part launched (call after the latent
     down projection that writes `xk`, [8 * num_tokens, hidden / 8] BF16, on its stream)."""
     dg = _dg()
@@ -1340,4 +1471,5 @@ def px_stage_part(symm_buffer, xk, static_x_scale) -> None:
         float(static_x_scale),
         list(symm_buffer.handle.buffer_ptrs),
         symm_buffer.group.rank(),
+        fold_flags,
     )

@@ -24,6 +24,7 @@ differs. `VLLM_KIMI_K3_DEP_SPLITK_GEMMS=0` leaves every table unused.
 """
 
 import contextlib
+import os
 from functools import cache
 
 import torch
@@ -192,6 +193,17 @@ def compile_bf(tactic, output_dtype, arch):
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
 
+# Opt-in (MOE-FRONT2 f74524cfa2), at split > 1 and token tiles wider than
+# K31_K7_ALIAS_MIN (default 128, i.e. rows 129-256: the DEP B22-32 front):
+#   K31_K7_ALIAS=1   the split-K reduce mailbox aliases the A / B stages (deeper
+#                    pipeline: 3 -> 5 stages at 192 rows split 4);
+#   K31_K7_DYNEPI=1  the split-K epilogue's subtile loop at run time (one code copy).
+# Both bitwise vs off (same K slices, partials and reduction order).
+_K7_ALIAS = os.environ.get("K31_K7_ALIAS", "0") == "1"
+_K7_DYNEPI = os.environ.get("K31_K7_DYNEPI", "0") == "1"
+_K7_ALIAS_MIN = int(os.environ.get("K31_K7_ALIAS_MIN", "128") or 128)
+
+
 def bf_tactic(m, split):
     """The K7 tactic of `m` rows (128-row weight tiles, K tile 64): one token tile
     covers every row."""
@@ -199,7 +211,10 @@ def bf_tactic(m, split):
 
     # tcgen05 kind::f16 at M 128: N % 16; subtiles of 32 columns above 32 rows
     mma_n = min(-(-m // 16) * 16 if m <= 32 else -(-m // 32) * 32, 256)
-    return K7Tactic(128, mma_n, split, k7_stages(128, mma_n, split, 64), 64)
+    wide = split > 1 and mma_n > _K7_ALIAS_MIN
+    alias, dyn = _K7_ALIAS and wide, _K7_DYNEPI and wide
+    stages = k7_stages(128, mma_n, split, 64, alias=alias)
+    return K7Tactic(128, mma_n, split, stages, 64, alias=alias, dyn_epi=dyn)
 
 
 # BF16 engine per (N, K) weight shape: [(max rows, engine, split), ...]; the first
@@ -214,12 +229,15 @@ def bf_tactic(m, split):
 # The router's widest timed bin (120 rows: K7 split 8 8.1 us vs cuBLAS 13.3) also
 # serves DepMoeMx's 121-192-row front.
 BF_TABLE: dict = {
+    # TP1 KDA input on GB300. Beyond 160 rows the old 160-column tile
+    # visits the 675 MiB weight twice. One 192-column K7 tile covers the
+    # tail without splitting K. At 193 rows the caller goes back to cuBLAS.
+    (49376, 7168): [(160, "stock", 0), (192, "k7", 1)],
     (896, 7168): [(24, "stock", 0), (48, "k7", 4), (78, "k7", 6), (192, "k7", 8)],
     (3584, 7168): [(6, "stock", 0), (12, "k7", 4), (24, "stock", 0), (192, "k7", 4),
                    (318, "stock", 0)],
     (4096, 1536): [(6, "stock", 0), (24, "k7", 3), (48, "k7", 2), (384, "cublas", 0)],
-    (7168, 12288): [(78, "k7", 2), (120, "stock", 0), (192, "k7", 2),
-                    (318, "stock", 0)],
+    (7168, 12288): [(192, "k7", 2), (318, "stock", 0)],
     (14560, 7168): [(192, "k7", 1), (318, "stock", 0)],
     (18432, 1536): [(78, "k7", 1), (120, "stock", 0), (318, "cublas", 0)],
 }  # fmt: skip

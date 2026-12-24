@@ -438,6 +438,20 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # Host lower bound on every row's cu_seqlen_ke - cu_seqlen_ks
+    # (0 = unknown): the fused_mqa_topk split guard keeps the kernel's tail split
+    # only when no split part can be empty (TOPK-RACE, fused_mqa_topk.py).
+    min_seqlen_k: int = 0
+    # IDX-RS (PF-IDX2) host view of the chunk's requests: batch
+    # indices [req_start, req_stop), their compressed key counts and batch token
+    # starts.
+    req_stop: int = -1
+    seq_lens_cpu: list[int] | None = None
+    q_starts_cpu: list[int] | None = None
+    # PF-IDX (VLLM_K31_IDX_SCHED): DeepGEMM schedules of the chunk's
+    # dense logits sub-calls, built at the first DSA layer of the step and shared
+    # by the others (sparse_attn_indexer._k31_idx_schedule).
+    k31_idx_sched: dict | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -922,7 +936,38 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # size while still fitting within the flashmla_sparse workspace.
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
-    return max_model_len * (576 * 2 // 132) * factor
+    size = max_model_len * (576 * 2 // 132) * factor
+    # (opt-in VLLM_K31_IDX_PREFILL_BUF=<tokens>): cap the indexer's
+    # prefill K-gather buffer on pools without context parallelism (PD decode
+    # pools: their steps are decode / verify rows on the paged K cache; the gather
+    # runs only on rare stock prefill-like steps). At 1M max_model_len the default
+    # is 16M tokens x 132 B = 2.06 GiB of workspace reserved per GPU before the KV
+    # cache is sized. The cap never goes below max_model_len, so one full-length
+    # request still fits one chunk; larger steps are split by the chunk planner
+    # (whole requests per chunk: the per-row logits / top-k are unchanged).
+    cap = _k31_idx_prefill_buf_cap(vllm_config, max_model_len)
+    return min(size, cap) if cap else size
+
+
+def _k31_idx_prefill_buf_cap(vllm_config: VllmConfig, max_model_len: int) -> int:
+    """VLLM_K31_IDX_PREFILL_BUF's cap in tokens (0: unset or DCP / PCP > 1)."""
+    raw = os.environ.get("VLLM_K31_IDX_PREFILL_BUF", "")
+    if not raw:
+        return 0
+    pc = vllm_config.parallel_config
+    if (getattr(pc, "decode_context_parallel_size", 1) or 1) > 1 or (
+        getattr(pc, "prefill_context_parallel_size", 1) or 1
+    ) > 1:
+        logger.warning_once("VLLM_K31_IDX_PREFILL_BUF ignored: needs DCP = PCP = 1")
+        return 0
+    cap = max(int(raw), max_model_len)
+    logger.info_once(
+        "VLLM_K31_IDX_PREFILL_BUF: indexer prefill K buffer capped at %d tokens "
+        "(%.2f GiB)",
+        cap,
+        cap * 132 / 2**30,
+    )
+    return cap
 
 
 def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
@@ -1084,13 +1129,25 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # fused_mqa_topk on budget-planned chunks.
         model_config = self.vllm_config.model_config
         cfg = model_config.hf_text_config if model_config is not None else None
+        # IDX-PF (f997339f4c): Kimi K3 nests the indexer shape in
+        # text_config.dsa_config (and names the head count index_num_heads);
+        # without it the planner budgeted every fused chunk as dense.
+        dsa_cfg = getattr(cfg, "dsa_config", None) if cfg is not None else None
+        icfg = dsa_cfg if dsa_cfg is not None else cfg
+
+        def _icfg(*names, default=0):
+            for n in names:
+                v = icfg.get(n) if isinstance(icfg, dict) else getattr(icfg, n, None)
+                if v is not None:
+                    return v
+            return default
+
         self.fused_mqa_topk_eligible = cfg is not None and use_fused_mqa_topk(
             query_shape=(
-                getattr(cfg, "index_n_heads", 0),
-                getattr(cfg, "index_head_dim", 0),
+                _icfg("index_n_heads", "index_num_heads"),
+                _icfg("index_head_dim"),
             ),
-            topk=getattr(cfg, "index_topk", 0)
-            // (getattr(cfg, "index_kpool", None) or 1),
+            topk=_icfg("index_topk") // (_icfg("index_kpool", default=None) or 1),
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
@@ -1764,6 +1821,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                     pcp_plan=pcp_plan,
                     positions=positions,
+                    # seq_lens_cpu_upper_bound exceeds the true
+                    # length by at most the rejected drafts of an async-spec step.
+                    seq_lens_slack=(
+                        self.num_speculative_tokens + 1
+                        if self.num_speculative_tokens
+                        else 0
+                    ),
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -2079,6 +2143,7 @@ def build_prefill_chunk_metadata(
     cp_kv_cache_interleave_size: int = 1,
     pcp_plan: PCPGlobalChunkPlan | None = None,
     positions: torch.Tensor | None = None,
+    seq_lens_slack: int = 0,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
     if pcp_plan is not None:
         total_seq_lens = pcp_plan.total
@@ -2197,7 +2262,29 @@ def build_prefill_chunk_metadata(
     else:
         token_end = query_start_loc_cpu[end_idx].item()
 
+    # TOPK-RACE: lower bound on every row's visible keys. A row of
+    # request j sees (uncompressed_j - query_len_j + 1 + i) // compress_ratio keys
+    # (i >= 0), and uncompressed_j >= (compressed_j - 1) * ratio + 1. The CPU
+    # lengths are upper bounds under async spec decode (by up to seq_lens_slack
+    # tokens per request), which the bound subtracts. ShardQ positions, PCP and
+    # DCP rows are not bounded here (0 = unknown). A query slice keeps only later
+    # rows of a request, so the bound stays a lower bound.
+    min_seqlen_k = 0
+    if positions is None and pcp_plan is None and dcp_world_size == 1:
+        q_lens = (
+            query_start_loc_cpu[start_idx + 1 : end_idx + 1]
+            - query_start_loc_cpu[start_idx:end_idx]
+        ).to(torch.int64)
+        c_lens = compressed_seq_lens_cpu[start_idx:end_idx].to(torch.int64)
+        live = q_lens > 0
+        if bool(live.any()):
+            first = (
+                (c_lens - 1) * compress_ratio + 2 - q_lens - seq_lens_slack
+            ) // compress_ratio
+            min_seqlen_k = max(0, int(first[live].min()))
+
     return DeepseekV32IndexerPrefillChunkMetadata(
+        min_seqlen_k=min_seqlen_k,
         pcp_deinterleave_idx=pcp_deinterleave_idx,
         cu_seqlen_ks=cu_seq_len_ks,
         cu_seqlen_ke=cu_seq_len_ke,
@@ -2214,6 +2301,9 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        req_stop=end_idx,
+        seq_lens_cpu=compressed_seq_lens_cpu[start_idx:end_idx].tolist(),
+        q_starts_cpu=query_start_loc_cpu[start_idx : end_idx + 1].tolist(),
     )
 
 

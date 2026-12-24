@@ -53,6 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     connector as store_connector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+    gpu_segment,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     rdma_utils,
     worker,
 )
@@ -8166,3 +8169,131 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         if base.token_dbs[g].store_layout.key_for(0, h)
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
+
+
+def test_tail_collector_does_not_retry_not_found_and_counts_codes(
+    _idle_tail_collector, monkeypatch
+):
+    # STORE-EVICT s5: -704 (NOT_FOUND) is final; -706 (HAS_LEASE) retries and
+    # is counted as exhausted once MAX_ATTEMPTS refusals are made.
+    monkeypatch.delenv("VLLM_K31_STORE_RM_STATS", raising=False)
+    codes = {"k1": 0, "k2": -704, "k3": -706}
+    store = MagicMock(spec=["batch_remove"])
+    store.batch_remove.side_effect = lambda keys: [codes[k] for k in keys]
+    collector = mooncake_store_worker._ConsumedTailCollector(
+        mooncake_store_worker.MooncakeStoreService(store),
+        lambda *a, **kw: None,
+        delay_s=0.0,
+    )
+    logged = []
+    monkeypatch.setattr(
+        mooncake_store_worker.logger,
+        "info",
+        lambda msg, *args: logged.append(msg % args),
+    )
+    t0 = time.monotonic()
+    collector.add(["k1", "k2", "k3"])
+    collector.remove_due(t0 + 1.0)
+    for attempt in range(1, collector.MAX_ATTEMPTS + 1):
+        collector.remove_due(t0 + 1.0 + attempt * (collector.RETRY_INTERVAL_S + 1))
+
+    assert [c.args[0] for c in store.batch_remove.call_args_list] == [
+        ["k1", "k2", "k3"],
+        ["k3"],
+        ["k3"],
+        ["k3"],
+    ]
+    assert collector._codes_first == {0: 1, -704: 1, -706: 1}
+    assert collector._codes_retry == {-706: 3}
+    assert collector._exhausted == {-706: 1}
+    assert collector._not_retried == 1
+    # 1 + 3 x 31 s > 60 s: one cumulative line was logged
+    assert len(logged) == 1 and "tail_remove result codes" in logged[0]
+
+
+def test_tail_collector_rm_stats_off_is_stock(_idle_tail_collector, monkeypatch):
+    monkeypatch.setenv("VLLM_K31_STORE_RM_STATS", "0")
+    store = MagicMock(spec=["batch_remove"])
+    store.batch_remove.side_effect = lambda keys: [-704] * len(keys)
+    collector = mooncake_store_worker._ConsumedTailCollector(
+        mooncake_store_worker.MooncakeStoreService(store),
+        lambda *a, **kw: None,
+        delay_s=0.0,
+    )
+    t0 = time.monotonic()
+    collector.add(["k1"])
+    collector.remove_due(t0 + 1.0)
+    for attempt in range(1, collector.MAX_ATTEMPTS + 1):
+        collector.remove_due(t0 + 1.0 + attempt * (collector.RETRY_INTERVAL_S + 1))
+    assert len(store.batch_remove.call_args_list) == collector.MAX_ATTEMPTS
+    assert not collector._codes_first
+
+
+class _PathMountStore:
+    def mount_segment(self, path, size, offset=0, protocol="tcp", location=""):
+        """Mounts a file: (path: str, size: int) -> dict."""
+        raise AssertionError("a path mount must not be used for GPU memory")
+
+
+class _BufferMountStore:
+    def __init__(self):
+        self.mounted = []
+
+    def mount_segment(self, *, buffer_ptr, size, protocol, location):
+        """Mounts a buffer: (buffer_ptr: int, size: int) -> dict."""
+        self.mounted.append((buffer_ptr, size, protocol, location))
+        return {"ret": 0, "segment_ids": ["seg0"]}
+
+    def unmount_segment(self, segment_ids):
+        assert segment_ids == ["seg0"]
+        self.mounted.clear()
+        return 0
+
+
+class _ForkMountStore(_BufferMountStore):
+    def mount_segment(self, path, size):
+        """Mounts a file: (path: str, size: int) -> dict."""
+        raise AssertionError("a path mount must not be used for GPU memory")
+
+    def mount_buffer_segment(self, ptr, size, protocol, location):
+        return _BufferMountStore.mount_segment(
+            self, buffer_ptr=ptr, size=size, protocol=protocol, location=location
+        )
+
+
+@pytest.mark.parametrize("store_cls", [_BufferMountStore, _ForkMountStore])
+def test_gpu_segment_mounts_an_aligned_window_and_keeps_the_guard(
+    monkeypatch, store_cls
+):
+    """An "auto" segment takes the free memory beyond the guard and 1 GiB, at a
+    2 MiB-aligned address inside a buffer that lives until the unmount."""
+    monkeypatch.setenv("K31P_GPUSEG_GIB", "auto")
+    monkeypatch.setenv("K31P_GPUSEG_GUARD_GIB", "2")
+    align = 2 << 20
+    size = 4 * align
+    free = size + 3 * gpu_segment.GiB + 123
+    empty = torch.empty
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (free, 2 * free))
+    monkeypatch.setattr(torch, "empty", lambda n, dtype, device: empty(n, dtype=dtype))
+    store = store_cls()
+    segment = gpu_segment.GpuSegment()
+    segment.mount(store, "rdma")
+
+    ((ptr, mounted_size, protocol, location),) = store.mounted
+    assert (mounted_size, protocol, location) == (size, "rdma", "*")
+    assert ptr % align == 0
+    base = segment.buffer.data_ptr()
+    assert base <= ptr and ptr + size <= base + segment.buffer.numel()
+
+    segment.unmount(store)
+    assert store.mounted == [] and segment.buffer is None
+
+
+def test_gpu_segment_needs_a_buffer_mount(monkeypatch):
+    """A Mooncake that only mounts file paths gets no segment."""
+    monkeypatch.setenv("K31P_GPUSEG_GIB", "auto")
+    segment = gpu_segment.GpuSegment()
+    segment.mount(_PathMountStore(), "rdma")
+    assert segment.buffer is None

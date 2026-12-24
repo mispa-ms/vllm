@@ -164,6 +164,88 @@ def tp_groups_are_ep_blocks(symm_group, tp: int) -> bool:
     return pos[0] % tp == 0 and pos == list(range(pos[0], pos[0] + tp))
 
 
+def inline_norm_level(layers, device) -> int:
+    """Return 0 for fallback, 1 for shared B10, or 2 for B10 plus register B11."""
+    import math
+    from pathlib import Path
+
+    from vllm.utils.deep_gemm import _import_deep_gemm
+
+    if len(layers) != 92 or os.getenv("DG_K31_M1_WIDE") != "1":
+        return 0
+    # K9 chooses a different JIT header without the inline implementation.
+    if any(
+        os.getenv(key, "0") != "0"
+        for key in (
+            "DG_K9B_PACKED",
+            "DG_K9D_QWG",
+            "DG_K9_EPI_THREADS",
+            "DG_K31_K9_HEADER",
+        )
+    ):
+        return 0
+    if torch.cuda.get_device_properties(device).multi_processor_count != 152:
+        return 0
+    dg = _import_deep_gemm()
+    if dg is None:
+        return 0
+    # A header-only overlay may be older than the installed wrapper.
+    header = (
+        Path(dg.__file__).parent / "include" / "deep_gemm" / "impls"
+        / "sm100_nvfp4_mega_moe.cuh"
+    )
+    try:
+        text = header.read_text()
+        if "DG_K31_FOLD_NORM_SUPPORTED" not in text:
+            return 0
+    except OSError:
+        return 0
+    register = "DG_K31_FOLD_REG_SUPPORTED" in text
+    for layer in layers:
+        ex, fold = layer.moe.experts, layer.fold
+        kernel = getattr(dg, ex.weight_format.kernel, None)
+        if not (
+            ex.weight_format.name == "nvfp4"
+            and getattr(kernel, "k31_fold_norm", False)
+            and (ex.num_local_experts, ex.hidden_size, ex.intermediate_size)
+            == (19, 3584, 3072)
+            and ex.fast_math
+            and ex.ckpt_scales
+            and not ex.has_fused_shared_experts
+            and fold is not None
+            and fold.tags is not None
+            and fold.hidden == 3584
+            and fold.gamma.shape == (448,)
+            and fold.gamma.dtype in (torch.bfloat16, torch.float32)
+            and math.isfinite(fold.eps)
+            and fold.eps > 0
+        ):
+            return 0
+        register = register and getattr(kernel, "k31_fold_reg", ()) == (88,)
+        alpha = ex._l2_alpha
+        if not (
+            alpha.shape == (19,)
+            and alpha.dtype == torch.float32
+            and alpha.is_cuda
+            and alpha.is_contiguous()
+            and alpha.device == fold.gamma.device
+        ):
+            return 0
+    return 2 if register else 1
+
+
+@torch.no_grad()
+def pack_norm(experts, fold) -> tuple[torch.Tensor, int, float]:
+    """Share the first 19 scales with staging, which refreshes them each step."""
+    alpha = experts._l2_alpha
+    buf = alpha.new_empty(468)
+    buf[:19].copy_(alpha)
+    buf[19] = fold.eps
+    buf[20:].copy_(fold.gamma)
+    experts._l2_alpha = buf[:19]
+    return buf, fold.gamma.data_ptr(), fold.eps
+
+
 def fold_forward(
     experts,
     xk: torch.Tensor,
@@ -171,6 +253,13 @@ def fold_forward(
     topk_ids=None,
     tp: int = FOLD_TP,
     want_sumsq: bool = False,
+    *,
+    compressed: bool = False,
+    prefetch: bool = False,
+    peer_scales: bool = False,
+    small_fold: bool = False,
+    cohort: bool = False,
+    fold_payload: torch.Tensor | None = None,
 ):
     """Fold forward of a DeepGemmMegaMoEExperts layer (pre-dispatch M1, checkpoint scales).
 
@@ -236,6 +325,56 @@ def fold_forward(
         l2_activation_scale=1.0,
         use_x_scales=False,
     )
+    if (
+        cohort
+        and staged
+        and pre_event is not None
+        and want_sumsq == "tags"
+        and rows == 128
+        and compressed
+        and not (small_fold or prefetch or peer_scales)
+        and fold_payload is None
+        and symm_buffer.num_experts == 912
+        and symm_buffer.num_max_tokens_per_rank == 1920
+        and symm_buffer.group.size() == 48
+    ):
+        from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+        if k31_predispatch.header_supports_ep48_cohort():
+            kwargs["l2_activation_scale"] = 37634.5
+    elif small_fold:
+        # Select by the logical graph decision. Several k5 and k7 batches
+        # share a padded chunk size. Static scales come from the expert buffer.
+        assert staged and pre_event is not None and rows <= 5 * FOLD_TP
+        assert not (prefetch or peer_scales or fold_payload is not None)
+        kwargs["l2_activation_scale"] = 37629.5
+    elif (
+        (prefetch or peer_scales)
+        and compressed
+        and staged
+        and pre_event is not None
+        and not experts.has_fused_shared_experts
+    ):
+        # With static per-expert scales this scalar is unused by the math.
+        # Select independent DeepGEMM JIT keys for scale expansion and FC1 prefetch.
+        if peer_scales:
+            kwargs["l2_activation_scale"] = 37633.5 if prefetch else 37631.5
+        elif rows in (56, 64):
+            # Two experts and no empty-slot wait before first use of FC2.
+            kwargs["l2_activation_scale"] = 37632.5
+        else:
+            kwargs["l2_activation_scale"] = 37630.5
+    if fold_payload is not None:
+        assert staged and pre_event is not None and want_sumsq == "tags"
+        assert compressed and prefetch
+        if peer_scales:
+            assert rows == 80 and kwargs["l2_activation_scale"] == 37633.5
+        else:
+            assert rows == 88
+            assert kwargs["l2_activation_scale"] == 37630.5
+        assert fold_payload.shape == (468,) and fold_payload.is_contiguous()
+        assert fold_payload.data_ptr() == experts._l2_alpha.data_ptr()
+        kwargs["l2_alpha"] = fold_payload
     # The kernel's own-token count is the chunk (BLOCK_M and dispatch shapes as the stock launch); its fold combine
     # writes 8 * chunk rows of hidden/8 columns into the same bytes as a [chunk, hidden] output
     y = torch.empty(
@@ -245,8 +384,8 @@ def fold_forward(
         torch.cuda.current_stream().wait_event(pre_event)
     getattr(deep_gemm, experts.weight_format.kernel)(
         y,
-        experts.l1_weights,
-        experts.l2_weights,
+        experts._k31_fold_weights("w13", compressed),
+        experts._k31_fold_weights("w2", compressed),
         symm_buffer,
         fast_math=experts.fast_math,
         **kwargs,

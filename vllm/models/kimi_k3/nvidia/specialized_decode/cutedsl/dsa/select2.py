@@ -30,14 +30,29 @@ by their low 16 bits (listed in `hist` up to LIST_BIG of them, else two passes o
 the staged keys). Rows whose hot vectors still overflow the stage (maxima tied at
 the bound), or with more than LIST_CAP exact FP32 ties at the threshold, take an
 exact full-row radix (11 / 11 / 10-bit digits, then the ordered emission): slower,
-same result."""
+same result.
+
+`clusters` C > 1: rows of at least `split_from` vectors run P1 - P6 over a cluster of
+C CTAs, each on its contiguous share of the vectors (rank order = key order). The
+shares meet three times, reading each other's shared memory: the summed histogram of
+the maxima (one bound, refined if it may keep too many), the summed histogram of the
+candidates by their distance from the bound (the threshold's bin) and the lists of the
+keys in that bin, which every CTA ranks. A row whose shares do not fit (hot vectors,
+keys in the bin) starts over on CTA 0 alone, as the shorter rows run: the same
+selection."""
 
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Int32, Int64, Uint32
 
-from ..common.primitives import asm, load_words, store_shared_words, store_words
+from ..common.primitives import (
+    _vector,
+    asm,
+    load_words,
+    store_shared_words,
+    store_words,
+)
 from .indexer import (
     PAGE,
     TILE,
@@ -46,6 +61,7 @@ from .indexer import (
     low_digit,
     order32,
     request_tiles,
+    shared_add,
     table_entry,
     warp_inclusive,
 )
@@ -64,6 +80,7 @@ NCMAX = 16384  # 8-maxima chunks a long row may have: 1M keys
 LBITS = 13
 LBINS = 1 << LBITS
 LSHIFT = 16 - LBITS
+SPLIT_FROM = 4096
 RSTREAM = 8  # long rows' 16 B chunks of maxima in flight a thread
 FB_UNROLL = 8  # the exact fallback's 16 B loads in flight a thread
 
@@ -125,6 +142,40 @@ def lds_u32(address):
     return "ld.shared.u32 $0, [$1];", "=r,r,~{memory}", (Uint32(address),)
 
 
+@asm()
+def lds_peer(address, rank, count=1):
+    """`count` words at `address` of cluster CTA `rank`'s shared memory."""
+    vector, registers = _vector(count)
+    code = f"{{ .reg .b32 a; mapa.shared::cluster.u32 a, ${count}, ${count + 1}; "
+    code += f"ld.shared::cluster{vector}.b32 {registers}, [a]; }}"
+    constraints = "=r," * count + "r,r,~{memory}"
+    return code, constraints, (address, Int32(rank)), (Uint32,) * count
+
+
+@asm(Uint32, pure=True)
+def distance_bin(key, bound):
+    """The bin of a key (order32) at or above the key `bound`: 64 for each power of two
+    of the distance between their values, from 2^-20 on, the last one open."""
+    code = "{ .reg .b32 m; .reg .f32 x, y; "
+    for source, value in (1, "x"), (2, "y"):
+        code += f"shr.s32 m, ${source}, 31; not.b32 m, m; or.b32 m, m, 0x80000000; "
+        code += f"xor.b32 m, ${source}, m; mov.b32 {value}, m; "
+    code += "sub.rn.f32 x, x, y; mov.b32 m, x; shr.u32 m, m, 17; "
+    code += f"sub.s32 m, m, 6848; max.s32 m, m, 0; min.s32 $0, m, {OPEN}; }}"
+    return code, "=r,r,r", (Uint32(key), Uint32(bound))
+
+
+def cluster_sums(address, count, clusters):
+    """The cluster's sums of the `count` words at `address`."""
+    width = min(count, 4)
+    sums = [Uint32(0)] * count
+    for r in range(clusters):
+        for g in range(0, count, width):
+            for i, word in enumerate(lds_peer(address + g, r, count=width)):
+                sums[g + i] = sums[g + i] + word
+    return sums
+
+
 def lds4(address):
     return load_words(address, count=4, shared=True, mutable=True)
 
@@ -150,13 +201,31 @@ def lowest_bit_index(m):
     return code, "=r,r", (Uint32(m),)
 
 
+def split_clusters(rows, sms):
+    """CTAs per row under VLLM_K31_DSA_SPLIT_SELECT: every row's cluster has to run at
+    once. More than two a row use up to 4 / 5 of `sms` only (tunable)."""
+    wide = min(4, sms * 4 // 5 // rows)
+    return wide if wide > 2 else 1 + (2 * rows <= sms)
+
+
 class IndexerSelect2:
     """The select of `rows` rows (`q` per request) of the TP / DEP fused indexer over
     FP32 logits (see the module doc). `logical`: also write the selected key indices
     into `ids` (tests); `release`: launch the next kernel early (PDL); `page`: the MLA
-    cache's tokens per block."""
+    cache's tokens per block; `clusters`: CTAs a row of at least `split_from` 8-key
+    vectors (module doc)."""
 
-    def __init__(self, rows, q, topk, logical=False, release=True, page=PAGE):
+    def __init__(
+        self,
+        rows,
+        q,
+        topk,
+        logical=False,
+        release=True,
+        page=PAGE,
+        clusters=1,
+        split_from=SPLIT_FROM,
+    ):
         assert topk % 32 == 0 and topk <= 4096 and rows % q == 0, (rows, q, topk)
         self.rows, self.q, self.topk, self.logical = rows, q, topk, logical
         self.release, self.page = release, page
@@ -174,6 +243,10 @@ class IndexerSelect2:
             NCMAX // 2, self.hot_cap * 4 + self.hot_cap // 4
         )
         self.vs = self.hot_cap * 16  # maxima the stage holds (rows of <= vs vectors)
+        self.clusters, self.split_from = clusters, max(split_from, topk)
+        self.cluster = (clusters, 1, 1) if clusters > 1 else None
+        # A share's hot vectors stay below the maxima histogram, which its peers read.
+        self.share_cap = self.hot_cap - LBINS // 8
 
     @cute.jit
     def pdl(self):
@@ -201,8 +274,9 @@ class IndexerSelect2:
         table = (table_address, table_pitch, Int32(0))
         args = (logits, tops, row_ends, table, block_rows, out, valid, ids)
         self.kernel(args).launch(
-            grid=(self.rows, 1, 1),
+            grid=(self.rows * self.clusters, 1, 1),
             block=(self.t, 1, 1),
+            cluster=self.cluster,
             stream=s,
             use_pdl=True,
             min_blocks_per_mp=max(1, 1024 // self.t),  # <= 64 registers
@@ -421,15 +495,13 @@ class IndexerSelect2:
     # ------------------------------------------------------------------ kernel
     @cute.kernel
     def kernel(self, args):
-        logits, tops, row_ends, table, block_rows, out, valid, ids = args
-        Q, K, T = self.q, self.topk, self.t
-        HC = self.hot_cap
-        VS = self.vs
+        C, HC = self.clusters, self.hot_cap
         tid, _, _ = cute.arch.thread_idx()
-        row, _, _ = cute.arch.block_idx()
+        bid, _, _ = cute.arch.block_idx()
+        row, rank = bid // C, bid % C
         warp = cute.arch.make_warp_uniform(tid // 32)
         lane = tid % 32
-        request = row // Q
+        request = row // self.q
 
         smem = utils.SmemAllocator()
         hist = smem.allocate_tensor(
@@ -458,8 +530,29 @@ class IndexerSelect2:
             stage.iterator + (HC * 8 - LBINS), cute.make_layout(LBINS)
         )
         lb = sb + Uint32((HC * 8 - LBINS) * 4)
-        VSE = VS - 2 * LBINS  # rows of <= VSE vectors stage their maxima
+        mem = hist, stage, hlist, tstage, tlist, wsum, wcnt, low5, info, lhist
+        at = sb, hb, l5, hlb, tsb, lb
+        thread = tid, warp, lane
+        size = self.reset(args, mem, row, request, thread)
+        if cutlass.const_expr(C > 1):
+            alone = Int32(1)
+            if size[1] >= self.split_from:
+                alone = self.split(args, mem, at, row, request, size[0], rank, thread)
+                if (alone != Int32(0)) & (rank == 0):
+                    self.reset(args, mem, row, request, thread)
+            if (alone != Int32(0)) & (rank == 0):
+                self.solo(args, mem, at, row, request, size, thread)
+        else:
+            self.solo(args, mem, at, row, request, size, thread)
 
+    @cute.jit
+    def reset(self, args, mem, row, request, thread):
+        """The row's place in the scratch and zeroed counters; returns its keys, their
+        8-key vectors and 64-key chunks."""
+        row_ends = args[2]
+        hist, _, _, _, _, _, _, low5, info, lhist = mem
+        tid, warp, lane = thread
+        Q, K, T = self.q, self.topk, self.t
         # This row's logits: request ``request``'s row ``row % Q`` (IndexerSelect's
         # layout).
         if warp == 0:
@@ -488,6 +581,28 @@ class IndexerSelect2:
             for b in cutlass.range_constexpr(LBINS // self.t):
                 lhist[tid + b * T] = Uint32(0)
         cute.arch.sync_threads()
+        return length, V, NC
+
+    @cute.jit
+    def places(self, logits, tops, info, row):
+        """The row's logits and maxima."""
+        element = Int64(info[0]) * Int64(TILE * self.q) + (
+            Int64(row % self.q) * Int64(info[1]) * Int64(TILE)
+        )
+        address = logits.iterator.toint() + element * 4
+        return address, tops.iterator.toint() + (element >> 3) * 2
+
+    @cute.jit
+    def solo(self, args, mem, at, row, request, size, thread):
+        """The row on this CTA."""
+        logits, tops, _, table, block_rows, out, valid, ids = args
+        hist, stage, hlist, tstage, tlist, wsum, wcnt, low5, info, lhist = mem
+        sb, hb, l5, hlb, tsb, lb = at
+        length, V, NC = size
+        tid, warp, lane = thread
+        K, T = self.topk, self.t
+        HC = self.hot_cap
+        VSE = self.vs - 2 * LBINS  # rows of <= VSE vectors stage their maxima
         if length <= K:
             self.pdl()
             n = cutlass.max(length, Int32(0))
@@ -501,11 +616,7 @@ class IndexerSelect2:
             if tid == 0:
                 valid[row] = n
         else:
-            element = Int64(info[0]) * Int64(TILE * Q) + (
-                Int64(row % Q) * Int64(info[1]) * Int64(TILE)
-            )
-            address = logits.iterator.toint() + element * 4
-            tops_address = tops.iterator.toint() + (element >> 3) * 2
+            address, tops_address = self.places(logits, tops, info, row)
             self.pdl()
             low = Uint32(0)
             H = Uint32(0)
@@ -1092,6 +1203,288 @@ class IndexerSelect2:
                 )
             if tid == 0:
                 valid[row] = Int32(K)
+
+    # ------------------------------------------------------------------ split rows
+    @cute.jit
+    def cluster_cut(
+        self,
+        counts,
+        need,
+        info,
+        slot: cutlass.Constexpr[int],
+        totals,
+        tid,
+        warp,
+        lane,
+        bins: cutlass.Constexpr[int] = BINS,
+    ):
+        """`topdown` over the sum of the cluster's `counts`, alike on every CTA, and
+        info[slot + 2] = the count down to the bin. The peers read `counts` and `totals`
+        until the next cluster barrier."""
+        per: cutlass.Constexpr = bins // self.t
+        top = bins - 1 - per * tid
+        mine = Uint32(0)
+        for i in cutlass.range_constexpr(per):
+            mine += counts[top - i]
+        for i in cutlass.range_constexpr(5):
+            mine += cute.arch.shuffle_sync_bfly(mine, 1 << i)
+        if lane == 0:
+            totals[warp] = mine
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if warp == 0:
+            x = cluster_sums(totals.iterator + lane, 1, self.clusters)[0]
+            above = warp_inclusive(x, lane) - x
+            hit = Int32(0)
+            if (above < need) & (above + x >= need):
+                hit = lane
+            for i in cutlass.range_constexpr(5):  # one lane hits
+                hit += cute.arch.shuffle_sync_bfly(hit, 1 << i)
+            above = cute.arch.shuffle_sync(above, hit)
+            first = bins - per * (32 * hit + lane + 1)
+            sums = cluster_sums(counts.iterator + first, per, self.clusters)
+            x = Uint32(0)
+            for i in cutlass.range_constexpr(per):
+                x += sums[i]
+            above += warp_inclusive(x, lane) - x
+            for i in cutlass.range_constexpr(per):
+                c = sums[per - 1 - i]
+                if (above < need) & (above + c >= need):
+                    info[slot] = first + per - 1 - i
+                    info[slot + 1] = Int32(above)
+                    info[slot + 2] = Int32(above + c)
+                above += c
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def split(self, args, mem, at, row, request, length, rank, thread):
+        """The row over its cluster, on CTA `rank`; nonzero (on every CTA): a share did
+        not fit, nothing is written."""
+        logits, tops, _, table, block_rows, out, valid, ids = args
+        hist, stage, hlist, tstage, tlist, wsum, wcnt, low5, info, lhist = mem
+        sb, hb, _, hlb, tsb, lb = at
+        tid, warp, lane = thread
+        C, K, T = self.clusters, self.topk, self.t
+        address, tops_address = self.places(logits, tops, info, row)
+        self.pdl()
+        ib = Uint32(info.iterator.toint())
+        # This CTA's chunks of 8 maxima (64 keys): c0 on.
+        chunks = (length + 63) // 64
+        share = (chunks + C - 1) // C
+        c0 = cutlass.min(rank * share, chunks)
+        NC = cutlass.min(share, chunks - c0)
+        first = c0 * 8  # vector
+        V = (length + 7) // 8 - first
+        # P1, P2: the bound, from the cluster's maxima.
+        fits = Int32(share * 16 <= (self.hot_cap * 8 - LBINS) * 4)
+        if fits != Int32(0):
+            for j in cutlass.range(tid, NC, T, unroll=1):
+                cp_async16(
+                    sb + Uint32(j) * Uint32(16), tops_address + Int64(c0 + j) * 16
+                )
+            cp_async_wait()
+            cute.arch.sync_threads()
+            for j in cutlass.range(tid, NC, T, unroll=1):
+                w4 = lds4(sb + Uint32(j) * Uint32(16))
+                for e in cutlass.range_constexpr(8):
+                    red_add_if(
+                        lb + (half(w4, e) >> Uint32(LSHIFT)) * Uint32(4),
+                        Int32(e) < V - j * 8,
+                    )
+            cute.arch.sync_threads()
+            self.cluster_cut(
+                lhist, Uint32(K), info, 2, wsum, tid, warp, lane, bins=LBINS
+            )
+            low = Uint32(info[2]) << Uint32(LSHIFT)
+            if info[4] > self.share_cap:  # the bin's 16-bit codes, some columns each
+                width: cutlass.Constexpr = BINS >> LSHIFT
+                for j in cutlass.range(tid, NC, T, unroll=1):
+                    w4 = lds4(sb + Uint32(j) * Uint32(16))
+                    for e in cutlass.range_constexpr(8):
+                        d = half(w4, e) - low
+                        red_add_if(
+                            hb + (d * Uint32(width) + tid % width) * Uint32(4),
+                            (Int32(e) < V - j * 8) & (d < Uint32(1 << LSHIFT)),
+                        )
+                cute.arch.sync_threads()
+                self.cluster_cut(
+                    hist, Uint32(K - info[3]), info, 5, low5, tid, warp, lane
+                )
+                low += Uint32(info[5]) // Uint32(width)
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
+                for b in cutlass.range_constexpr(BINS // T):
+                    hist[tid + b * T] = Uint32(0)
+                cute.arch.sync_threads()
+            low32 = low << Uint32(16)
+            # P3: the share's hot vectors.
+            f0, f1, rounds = self.warp_seg(NC, warp)
+            cnt = Uint32(0)
+            for i in cutlass.range(0, rounds, 1, unroll=1):
+                j = f0 + 32 * i + lane
+                if j < f1:
+                    bits = self.hot_bits(
+                        lds4(sb + Uint32(j) * Uint32(16)), low, V - j * 8
+                    )
+                    sts_u8(tsb + Uint32(j), bits)
+                    cnt += Uint32(cute.arch.popc(bits))
+            p0, H = self.warp_offsets(cnt, wcnt, warp, lane)
+            if H > Uint32(self.share_cap):  # noqa: SIM300
+                H = Uint32(0)
+                if tid == 0:
+                    info[10] = Int32(1)
+            else:
+                self.list_hot(f0, f1, rounds, p0, tsb, hlb, lane, None)
+            cute.arch.sync_threads()
+            # P4: their logits and block-table entries.
+            h0, h1, hrounds = self.warp_seg(Int32(H), warp)
+            tbase = table[0] + Int64(request) * Int64(table[1]) * 4
+            for i in cutlass.range(0, hrounds, 1, unroll=1):
+                h = h0 + 32 * i + lane
+                if h < h1:
+                    v = first + Int32(hlist[h])
+                    src = address + Int64(v) * 32
+                    dst = sb + Uint32(h) * Uint32(32)
+                    cp_async16(dst, src)
+                    cp_async16(dst + Uint32(16), src + 16)
+                    cp_async4(
+                        tsb + Uint32(h) * Uint32(4),
+                        tbase + Int64((v * 8) // self.page) * 4,
+                    )
+            cp_async_wait()
+            cute.arch.sync_threads()
+            # P5: the candidates' histogram -> the threshold's bin over the cluster.
+            for i in cutlass.range(0, hrounds, 1, unroll=1):
+                h = h0 + 32 * i + lane
+                if h < h1:
+                    a = sb + Uint32(h) * Uint32(32)
+                    v = first + Int32(hlist[h])
+                    ks = [order32(w) for w in (*lds4(a), *lds4(a + Uint32(16)))]
+                    m = Uint32(0)
+                    for e in cutlass.range_constexpr(8):
+                        ok = (ks[e] >= low32) & (v * 8 + e < length)
+                        m = m | (Uint32(ok) << Uint32(e))
+                    store_shared_words(a, ks[:4])
+                    store_shared_words(a + Uint32(16), ks[4:])
+                    hlist[h] = Uint32(v) | (m << Uint32(24))
+                    while m != Uint32(0):
+                        e = lowest_bit_index(m)
+                        m = m & (m - Uint32(1))
+                        b = distance_bin(lds_u32(a + e * Uint32(4)), low32)
+                        red_add_if(hb + b * Uint32(4), Uint32(1))
+            cute.arch.sync_threads()
+            self.cluster_cut(hist, Uint32(K), info, 4, low5, tid, warp, lane)
+            tb = Uint32(info[4])
+            need = Uint32(K) - Uint32(info[5])
+            # Its keys -> tlist (key, entry << 3 | bit); the masks keep those above it.
+            cnt = Uint32(0)
+            for i in cutlass.range(0, hrounds, 1, unroll=1):
+                h = h0 + 32 * i + lane
+                if h < h1:
+                    x = hlist[h]
+                    m = x >> Uint32(24)
+                    a = sb + Uint32(h) * Uint32(32)
+                    above = Uint32(0)
+                    while m != Uint32(0):
+                        e = lowest_bit_index(m)
+                        m = m & (m - Uint32(1))
+                        k = lds_u32(a + e * Uint32(4))
+                        b = distance_bin(k, low32)
+                        above = above | (Uint32(b > tb) << e)
+                        if b == tb:
+                            slot = Int32(shared_fetch_add(info.iterator + 8, 1))
+                            if slot < LIST_CAP:
+                                tlist[2 * slot] = k
+                                tlist[2 * slot + 1] = Uint32(h) * Uint32(8) + e
+                    cnt += Uint32(cute.arch.popc(above))
+                    hlist[h] = (x & Uint32(0xFFFFFF)) | (above << Uint32(24))
+            for i in cutlass.range_constexpr(5):
+                cnt += cute.arch.shuffle_sync_bfly(cnt, 1 << i)
+            if lane == 0:
+                shared_add(info.iterator + 9, cnt)
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            # Every CTA ranks the bin's keys of all shares (thread i: the i-th).
+            n = Uint32(0)
+            pos = Uint32(0)  # keys selected in the shares before this one
+            nth = Uint32(0)
+            source = Int32(0)
+            fits = Int32(tb != Uint32(OPEN))
+            for r in cutlass.range_constexpr(C):
+                listed, above, full, _ = lds_peer(ib + Uint32(32), r, count=4)
+                if Uint32(tid) >= n:
+                    nth = Uint32(tid) - n
+                    source = Int32(r)
+                n += listed
+                pos += above * Uint32(Int32(r) < rank)
+                fits = fits & Int32(full == Uint32(0))
+            fits = fits & Int32(n <= Uint32(LIST_CAP))
+            if fits != Int32(0):
+                k = Uint32(0)
+                x = Uint32(0)
+                mine = Uint32(tid) < n
+                if mine:
+                    k, x = lds_peer(tlist.iterator + 2 * Int32(nth), source, count=2)
+                    x = x | (Uint32(source) << Uint32(16))
+                    store_shared_words(hb + Uint32(tid) * Uint32(8), (k, x))
+                cute.arch.sync_threads()
+                before = Uint32(0)
+                if mine:
+                    place = Uint32(0)
+                    for j in cutlass.range(0, Int32(n), 1, unroll=1):
+                        kj, xj = load_words(
+                            hb + Uint32(j) * Uint32(8),
+                            count=2,
+                            shared=True,
+                            mutable=True,
+                        )
+                        place += Uint32((kj > k) | ((kj == k) & (xj < x)))
+                    if place < need:
+                        before = Uint32(source < rank)
+                        entry = (x & Uint32(0xFFFF)) >> Uint32(3)
+                        red_or_if(
+                            hlb + entry * Uint32(4),
+                            Uint32(1) << (Uint32(24) + (x & Uint32(7))),
+                            Uint32(source == rank),
+                        )
+                for i in cutlass.range_constexpr(5):
+                    before += cute.arch.shuffle_sync_bfly(before, 1 << i)
+                if lane == 0:
+                    shared_add(info.iterator + 11, before)
+                cute.arch.sync_threads()
+                pos += Uint32(info[11])
+            cute.arch.cluster_arrive()  # done with the peers' shared memory
+            if fits != Int32(0):
+                # P6: the share's selected keys in key order.
+                cnt = Uint32(0)
+                for i in cutlass.range(0, hrounds, 1, unroll=1):
+                    h = h0 + 32 * i + lane
+                    if h < h1:
+                        cnt += Uint32(cute.arch.popc(hlist[h] >> Uint32(24)))
+                p0, _ = self.warp_offsets(cnt, wcnt, warp, lane)
+                e0 = h0 + lane * hrounds
+                cnt = Uint32(0)
+                for i in cutlass.range(0, hrounds, 1, unroll=1):
+                    if e0 + i < h1:
+                        cnt += Uint32(cute.arch.popc(hlist[e0 + i] >> Uint32(24)))
+                pos += p0 + warp_inclusive(cnt, lane) - cnt
+                for i in cutlass.range(0, hrounds, 1, unroll=1):
+                    h = e0 + i
+                    if h < h1:
+                        m = hlist[h] >> Uint32(24)
+                        key = Int32(hlist[h] & Uint32(0xFFFFFF)) * 8
+                        base = tstage[h] * block_rows + key % self.page
+                        while m != Uint32(0):
+                            e = lowest_bit_index(m)
+                            m = m & (m - Uint32(1))
+                            out[row, Int32(pos)] = base + Int32(e)
+                            if cutlass.const_expr(self.logical):
+                                ids[row, Int32(pos)] = key + Int32(e)
+                            pos += Uint32(1)
+                if (tid == 0) & (rank == 0):
+                    valid[row] = Int32(K)
+            cute.arch.cluster_wait()
+        return Int32(fits == Int32(0))
 
     # ------------------------------------------------------------------ exact fallback
     @cute.jit

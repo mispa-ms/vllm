@@ -19,6 +19,8 @@ summation order of a GEMM):
 The draft attention stays the stock sliding-window backend.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -33,7 +35,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 
 from .linears import DraftGemm
-from .model import EMBED_ROWS, _gathered_linear, _prepared_embedding
+from .model import EMBED_ROWS, _gathered_linear, _prepared_embedding, replicated_embed
 
 DRAFT_ARCH = "Qwen3DSparkModel"
 
@@ -57,6 +59,8 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
             layer.self_attn.o_proj.reduce_results = False
             layer.mlp.down_proj.reduce_results = False
         self._context_kv_gemm: DraftGemm | None = None
+        self._draft_mc = None
+        self._draft_mc15 = None
         self._comm = None
         self._tp = None
         self._embed: list = []  # the target embedding, aliased after the load
@@ -201,10 +205,16 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
                 dtype=embed.weight.dtype,
                 device=input_ids.device,
             )
-            embed.kernels[input_ids.dtype](
-                input_ids, embed.weight, partial, embed.start, embed.vocab
-            )
-            out = comm.ar_norm(partial, None, first_norm, 0)
+            from .owner_emb import owner_embed
+
+            out = owner_embed(comm, embed, input_ids, first_norm)  # K31_DRF_OWNER_EMB
+            if out is None:
+                out = replicated_embed(comm, embed, input_ids, first_norm)
+            if out is None:
+                embed.kernels[input_ids.dtype](
+                    input_ids, embed.weight, partial, embed.start, embed.vocab
+                )
+                out = comm.ar_norm(partial, None, first_norm, 0)
             assert out is not None, (tuple(partial.shape), partial.dtype)
             hidden, residual = out
         else:
@@ -212,17 +222,72 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
                 input_embeds = self.embed_input_ids(input_ids)
             residual = input_embeds
             hidden = first_norm(input_embeds)
+        # DRAFT32 knobs (read per forward, i.e. per capture): K31_DRF_AR2=1 the
+        # layer sites on the two-shot ArNorm2; K31_DRF_LAYER_AR_ROWS=N the one-shot
+        # ArNorm up to N rows. Default: flashinfer fused all-reduce + RMSNorm.
+        # Both read through K31_AB (hybrid_drafter: same-boot arms; note
+        # "drf_arrows"). These sites are the drafter's own: the ArNorm path never
+        # calls the standalone FlashInfer all-reduce, so HDO-AR1's one-shot row cap
+        # (K31_FI_AR_ONESHOT_ROWS) cannot apply to a site this switch takes.
+        from vllm.v1.worker.gpu import k31_ab
+
+        two_shot = comm is not None and k31_ab.env("K31_DRF_AR2", "0") == "1"
+        ar_rows = int(k31_ab.env("K31_DRF_LAYER_AR_ROWS", "0") or 0)
+        if (
+            comm is not None
+            and k31_ab.ENABLED
+            and not torch.cuda.is_current_stream_capturing()
+            and any(int(v or 0) > 0 for v in k31_ab.values("K31_DRF_LAYER_AR_ROWS", "0"))
+        ):
+            # Compile the residual ArNorm eagerly (warmup) so no variant capture
+            # compiles it.
+            from .comm import compile_ar_norm
+
+            compile_ar_norm(comm.tp, True, ROWS_CAP, comm.device)
+        if (
+            self._draft_mc is not None
+            and rows == 10
+            and not two_shot
+            and rows > ar_rows
+        ):
+            from .draft_mc import active
+
+            if active(self, hidden, residual):
+                k31_ab.note("draft_mc10")
+                return self._draft_mc.run(self, positions, hidden, residual)
+        if (
+            self._draft_mc15 is not None
+            and rows == 15
+            and not two_shot
+            and rows > ar_rows
+        ):
+            from .draft_mc import active
+
+            if active(self, hidden, residual, self._draft_mc15):
+                k31_ab.note("draft_mc15")
+                return self._draft_mc15.run(self, positions, hidden, residual)
+        site = [1]  # the embedding's ArNorm takes parity 0
+
+        def reduce(x, res, norm):
+            out = None
+            if two_shot:
+                out = comm.ar_norm2(x, res, norm, site[0] % 2)
+            elif comm is not None and rows <= ar_rows:
+                out = comm.ar_norm(x, res, norm, site[0] % 2)
+                if out is not None:
+                    k31_ab.note("drf_arrows")
+            site[0] += 1
+            if out is not None:
+                return out
+            return fused_allreduce_rms_norm(x, res, norm)
+
         for index, layer in enumerate(self.layers):
             if index > 0:
-                hidden, residual = fused_allreduce_rms_norm(
-                    hidden, residual, layer.input_layernorm
-                )
+                hidden, residual = reduce(hidden, residual, layer.input_layernorm)
             hidden = layer.self_attn(positions=positions, hidden_states=hidden)
-            hidden, residual = fused_allreduce_rms_norm(
-                hidden, residual, layer.post_attention_layernorm
-            )
+            hidden, residual = reduce(hidden, residual, layer.post_attention_layernorm)
             hidden = layer.mlp(hidden)
-        hidden, _ = fused_allreduce_rms_norm(hidden, residual, self.norm)
+        hidden, _ = reduce(hidden, residual, self.norm)
         return hidden
 
 
@@ -286,6 +351,69 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
         return draft_logits(self, hidden_states)
 
+    def prepare_markov_cache(self, spec, target_model) -> None:
+        """Standalone k5 uses the same dense multicast cache as hybrid."""
+        pc = getattr(
+            spec.vllm_config.speculative_config, "target_parallel_config", None
+        )
+        if (
+            spec.num_speculative_steps != 5
+            or pc is None
+            or pc.data_parallel_size != 1
+            or pc.enable_expert_parallel
+            or pc.tensor_parallel_size != 8
+            or pc.decode_context_parallel_size != 8
+            or pc.pipeline_parallel_size != 1
+        ):
+            return Qwen3DSparkForCausalLM.prepare_markov_cache(self, spec, target_model)
+
+        from vllm import envs
+        from vllm.logger import init_logger
+
+        from .markov import _small_dcp8, why_not
+        from .publication import Publisher
+
+        spec._standalone_markov_writer = None
+        comm = getattr(self, "_drafter_comm", None)
+        cache = spec.draft_logits
+        if (
+            not envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+            or os.environ.get("VLLM_K3_SHARDED_MARKOV", "1") == "0"
+            or spec.max_num_reqs < 5
+            or spec.use_fp64_gumbel
+            or spec._sharded_sequential_comm is not None
+            or spec._draft_topk is not None
+            or cache is None
+            or cache.row_mapping is not None
+            or comm is None
+            or comm.tp != 8
+            or comm.logits is None
+            or comm.logits_cap != 64
+            or comm.vocab_shard != 20480
+            or why_not(spec, self, 5) is not None
+            or not _small_dcp8(spec, self.model.markov_head.markov_w2.weight)
+        ):
+            return
+        old = cache.values
+        if (
+            old.shape != (spec.max_num_reqs, 5, 163840)
+            or old.dtype != torch.bfloat16
+            or not old.is_contiguous()
+            or torch.cuda.get_device_capability(old.device) != (10, 3)
+            or "GB300" not in torch.cuda.get_device_name(old.device)
+        ):
+            return
+        writer = Publisher(comm.group, old.device, 5, len(old))
+        if writer.mc:
+            writer.values.copy_(old)
+            cache.values = writer.values
+            spec._standalone_markov_writer = writer
+            init_logger(__name__).info(
+                "DSpark standalone k5 Markov writer created: rank=%d slots=%d",
+                writer.rank,
+                len(old),
+            )
+
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         """The speculator asks the model for its own Markov sampling first."""
         from .markov import sample_sequential as fused
@@ -346,3 +474,13 @@ def _after_loading(model) -> None:
         n,
         "mailbox" if comm is not None else "stock",
     )
+    # I2b (opt-in K31_DRF_NODE_SHARD=4|8, also through K31_AB): the drafter MLP
+    # de-replicated over a DEP group of G ranks. Collective over the world.
+    from . import node_shard
+
+    node_shard.build(model)
+    if tp.world_size == 8:
+        from .draft_mc import prepare
+
+        backbone._draft_mc = prepare(backbone, comm, tp)
+        backbone._draft_mc15 = prepare(backbone, comm, tp, rows=15)

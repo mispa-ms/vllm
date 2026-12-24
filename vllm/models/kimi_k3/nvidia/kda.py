@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from collections.abc import Callable
 from typing import Literal
 
@@ -140,6 +141,23 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
         output_sizes = output_sizes.copy()
         output_sizes[replicated_shard_id] *= tp_size
         super().__init__(input_size, output_sizes, **kwargs)
+
+    def _zero_output_padding(self, param: torch.Tensor) -> None:
+        super()._zero_output_padding(param)
+        scale = getattr(self, "weight_scale", None)
+        if not self.padding_size or scale is None or param is not scale:
+            return
+
+        from vllm.model_executor.kernels.linear.mxfp8.emulation import (
+            EmulationMxfp8LinearKernel,
+        )
+
+        if isinstance(
+            getattr(self.quant_method, "kernel", None), EmulationMxfp8LinearKernel
+        ):
+            # KDA's TP alignment rows have no checkpoint scales. A stale E8M0
+            # NaN (255) would turn their zero weights into NaNs during expansion.
+            param.data[-self.padding_size :].fill_(127)  # E8M0 1.0
 
     def weight_loader(
         self,
@@ -1214,17 +1232,17 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        # K31_PF_ATTNRES (PF-K2): the pre-attention AttnRes
+        # kernel may hand over the in_proj input as MXFP8 (QuantizedActivation,
+        # bitwise the in_proj's own quantizer output).
         from vllm.model_executor.layers.fusion.quant_activation import (
             QuantizedActivation,
         )
 
-        # A QuantizedActivation is this layer's in_proj input, quantized before
-        # the sequence-parallel all-gather (sp_all_gather_quantized).
-        pre_quantized = isinstance(hidden_states, QuantizedActivation)
-        if pre_quantized:
-            num_tokens = hidden_states.orig_shape[0]
-            act_dtype = hidden_states.orig_dtype
-            act_device = hidden_states.data.device
+        x_q = hidden_states if isinstance(hidden_states, QuantizedActivation) else None
+        if x_q is not None:
+            num_tokens = x_q.orig_shape[0]
+            act_dtype, act_device = x_q.orig_dtype, x_q.data.device
         else:
             num_tokens = hidden_states.size(0)
             act_dtype, act_device = hidden_states.dtype, hidden_states.device
@@ -1232,7 +1250,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         projection_aux_stream = self._projection_aux_stream
         conv_planes = None
         if (
-            not pre_quantized
+            x_q is None
             and 0 < num_tokens <= self._projection_overlap_max_tokens
             and hidden_states.stride() == (self.hidden_size, 1)
             and projection_events is not None
@@ -1255,7 +1273,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 dim=-1,
             )
         else:
-            if not pre_quantized and self._conv_in_proj_on(num_tokens):
+            if x_q is None and self._conv_in_proj_on(num_tokens):
                 projected_qkvgfab, conv_planes = self._conv_in_proj(hidden_states)
             else:
                 projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
@@ -1510,24 +1528,34 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         return num_tokens >= k31_r2.MIN_ROWS
 
-    def _conv_in_proj(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _conv_in_proj(self, hidden_states) -> tuple[torch.Tensor, torch.Tensor]:
         """(in_proj output, conv planes [3, n, D * H]) of the fused kernel; with
-        the step gate clear the output is the plain in_proj."""
+        the step gate clear the output is the plain in_proj. `hidden_states`
+        may be a QuantizedActivation (K31_PF_ATTNRES): its E4M3 data and
+        swizzled scales are what the quantizer below would produce."""
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
             mxfp8_e4m3_quantize,
         )
         from vllm.models.kimi_k3.nvidia.ops import k31_r2
 
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+        )
+
         lin = self.in_proj_qkvgfab
         w = lin.weight
         w_nk = w.t() if w.shape[0] != k31_r2.N_INPROJ else w
-        n = hidden_states.shape[0]
-        aq, asf = mxfp8_e4m3_quantize(
-            hidden_states.view(-1, k31_r2.K_INPROJ), is_sf_swizzled_layout=True
-        )
-        dt, dev = hidden_states.dtype, hidden_states.device
+        if isinstance(hidden_states, QuantizedActivation):
+            # K31_PF_ATTNRES
+            n = hidden_states.orig_shape[0]
+            aq, asf = hidden_states.data, hidden_states.scale
+            dt, dev = hidden_states.orig_dtype, hidden_states.data.device
+        else:
+            n = hidden_states.shape[0]
+            aq, asf = mxfp8_e4m3_quantize(
+                hidden_states.view(-1, k31_r2.K_INPROJ), is_sf_swizzled_layout=True
+            )
+            dt, dev = hidden_states.dtype, hidden_states.device
         out = torch.empty((n, k31_r2.N_INPROJ), dtype=dt, device=dev)
         planes = torch.empty((3, n, k31_r2.PLANE_W), dtype=dt, device=dev)
         k31_r2.in_proj(
@@ -1749,6 +1777,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         fused = self._forward_impl(
             mixed_qkv, g1, g2, beta, core_attn_out, norm_quant_out, conv_planes
         )
+        # K31_R2D_KFREE: this layer's scheduled kfree rows
+        # back into the R2d regions after the stock forward.
+        site = getattr(self, "_k31_mkdep_site", None)
+        if site is not None:
+            r2d = sys.modules.get("vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d")
+            if r2d is not None and r2d.KFREE and r2d.exact():
+                md = get_forward_context().attn_metadata
+                md = md.get(self.prefix) if isinstance(md, dict) else None
+                if md is not None:
+                    r2d.stock_layer_done(site, md)
         if norm_quant_out is not None and not fused:
             from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
                 mxfp8_e4m3_quantize,
@@ -1792,6 +1830,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             return False
         assert isinstance(attn_metadata_narrowed, KimiK3KDAMetadata)
         m = attn_metadata_narrowed
+        # R2d (K31_MKDEP_R2D=1): this layer's resident node
+        # shards back into the current owner pages before the stock forward.
+        site = getattr(self, "_k31_mkdep_site", None)
+        if site is not None:
+            r2d = sys.modules.get("vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d")
+            if r2d is not None and r2d.exact():
+                r2d.stock_layer(site, m)
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc
         non_spec_state_indices_tensor = m.non_spec_state_indices_tensor
@@ -1948,7 +1993,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             if spec_token_start is not None:
                 spec_out = core_attn_out[:, spec_slice]
-            if self.use_recoverssm:
+            # KFREE4 d1 (K31_R2D_KFREE_SCRATCH < request
+            # slots): kfree rows run in scratch waves on this stock step.
+            r2d_w = None
+            if site is not None:
+                r2d_w = sys.modules.get("vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d")
+                if r2d_w is not None and not (r2d_w.KFREE and r2d_w.kf_waves_on()):
+                    r2d_w = None
+            if self.use_recoverssm and r2d_w is not None:
+                core_attn_out_spec = r2d_w.kf_wave_verify(
+                    self,
+                    site,
+                    m,
+                    mixed_qkv_spec,
+                    g1_spec,
+                    beta_spec,
+                    conv_weights,
+                    spec_cu_seqlens,
+                    spec_out,
+                )
+            elif self.use_recoverssm:
                 core_attn_out_spec = self._recoverssm_verify(
                     m,
                     mixed_qkv_spec,

@@ -16,7 +16,15 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency
+from ..common.policy import (
+    REMAP_ROWS,
+    STEP_CAP,
+    W112,
+    W112_ROWS,
+    batch_table,
+    low_latency,
+    tp16_low_latency,
+)
 from .experts import (
     LIST_WORDS,
     PREFETCH_ROWS,
@@ -71,7 +79,7 @@ STEAL = "9-64:1"
 # the victims' units). A stolen grain is computed exactly as by its owner.
 # K31_W112_STEAL=0 keeps them static.
 if W112 and os.environ.get("K31_W112_STEAL", "1") == "1":
-    STEAL = "9-112:1"
+    STEAL = f"9-{W112_ROWS}:1"
 
 
 def static(batch):
@@ -97,7 +105,7 @@ DYNAMIC = "4-8:1"
 
 def tables(spec, default):
     """Per-TP batch tables from "<tp>=<table>;..." ("1": `default`)."""
-    out: dict[int, dict] = {8: {}, 16: {}}
+    out: dict[int, dict] = {8: {}, 16: {}, 32: {}}
     spec = default if spec == "1" else "" if spec == "0" else spec
     for part in filter(None, spec.split(";")):
         tp, _, table = part.partition("=")
@@ -129,7 +137,10 @@ EXP8_EARLY = os.environ.get("K31_EXP8_EARLY", "1") == "1"
 
 
 @functools.cache
-def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
+def compile_experts(
+    tp, experts, batch, grid, device, publish=False, *knobs, direct=False,
+    single_verify=False,
+):
     """Only code and geometry are cached; no owner tensors or descriptors. `knobs`:
     (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic[, claimed, the
     static grid that cuts FC1 tiles])."""
@@ -139,10 +150,34 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
         knobs + defaults[len(knobs) :]
     )
     capacity = 1 << (batch - 1).bit_length()
+    # Standalone TP8 k5 on GB300. REMAP_ROWS is populated only at six
+    # verification rows per request. Keep all other claimed paths unchanged.
+    compact = (
+        tp == 8
+        and experts == 896
+        and bool(claimed)
+        and bool(REMAP_ROWS)
+        and batch in (12, 30, 36, 42)
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    )
+    if direct:
+        assert batch in (12, 18, 24, 30)
     moe = ExpertsKernel(
         tp, capacity, experts, grid, publish, stream, grouped, steal, listed, ahead,
-        walk, claims, claimed, cuts,
+        walk, claims, claimed, cuts, compact=compact or direct, direct=direct,
     )  # fmt: skip
+    # Only the dedicated q=6 provider opts in. A q=1 graph can also have six rows.
+    moe.half_prefetch = moe.packed_b2 or (
+        single_verify
+        and batch == 6
+        and grid == 128
+        and tp == 8
+        and experts == 896
+        and claimed == 1
+        and ahead
+        and not direct
+    )
+    moe.scan_map = direct and batch in (18, 24, 30)
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
     if publish == "twoshot":  # receive slots, owners' bases, parity x TP + rank
@@ -247,6 +282,7 @@ class PersistentExperts:
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False,
         early=False, ahead=False, listed=False, claimed=None, release=None,
+        direct=False, single_verify=False,
     ):  # fmt: skip
         """`publish`: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (`twoshot`: the `common.twoshot` push box); `planned`: B>8 calls
@@ -264,6 +300,9 @@ class PersistentExperts:
         ahead = ahead and (batch > 8 or streamed(batch))  # the stream() producer
         if claimed is None:
             claimed = EXP8[self.tp].get(batch, 0)
+            # The direct TP8 k5 B5 graph uses two FC2 tile pairs per claim.
+            if direct and batch == 30:
+                claimed = 2
         claimed = claimed if (batch > 8 or streamed(batch)) and batch <= 64 else 0
         if claimed:
             # The grouped batches group the routes in the experts kernel itself.
@@ -274,7 +313,9 @@ class PersistentExperts:
         else:
             args += (streamed(batch), grouped, stealing(batch), listed, ahead)
             args += (static(batch), dynamic(batch))
-        code = compile_experts(self.tp, self.experts, *args)
+        code = compile_experts(
+            self.tp, self.experts, *args, direct=direct, single_verify=single_verify
+        )
         # CTAs wait on other clusters' partials: the whole grid must be resident.
         check_residency(code, self.device.index, args[1], 384, "Kimi K3 MoE experts")
         ws, maps = tensor(buffers["workspace"]), self.views[0]

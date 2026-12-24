@@ -15,6 +15,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 
+from ..common import watchdog as wd
 from ..common.primitives import (
     acquire_tensormap,
     alloc,
@@ -137,6 +138,7 @@ class MoeTail:
         for source in cutlass.range_constexpr(16):
             if self.tp == 16 or source < 8 or dual:
                 pending |= self.poll_source(values, source, sources)
+        wd_t34 = wd.start()
         while pending != 0:
             if cutlass.const_expr(self.poll_ns):
                 sleep_ns(Uint32(self.poll_ns))
@@ -145,6 +147,8 @@ class MoeTail:
                 if (pending & (Uint32(1) << source)) != 0:
                     next_pending |= self.poll_source(values, source, sources)
             pending = next_pending
+            wd.check(wd_t34, "moe.tail.poll16", want=pending)
+        wd.passed("moe.tail.poll16")
         return values
 
     @cute.jit
@@ -186,6 +190,7 @@ class MoeTail:
                 w = cute.make_rmem_tensor(8, Uint32)
                 rows = cute.make_rmem_tensor(16, Uint32)
                 dirty = Int32(1)
+                wd_t35 = wd.start()
                 while dirty != 0:
                     for h in cutlass.range_constexpr(2):
                         for k, v in enumerate(load_volatile(wp + 8 * h, count=4)):
@@ -200,6 +205,8 @@ class MoeTail:
                             sleep_ns(Uint32(self.front_poll_ns))
                     else:
                         dirty = 0
+                    wd.check(wd_t35, "moe.tail.front_rows", seen=dirty)
+                wd.passed("moe.tail.front_rows")
                 a0, a1 = Float32(0), Float32(0)
                 for j in cutlass.range_constexpr(16):
                     weight = bf16(w[j // 2], j % 2)
@@ -219,10 +226,13 @@ class MoeTail:
                 src = s.iterator + par * ss + token * 7168 + 64 * line + 8 * lane
                 word = load_volatile(src, count=4)
                 if cutlass.const_expr(self.mode == "front_poll"):
+                    wd_t36 = wd.start()
                     while reduce(or_, map(front_dirty, word)):
                         if cutlass.const_expr(self.front_poll_ns):
                             sleep_ns(Uint32(self.front_poll_ns))
                         word = load_volatile(src, count=4)
+                        wd.check(wd_t36, "moe.tail.front_word", seen=word[0], address=wd.addr(src))
+                    wd.passed("moe.tail.front_word")
                 packed = tuple(no_neg_zero(v) for v in word)
                 row = (par * self.tp + rank) * capacity + token
                 offset = row * self.shard + 64 * own_line + 8 * lane
@@ -475,12 +485,12 @@ class WaveMoeTail(MoeTail):
         # ``direct`` (TP8, past one group): every CTA polls its slice of each token
         # from the sources itself (`poll_direct`) instead of reading rows another
         # cluster reduced; the words and everything after them are the same.
-        # ``vote`` (TP8): every latent/RS/reduced-row poll runs on all lanes of the
+        # ``vote`` (TP8, TP16): every latent/RS/reduced-row poll runs on all lanes of the
         # warp; each retry pass reloads every source of the lane and a warp vote ends
         # it. ``poll_ns``: the polls' sleep between rounds (None: 64). None of them
         # changes what is loaded, summed or stored.
         assert not direct or (tp == 8 and not twoshot and batch > 8)
-        assert not vote or (tp == 8 and not twoshot)
+        assert not vote or (tp in (8, 16) and not twoshot)
         self.direct, self.vote = direct, vote
         # ``early``: release the next AttnRes at entry, so its block statistics and
         # exchange overlap this kernel (it reads only earlier layers' data before its
@@ -741,6 +751,7 @@ class WaveMoeTail(MoeTail):
         for source in cutlass.range_constexpr(self.tp):
             words = (values[source, k] for k in range(4))
             pending |= Uint32(reduce(or_, (v == 0x80000000 for v in words))) << source
+        wd_t37 = wd.start()
         while pending != 0:
             if cutlass.const_expr(self.poll_ns):
                 sleep_ns(Uint32(self.poll_ns))
@@ -749,6 +760,8 @@ class WaveMoeTail(MoeTail):
                 if (pending & (Uint32(1) << source)) != 0:
                     again |= self.poll_row(values, source, ptr + source * stride)
             pending = again
+            wd.check(wd_t37, "moe.tail.poll_tp", want=pending, address=wd.addr(ptr))
+        wd.passed("moe.tail.poll_tp")
 
     @cute.jit
     def column_sums(self, values):
@@ -894,6 +907,7 @@ class WaveMoeTail(MoeTail):
                 for source in cutlass.range_constexpr(self.tp):
                     words = (values[r][source, k] for k in range(4))
                     pending |= Uint32(reduce(or_, (v == 0x80000000 for v in words)))
+        wd_t38 = wd.start()
         while cute.arch.vote_any_sync(pending != 0):
             if cutlass.const_expr(self.poll_ns):
                 sleep_ns(Uint32(self.poll_ns))
@@ -903,6 +917,8 @@ class WaveMoeTail(MoeTail):
                     for source in cutlass.range_constexpr(self.tp):
                         at = ptrs[r] + source * stride
                         pending |= self.poll_row(values[r], source, at)
+            wd.check(wd_t38, "moe.tail.rounds", want=pending)
+        wd.passed("moe.tail.rounds")
 
     @cute.jit
     def store_reduced(self, sums, dst, multicast: cutlass.Constexpr[bool] = False):
@@ -936,6 +952,7 @@ class WaveMoeTail(MoeTail):
         for r in cutlass.range_constexpr(self.groups):
             if r < count:
                 pending |= self.poll_row(values, r, base + r * 8 * 3584)
+        wd_t39 = wd.start()
         while cute.arch.vote_any_sync(pending != 0):
             if cutlass.const_expr(self.poll_ns):
                 sleep_ns(Uint32(self.poll_ns))
@@ -943,6 +960,8 @@ class WaveMoeTail(MoeTail):
             for r in cutlass.range_constexpr(self.groups):
                 if r < count:
                     pending |= self.poll_row(values, r, base + r * 8 * 3584)
+            wd.check(wd_t39, "moe.tail.groups", want=pending)
+        wd.passed("moe.tail.groups")
         if lat:
             for g in cutlass.range_constexpr(self.groups):
                 for k in cutlass.range_constexpr(4):
@@ -957,6 +976,7 @@ class WaveMoeTail(MoeTail):
         for r in cutlass.range_constexpr(self.groups):
             if r < count:
                 pending |= self.poll_row(values, r, base + r * stride)
+        wd_t40 = wd.start()
         while pending != 0:
             if cutlass.const_expr(self.poll_ns):
                 sleep_ns(Uint32(self.poll_ns))
@@ -965,6 +985,8 @@ class WaveMoeTail(MoeTail):
                 if (pending & (Uint32(1) << r)) != 0:
                     again |= self.poll_row(values, r, base + r * stride)
             pending = again
+            wd.check(wd_t40, "moe.tail.groups2", want=pending)
+        wd.passed("moe.tail.groups2")
         return values
 
     @cute.jit

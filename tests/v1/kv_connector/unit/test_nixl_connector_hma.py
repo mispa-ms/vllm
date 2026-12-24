@@ -102,6 +102,8 @@ def region_pull_worker():
     )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = set()
+    worker._draft_head_dst_handles = {}
+    worker._draft_head_dst_region_offsets = {}
     worker.region_group_ids = [0, 1]
     worker._remote_stages = {
         "P": remote_stage(
@@ -904,6 +906,8 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._engine_last_active = {}
     worker._engine_clock_offset = {}
     worker._recving_transfers = defaultdict(list)
+    worker._draft_head_dst_handles = {}
+    worker._draft_head_dst_region_offsets = {}
     worker._bidirectional_kv_xfer_enabled = False
     worker.dcp_size = 1
     worker.dcp_rank = 0
@@ -2174,6 +2178,10 @@ def test_exchange_clipped_blocks_ssm_single_state():
     )
     sched.blocks_per_sw = [2, 0]
     assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
+    # A lookahead block past the 40 computed tokens (block size 16) goes first.
+    assert sched.get_exchange_clipped_blocks(
+        ([1, 2, 3, 4], [7, 8, 9]), num_tokens=40
+    ) == ([2, 3], [7])
 
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)
@@ -2496,6 +2504,7 @@ def test_push_write_hybrid_mla_replicates_attention():
     }
     worker._sending_transfers = defaultdict(list)
     worker._sending_transfers_lock = threading.Lock()
+    worker._k31_only_ranks = {}
     worker.kv_cache_config = _make_hybrid_mla_kv_cache_config()
     worker._xfer_blocks = MagicMock(return_value=1)  # type: ignore[method-assign]
 
@@ -2573,3 +2582,35 @@ def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
     assert calls == [
         ([name], [name], ids, ids, "h2d") for name, ids in zip(names, group_block_ids)
     ]
+
+
+@pytest.mark.cpu_test
+def test_decoder_window_ends_at_the_prefillers_last_token():
+    """D's window lists end at the block of P's last computed token: a
+    lookahead block the decoder allocated past it is dropped, so the windows
+    pair from the end on both sides. Full-attention groups are unchanged."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+
+    sched = make_nixl_scheduler(is_hma_required=True)
+    sched.kv_cache_config = make_kv_cache_config(block_size=16, swa_enabled=True)
+    sched.blocks_per_sw = [0, 3]
+
+    def block(block_id: int, hashed: bool = False):
+        return SimpleNamespace(
+            block_id=block_id, block_hash=b"h" if hashed else None, is_null=False
+        )
+
+    # 40 tokens (3 blocks of 16), then a lookahead block (4, 14).
+    fa = [block(1, hashed=True), block(2), block(3), block(4)]
+    sw = [block(11, hashed=True), block(12), block(13), block(14)]
+    blocks = SimpleNamespace(
+        blocks=(fa, sw),
+        get_unhashed_block_ids_all_groups=lambda: [[2, 3, 4], [12, 13, 14]],
+    )
+    trim = NixlPullConnectorScheduler._unhashed_window_block_ids
+    assert trim(sched, blocks, 40) == [[2, 3, 4], [12, 13]]
+    # 64 tokens reach the last block: nothing to drop.
+    assert trim(sched, blocks, 64) == [[2, 3, 4], [12, 13, 14]]
+    assert trim(sched, blocks, None) == [[2, 3, 4], [12, 13, 14]]

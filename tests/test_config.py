@@ -882,6 +882,35 @@ def test_connector_names():
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "connector_name", ["NixlConnector", "NixlPullConnector", "NixlPushConnector"]
+)
+def test_nixl_connector_push_mode_alias(nested, connector_name):
+    # `NixlConnector` with transfer_mode push is the push connector (Dynamo spelling).
+    nixl = {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"transfer_mode": "push"},
+    }
+    if nested:
+        config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    nixl,
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+    else:
+        config = KVTransferConfig(**nixl)
+    assert config.has_connector(connector_name) == (
+        connector_name == "NixlPushConnector"
+    )
+
+
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
 def test_pd_dcp_interleave_size_respects_explicit_settings(
     caplog, disable_log_dedup, nixl_kv_transfer_config, explicit_interleave

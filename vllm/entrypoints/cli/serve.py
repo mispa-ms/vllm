@@ -205,6 +205,17 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _run_headless_workers(vllm_config, local_dp_rank: int | None = None) -> None:
+    """Run this node's workers of a replica that spans nodes."""
+    if local_dp_rank is not None:
+        parallel_config = vllm_config.parallel_config
+        parallel_config.data_parallel_rank += local_dp_rank
+        parallel_config.data_parallel_index = parallel_config.data_parallel_rank
+        parallel_config.data_parallel_rank_local = local_dp_rank
+    executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+    executor.start_worker_monitor(inline=True)
+
+
 def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
     parallel = config.parallel_config
     return (
@@ -225,17 +236,6 @@ def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> boo
         )
         and not parallel.numa_bind
     )
-
-
-def _run_headless_workers(vllm_config, local_dp_rank: int | None = None) -> None:
-    """Run this node's workers of a replica that spans nodes."""
-    if local_dp_rank is not None:
-        parallel_config = vllm_config.parallel_config
-        parallel_config.data_parallel_rank += local_dp_rank
-        parallel_config.data_parallel_index = parallel_config.data_parallel_rank
-        parallel_config.data_parallel_rank_local = local_dp_rank
-    executor = MultiprocExecutor(vllm_config, monitor_workers=False)
-    executor.start_worker_monitor(inline=True)
 
 
 def run_headless(args: argparse.Namespace):

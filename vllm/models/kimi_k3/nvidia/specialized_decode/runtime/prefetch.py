@@ -47,6 +47,7 @@ from functools import partial
 import cuda.bindings.driver as cuda
 import torch
 
+import vllm.envs as envs
 from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
 
 from ..cutedsl.common.host import _checked, resolve_kernel
@@ -77,6 +78,14 @@ EXPERTS_AHEAD = {8: "4-7:16", 16: ""}
 _PUB8_AHEAD = low_latency("K31_PUB8_AHEAD", "16", "")
 if low_latency("K31_PUB8") == "1" and _PUB8_AHEAD:
     EXPERTS_AHEAD[16] = f"5-8:{int(_PUB8_AHEAD)}"
+# TP32 (k31-gb300 TP32-C): the TP16 tables (same B8 verify step, half the bytes).
+NEXT_ATTENTION[32] = NEXT_ATTENTION[16]
+EXPERTS_AHEAD[32] = EXPERTS_AHEAD[16]
+# TP16 verify steps of two to four requests: the input projection (46 MB) streams from
+# HBM on the critical path after AttnRes while HBM idles through the experts' drain,
+# the tail and AttnRes.
+if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY:
+    EXPERTS_AHEAD[16] = ",".join(filter(None, (EXPERTS_AHEAD[16], "16:16,24:16,32:16")))
 # TP8 verify batches 9-16: stream 32 MiB of the next layer's weights from the experts
 # tail (measured faster in A/B (chain bench)). Default on with
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.

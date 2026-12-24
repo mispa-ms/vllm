@@ -31,14 +31,16 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Float32, Int32
+from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
+from cutlass.cutlass_dsl import dsl_user_op
 from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _store_shared_remote_v4,
 )
 
-from .splitk import SplitKGemm, _fence_tcgen05, _smem, _wait_cluster
+from .splitk import SplitKGemm, _asm, _fence_tcgen05, _smem, _wait_cluster
 
 __all__ = ["K7Tactic", "K7SplitKGemm"]
 
@@ -52,6 +54,18 @@ class K7Tactic:
     split_k: int  # cluster size along K (1 .. 8)
     ab_stages: int
     cta_k: int = 64  # K per pipeline stage (64 or 128)
+    # alias (split > 1; opt-in K31_K7_ALIAS=1, MOE-FRONT2): the split-K reduce
+    # mailbox aliases the A / B pipeline stages (dead once the CTA's last MMA has
+    # completed; peers store only after a cluster-wide 'stages free' mbarrier), so
+    # the pipeline gets the whole SMEM: 3 -> 5 stages at 192 token rows split 4,
+    # 2 -> 5 at split 8. Same K slices, same partials, same owner-side reduction
+    # order: bitwise vs alias=False.
+    alias: bool = False
+    # dyn_epi (split > 1; opt-in K31_K7_DYNEPI=1, MOE-FRONT2): the epilogue's
+    # subtile loop is a runtime loop (one copy of the peer-send / owner-reduce code
+    # instead of one per subtile, which measured slower at 160-192
+    # token tiles). Same subtile order, same arithmetic: bitwise.
+    dyn_epi: bool = False
 
     @property
     def epi_n(self):
@@ -74,17 +88,72 @@ class K7Tactic:
 
     def smem_bytes(self):
         ab = (self.mma_m + self.mma_n) * self.cta_k * 2 * self.ab_stages
+        if self.alias and self.split_k > 1:
+            return max(ab, 4 * self.mailbox_elements()) + 2048
         return ab + 4 * self.mailbox_elements() + 2048
 
 
 SMEM_CAPACITY = 232448
 
 
-def k7_stages(mma_m, mma_n, split, cta_k=64, cap=8):
-    """The deepest pipeline that fits next to the reduce mailbox."""
+def k7_stages(mma_m, mma_n, split, cta_k=64, cap=8, alias=False):
+    """The deepest pipeline that fits next to the reduce mailbox (alias: in the whole
+    SMEM; the stages must then also hold the mailbox)."""
     t = K7Tactic(mma_m, mma_n, split, 1, cta_k)
     per = (mma_m + mma_n) * cta_k * 2
+    if alias and split > 1:
+        st = max(2, min(cap, (SMEM_CAPACITY - 4096) // per))
+        assert st * per >= 4 * t.mailbox_elements(), (
+            "K7 alias: the stages cannot hold the mailbox"
+        )
+        return st
     return max(2, min(cap, (SMEM_CAPACITY - 4 * t.mailbox_elements() - 4096) // per))
+
+
+# --- K7 alias helpers (MOE-FRONT2) ------------------------------------------------
+
+
+@dsl_user_op
+def _trap(*, loc=None, ip=None):
+    _asm("trap;", "", [], loc, ip)
+
+
+@dsl_user_op
+def _arrive_remote(mbar, peer, *, loc=None, ip=None):
+    """One release arrival (cluster scope) on CTA `peer`'s copy of the local mbarrier
+    `mbar`."""
+    code = "{ .reg .b32 ra; mapa.shared::cluster.u32 ra, $0, $1; "
+    code += "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [ra]; }"
+    _asm(code, "r,r", [mbar.toint().ir_value(), peer.ir_value()], loc, ip)
+
+
+@dsl_user_op
+def _st_async_v4_at(v0, v1, v2, v3, addr, mbar, peer, *, loc=None, ip=None):
+    """`st.async` of four FP32 to CTA `peer`'s SMEM byte address `addr` (Int32, local
+    window), completing 16 transaction bytes on `peer`'s copy of `mbar` (as
+    FlashInfer's _store_shared_remote_v4)."""
+    code = "{ .reg .b32 ra, rb; mapa.shared::cluster.u32 ra, $0, $6; "
+    code += "mapa.shared::cluster.u32 rb, $5, $6; "
+    code += "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 "
+    code += "[ra], {$1, $2, $3, $4}, [rb]; }"
+    vals = [Float32(v).bitcast(Int32).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)]
+    operands = [addr.ir_value(), *vals, mbar.toint().ir_value(), peer.ir_value()]
+    _asm(code, "r,r,r,r,r,r,r", operands, loc, ip)
+
+
+@dsl_user_op
+def _ld_shared_v4(addr, *, loc=None, ip=None):
+    """Four FP32 from the local SMEM byte address `addr` (Int32)."""
+    ty = llvm.StructType.get_literal([Float32.mlir_type] * 4)
+    v = llvm.inline_asm(
+        ty, [addr.ir_value()], "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,r", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )  # fmt: skip
+    return tuple(
+        Float32(llvm.extractvalue(Float32.mlir_type, v, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
 
 
 class K7SplitKGemm(SplitKGemm):
@@ -115,6 +184,14 @@ class K7SplitKGemm(SplitKGemm):
         self.vpp = self.epilog_threads * self.vpt  # values per peer per subtile
         self.mailbox_elements = max(4, tactic.mailbox_elements())
         self.subtile_bytes = (tactic.split_k - 1) * self.vpp * 4
+        self.alias = bool(tactic.alias) and tactic.split_k > 1
+        self.dyn_epi = bool(tactic.dyn_epi) and tactic.split_k > 1
+        self.sa_bytes = tactic.mma_m * tactic.cta_k * 2 * tactic.ab_stages
+        if self.alias:
+            ab = (tactic.mma_m + tactic.mma_n) * tactic.cta_k * 2 * tactic.ab_stages
+            assert ab >= 4 * self.mailbox_elements, (
+                "K7 alias: the A / B stages must hold the mailbox"
+            )
 
     @cute.experimental.kernel
     def kernel(
@@ -150,9 +227,15 @@ class K7SplitKGemm(SplitKGemm):
         bar_mma_epilog = _smem(cutlass.Int64, 1, 8).iterator
         bar_tmem_alloc = _smem(cutlass.Int64, 1, 8).iterator
         tmem_base_ptr = _smem(cutlass.Int32, 1, 4).iterator
-        mailbox, bar_reduce = sA, bar_mma_epilog  # split 1: compile-time dead
+        # split 1: compile-time dead
+        mailbox, bar_reduce, bar_free = sA, bar_mma_epilog, bar_mma_epilog
         if cutlass.const_expr(self.split_k > 1):
-            mailbox = _smem(cutlass.Float32, self.mailbox_elements, 128)
+            if cutlass.const_expr(self.alias):
+                # alias: the mailbox is the A / B stages (byte-addressed from sA's
+                # base, sB contiguous); bar_free = 'every cluster CTA's stages free'
+                bar_free = _smem(cutlass.Int64, 1, 8).iterator
+            else:
+                mailbox = _smem(cutlass.Float32, self.mailbox_elements, 128)
             bar_reduce = _smem(cutlass.Int64, self.subtiles, 8).iterator
 
         if warp_idx == 0:
@@ -167,6 +250,9 @@ class K7SplitKGemm(SplitKGemm):
                     # Owner arrival plus peer transaction-byte credits, per subtile.
                     for j in range(self.subtiles):
                         cute.arch.mbarrier_init(bar_reduce + j, 1)
+                    if cutlass.const_expr(self.alias):
+                        # one arrival per cluster CTA
+                        cute.arch.mbarrier_init(bar_free, self.split_k)
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.split_k > 1):
@@ -205,14 +291,75 @@ class K7SplitKGemm(SplitKGemm):
                 bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout, tile, rtile,
                 cute.arch.thread_idx()[0] - 128, mC.element_type,
                 utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, split_rank,
+                sB, bar_free,
             )  # fmt: skip
+
+    # --- split-K epilogue pieces (alias / dyn_epi share them) ---------------------
+
+    @cute.experimental.jit
+    def alias_free(self, epi_tid: cutlass.Int32, mailbox, sB, bar_free):
+        """alias (after this CTA's MMAs completed): tell every cluster CTA that this
+        CTA's stages are free, then wait until every CTA's are; returns the mailbox
+        byte address (sA's base). alias=False: 0, no code."""
+        mbase = Int32(0)
+        if cutlass.const_expr(self.alias):
+            mbase = mailbox.iterator.toint()
+            if epi_tid == 0:
+                if sB.iterator.toint() != mbase + Int32(self.sa_bytes):
+                    _trap()  # sB must follow sA (the mailbox spans both)
+                for r in cutlass.range_constexpr(self.split_k):
+                    _arrive_remote(bar_free, Int32(r))
+            _wait_cluster(bar_free, Int32(0))
+        return mbase
+
+    @cute.experimental.jit
+    def send_partial(
+        self, rAcc, mailbox, mbase: cutlass.Int32, base, peer,
+        epi_tid: cutlass.Int32, mbar, owner,
+    ):  # fmt: skip
+        """Peer: this subtile's FP32 partial -> the owner's mailbox slot `peer`
+        (thread-interleaved 16 B chunks: conflict-free smem banks)."""
+        vpt, vpp = self.vpt, self.vpp
+        for i in cutlass.range_constexpr(0, vpt, 4):
+            words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
+            off = base + peer * vpp + (i // 4) * (4 * self.epilog_threads)
+            if cutlass.const_expr(self.alias):
+                addr = mbase + (off + epi_tid * 4) * Int32(4)
+                _st_async_v4_at(*words, addr, mbar, owner)
+            else:
+                slot = mailbox.iterator + off + epi_tid * 4
+                _store_shared_remote_v4(*words, slot, mbar, owner)
+
+    @cute.experimental.jit
+    def owner_reduce(
+        self, rAcc, mailbox, mbase: cutlass.Int32, base, epi_tid: cutlass.Int32, mbar
+    ):
+        """Owner: wait for the peers' partials of this subtile and add them in peer
+        order (alias: 16 B shared loads; the same adds in the same order)."""
+        vpt, vpp = self.vpt, self.vpp
+        if epi_tid == 0:
+            cute.arch.mbarrier_arrive_and_expect_tx(mbar, self.subtile_bytes)
+        _wait_cluster(mbar, Int32(0))
+        for p in cutlass.range_constexpr(self.split_k - 1):
+            if cutlass.const_expr(self.alias):
+                for i in cutlass.range_constexpr(0, vpt, 4):
+                    off = base + p * vpp + (i // 4) * (4 * self.epilog_threads)
+                    f0, f1, f2, f3 = _ld_shared_v4(mbase + (off + epi_tid * 4) * Int32(4))
+                    rAcc[i] = rAcc[i] + f0
+                    rAcc[i + 1] = rAcc[i + 1] + f1
+                    rAcc[i + 2] = rAcc[i + 2] + f2
+                    rAcc[i + 3] = rAcc[i + 3] + f3
+            else:
+                for i in cutlass.range_constexpr(vpt):
+                    chunk = base + p * vpp + (i // 4) * (4 * self.epilog_threads) + i % 4
+                    rAcc[i] = rAcc[i] + mailbox[chunk + epi_tid * 4]
 
     @cute.experimental.jit
     def epilog_warp(
         self, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr,
         acc_layout: cutlass.Constexpr, gD_tile: cute.Tensor, gR_tile: cute.Tensor,
         epi_tid: cutlass.Int32, c_dtype: cutlass.Constexpr, d_layout: cutlass.Constexpr,
-        mailbox, bar_reduce, split_rank: cutlass.Int32,
+        mailbox, bar_reduce, split_rank: cutlass.Int32, sB=None, bar_free=None,
     ):  # fmt: skip
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -242,6 +389,7 @@ class K7SplitKGemm(SplitKGemm):
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _fence_tcgen05()
+        mbase = self.alias_free(epi_tid, mailbox, sB, bar_free)
         vpt, vpp = self.vpt, self.vpp
         blk, nsub = self.owned, self.subtiles
         # Blocked ownership (rank r owns subtiles [r*blk, (r+1)*blk)) of 32-column
@@ -249,7 +397,29 @@ class K7SplitKGemm(SplitKGemm):
         # them. Each rank visits its own block last, so every rank sends all of its
         # partials before waiting on any (no wait chains through peers' stores).
         rot = ((split_rank + Int32(1)) * blk) % nsub
-        for jj in cutlass.range_constexpr(nsub):
+        if cutlass.const_expr(self.dyn_epi):
+            # dyn_epi: the same visiting order as the unrolled loop below, at run time
+            for jj in cutlass.range(nsub, unroll=1):
+                j = (jj + rot) % nsub
+                cute_ext.partition_and_copy(thr_t2r, acc_epi[None, None, 0, j], rAcc)
+                if jj == nsub - 1:
+                    cute.arch.fence_view_async_tmem_load()
+                    _fence_tcgen05(before=True)
+                    cute.arch.mbarrier_arrive(bar_tmem_alloc)
+                owner = j // blk
+                base = (j - owner * blk) * (self.split_k - 1) * vpp
+                if split_rank != owner:
+                    peer = split_rank
+                    if split_rank > owner:
+                        peer = split_rank - Int32(1)
+                    self.send_partial(
+                        rAcc, mailbox, mbase, base, peer, epi_tid, bar_reduce + j, owner
+                    )
+                else:
+                    self.owner_reduce(rAcc, mailbox, mbase, base, epi_tid, bar_reduce + j)
+                    rD.store(rAcc.load().to(c_dtype))
+                    cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, j])
+        for jj in cutlass.range_constexpr(0 if self.dyn_epi else nsub):
             j = jj
             if cutlass.const_expr(self.split_k > 1):
                 j = (Int32(jj) + rot) % nsub
@@ -266,32 +436,43 @@ class K7SplitKGemm(SplitKGemm):
                     peer = split_rank
                     if split_rank > owner:
                         peer = split_rank - Int32(1)
-                    for i in cutlass.range_constexpr(0, vpt, 4):
-                        words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
-                        # thread-interleaved 16 B chunks: conflict-free smem banks
-                        slot = (
-                            mailbox.iterator
-                            + base
-                            + peer * vpp
-                            + (i // 4) * (4 * self.epilog_threads)
-                        )
-                        slot = slot + epi_tid * 4
-                        _store_shared_remote_v4(*words, slot, bar_reduce + j, owner)
-                else:
-                    if epi_tid == 0:
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            bar_reduce + j, self.subtile_bytes
-                        )
-                    _wait_cluster(bar_reduce + j, Int32(0))
-                    for p in cutlass.range_constexpr(self.split_k - 1):
-                        for i in cutlass.range_constexpr(vpt):
-                            chunk = (
-                                base
-                                + p * vpp
+                    if cutlass.const_expr(self.alias):
+                        self.send_partial(
+                            rAcc, mailbox, mbase, base, peer, epi_tid, bar_reduce + j,
+                            owner,
+                        )  # fmt: skip
+                    else:
+                        for i in cutlass.range_constexpr(0, vpt, 4):
+                            words = (rAcc[i], rAcc[i + 1], rAcc[i + 2], rAcc[i + 3])
+                            # thread-interleaved 16 B chunks: conflict-free smem banks
+                            slot = (
+                                mailbox.iterator
+                                + base
+                                + peer * vpp
                                 + (i // 4) * (4 * self.epilog_threads)
-                                + i % 4
                             )
-                            rAcc[i] = rAcc[i] + mailbox[chunk + epi_tid * 4]
+                            slot = slot + epi_tid * 4
+                            _store_shared_remote_v4(*words, slot, bar_reduce + j, owner)
+                else:
+                    if cutlass.const_expr(self.alias):
+                        self.owner_reduce(
+                            rAcc, mailbox, mbase, base, epi_tid, bar_reduce + j
+                        )
+                    else:
+                        if epi_tid == 0:
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                bar_reduce + j, self.subtile_bytes
+                            )
+                        _wait_cluster(bar_reduce + j, Int32(0))
+                        for p in cutlass.range_constexpr(self.split_k - 1):
+                            for i in cutlass.range_constexpr(vpt):
+                                chunk = (
+                                    base
+                                    + p * vpp
+                                    + (i // 4) * (4 * self.epilog_threads)
+                                    + i % 4
+                                )
+                                rAcc[i] = rAcc[i] + mailbox[chunk + epi_tid * 4]
                     rD.store(rAcc.load().to(c_dtype))
                     cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, j])
             else:

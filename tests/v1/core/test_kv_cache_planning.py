@@ -1738,7 +1738,7 @@ def _kimi_k3_packed_specs(draft_kv_heads: int) -> dict[str, KVCacheLayerConfig]:
 
 
 def _nixl_kv_transfer_config(
-    transfer_mode: str, connector: str = "NixlConnector"
+    transfer_mode: str, connector: str = "NixlConnector", **extra_config
 ) -> KVTransferConfig:
     """NIXL inside MultiConnector, as the Kimi-K3.1 P/D recipes set it."""
     return KVTransferConfig(
@@ -1749,7 +1749,10 @@ def _nixl_kv_transfer_config(
                 {
                     "kv_connector": connector,
                     "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"transfer_mode": transfer_mode},
+                    "kv_connector_extra_config": {
+                        "transfer_mode": transfer_mode,
+                        **extra_config,
+                    },
                 },
                 {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
             ]
@@ -1758,19 +1761,25 @@ def _nixl_kv_transfer_config(
 
 
 @pytest.mark.parametrize(
-    "split_by", ["pipeline_parallel", "NixlConnector", "NixlPushConnector"]
+    "split_by",
+    ["pipeline_parallel", "NixlConnector", "NixlPushConnector", "producer_stages"],
 )
 @pytest.mark.parametrize("draft_kv_heads", [1, 8])
 def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads, split_by):
-    """Under pipeline parallelism, or in NIXL push mode (whose PP prefill pairs
-    each layer's group with a decode peer without stages), each draft layer
-    gets its own group in the block-outermost layout whatever its page size,
-    so the drafter does not set the block of every group (one 5-layer group
-    would make it 5 draft pages wide)."""
+    """Under pipeline parallelism, in NIXL push mode (whose PP prefill pairs
+    each layer's group with a decode peer without stages), or on a decode that
+    pulls from a PP prefill, each draft layer gets its own group in the
+    block-outermost layout whatever its page size, so the drafter does not set
+    the block of every group (one 5-layer group would make it 5 draft pages
+    wide)."""
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
     if split_by == "pipeline_parallel":
         vllm_config.parallel_config.pipeline_parallel_size = 2
+    elif split_by == "producer_stages":
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config(
+            "pull", producer_pipeline_parallel=True
+        )
     else:
         vllm_config.kv_transfer_config = _nixl_kv_transfer_config("push", split_by)
     specs = _kimi_k3_packed_specs(draft_kv_heads)

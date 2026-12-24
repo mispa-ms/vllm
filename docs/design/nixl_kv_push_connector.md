@@ -277,7 +277,8 @@ under PP; both connectors reject bidirectional transfer, which would make P a
 receiver.
 Mamba/SSM hybrids are supported under PP in push mode only, and every PP stage
 must hold an attention layer. DCP in push
-mode requires the same DCP size on P and D, so shards pair rank to rank.
+mode requires the same DCP size on P and D, 1 or the tensor parallel size, so
+shards pair rank to rank.
 Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated
 across TP ranks, so producer TP1 to consumer TP2 is supported.

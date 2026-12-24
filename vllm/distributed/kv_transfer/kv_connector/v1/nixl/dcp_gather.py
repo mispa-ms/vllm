@@ -30,6 +30,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    k31_reg_chunk as _k31_reg,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
@@ -584,6 +587,7 @@ class DcpGather:
             "strides": [int(b) for b in self.worker.block_stride_per_layer],
             "lens": [int(b) for b in self.worker.block_len_per_layer],
             "num_blocks": [int(b) for b in self.worker.region_num_blocks],
+            "reg_cuts": self.worker._k31_reg_cuts,
         }
         gathered: list[Any] = [None] * group.world_size
         torch.distributed.all_gather_object(gathered, info, group=group.cpu_group)
@@ -819,9 +823,25 @@ class DcpGather:
                     self._reserve_buffers()
                 staging = self._carve(self._reserved_staging, staging_offset)
                 base = staging.data_ptr()
+                staging_ranges = [(base, staging_offset, self.worker.device_id, "")]
+                if _k31_reg.REG_CHUNK:
+                    staging_ranges = _k31_reg.chunk_registration(
+                        staging_ranges,
+                        [base + r.staging_offset for r in regions],
+                        [r.remote_page_len for r in regions],
+                        [r.remote_page_len for r in regions],
+                        [num_slots for _ in regions],
+                    )
+                    self.worker._k31_reg_cuts = _k31_reg.merge_cuts(
+                        self.worker._k31_reg_cuts, staging_ranges
+                    )
+                if self.worker.nixl_memory_type == "VRAM":
+                    # Same alias guard as the main KV registration (matters when
+                    # VLLM_K31_NIXL_REG_CHUNK_GB=0 leaves regions >= 4 GiB). R2
+                    # decode runs without DCP; this path is DCP-gather only.
+                    _k31_reg.check_registration(staging_ranges, "DCP gather staging")
                 descs = self.worker.nixl_wrapper.get_reg_descs(
-                    [(base, staging_offset, self.worker.device_id, "")],
-                    self.worker.nixl_memory_type,
+                    staging_ranges, self.worker.nixl_memory_type
                 )
                 self.worker.nixl_wrapper.register_memory(
                     descs, backends=self.worker.nixl_backends
@@ -841,7 +861,9 @@ class DcpGather:
                     dtype=np.uint64,
                 )
                 self._gather_local_handle = self.worker.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", local_rows, mem_type=self.worker.nixl_memory_type
+                    "NIXL_INIT_AGENT",
+                    _k31_reg.split_strided(local_rows, self.worker._k31_reg_cuts),
+                    mem_type=self.worker.nixl_memory_type,
                 )
                 self._gather_staging = staging
                 self._gather_slots = StagingSlots(num_slots)
@@ -871,7 +893,9 @@ class DcpGather:
                     self._gather_direct_local_handle = (
                         self.worker.nixl_wrapper.prep_xfer_dlist(
                             "NIXL_INIT_AGENT",
-                            direct_rows,
+                            _k31_reg.split_strided(
+                                direct_rows, self.worker._k31_reg_cuts
+                            ),
                             mem_type=self.worker.nixl_memory_type,
                         )
                     )
@@ -910,7 +934,11 @@ class DcpGather:
             )
             self._gather_dst_handles[engine_id] = (
                 self.worker.nixl_wrapper.prep_xfer_dlist(
-                    remote_agent_name, remote_rows, mem_type=remote_mem_type
+                    remote_agent_name,
+                    _k31_reg.split_strided(
+                        remote_rows, self.worker._k31_remote_cuts.get(engine_id)
+                    ),
+                    mem_type=remote_mem_type,
                 )
             )
             self._gather_remote_offsets[engine_id] = np.cumsum(
@@ -937,7 +965,10 @@ class DcpGather:
                 self._gather_direct_dst_handles[engine_id] = (
                     self.worker.nixl_wrapper.prep_xfer_dlist(
                         remote_agent_name,
-                        direct_remote_rows,
+                        _k31_reg.split_strided(
+                            direct_remote_rows,
+                            self.worker._k31_remote_cuts.get(engine_id),
+                        ),
                         mem_type=remote_mem_type,
                     )
                 )
@@ -974,8 +1005,22 @@ class DcpGather:
             size += num_slots * dcp * r.local_page_len
         pack = self._carve(self._reserved_pack, size)
         base = pack.data_ptr()
+        pack_ranges = [(base, size, self.worker.device_id, "")]
+        if _k31_reg.REG_CHUNK:
+            pack_ranges = _k31_reg.chunk_registration(
+                pack_ranges,
+                [base + off for off in offsets],
+                [r.local_page_len for r in regions],
+                [r.local_page_len for r in regions],
+                [num_slots * dcp for _ in regions],
+            )
+            self.worker._k31_reg_cuts = _k31_reg.merge_cuts(
+                self.worker._k31_reg_cuts, pack_ranges
+            )
+        if self.worker.nixl_memory_type == "VRAM":
+            _k31_reg.check_registration(pack_ranges, "DCP owner pack")
         descs = self.worker.nixl_wrapper.get_reg_descs(
-            [(base, size, self.worker.device_id, "")], self.worker.nixl_memory_type
+            pack_ranges, self.worker.nixl_memory_type
         )
         self.worker.nixl_wrapper.register_memory(
             descs, backends=self.worker.nixl_backends
@@ -995,7 +1040,9 @@ class DcpGather:
             dtype=np.uint64,
         )
         self._gather_pack_handle = self.worker.nixl_wrapper.prep_xfer_dlist(
-            "NIXL_INIT_AGENT", rows, mem_type=self.worker.nixl_memory_type
+            "NIXL_INIT_AGENT",
+            _k31_reg.split_strided(rows, self.worker._k31_reg_cuts),
+            mem_type=self.worker.nixl_memory_type,
         )
         self._gather_pack = pack
         self._gather_pack_offsets = offsets
@@ -1030,7 +1077,9 @@ class DcpGather:
                         f"{peer['lens'][r.local_region]} != {r.local_page_len}"
                     )
             self._gather_peer_dst[rank] = self.worker.nixl_wrapper.prep_xfer_dlist(
-                peer["name"], peer_rows, mem_type=self.worker.nixl_memory_type
+                peer["name"],
+                _k31_reg.split_strided(peer_rows, peer.get("reg_cuts")),
+                mem_type=self.worker.nixl_memory_type,
             )
         self._gather_peer_offsets = np.cumsum(
             [0, *(self.worker.region_num_blocks[r.local_region] for r in regions[:-1])],

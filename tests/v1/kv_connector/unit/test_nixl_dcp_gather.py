@@ -161,6 +161,7 @@ class _FakeWorker:
         self.block_size, self.pcp_size, self.use_host_buffer = 64, 1, False
         self._physical_blocks_per_logical_kv_block = 1
         self._head_sharded_draft_regions = self._dcp_replicated_groups = ()
+        self._k31_reg_cuts = None
         self.vllm_config = MagicMock()
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         self.nixl_wrapper = MagicMock()

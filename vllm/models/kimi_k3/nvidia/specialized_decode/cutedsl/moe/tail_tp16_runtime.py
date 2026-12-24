@@ -8,6 +8,8 @@ re-arms rows [0, wrap) of the previous layer's parity. Layers whose re-arm wraps
 rows (ordinal 0 with
 batches > 8) keep the default kernel."""
 
+import os
+
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -32,15 +34,15 @@ def flat(t):
     return to_cute(t.reshape(-1), 16)
 
 
-def compiled(batch, device):
-    key = (batch, device)
+def compiled(batch, device, tp=TP, boundary=False):
+    key = (batch, device, tp, boundary, os.environ.get("K31_TAIL_REPOLL", "1"), os.environ.get("K31_TAILPOLL", "0"), os.environ.get("K31_TAILPOLL_WIDE", "3"), os.environ.get("K31_SEAM_REARM", "late"))
     if key not in _codes:
-        kern = fast_tail7.FastTail7(batch)
+        kern = fast_tail7.FastTail7(batch, tp, boundary)
         bf = cutlass.BFloat16
-        weight_elems = 7 * 8 * 64 * 512
+        weight_elems = kern.clusters * 8 * 64 * 512
         args = (
-            fake((3 * TP * CAP * H,), None, bf),
-            fake((3 * TP * CAP * SHARD,), None, bf),
+            fake((3 * tp * CAP * H,), None, bf),
+            fake((3 * tp * CAP * (HIDDEN // tp),), None, bf),
             fake((weight_elems,), None, bf),
             fake((H,), None, bf),
             fake((UNUSED_WORDS,), None, cutlass.Int64),
@@ -64,18 +66,22 @@ def unused_buffer(device):
     return _unused[device]
 
 
-def pack(up):
-    """The rank's up shard [448, 3584] BF16 -> FastTail7's zero-padded row-pair tiles
-    (3.5 MiB)."""
+def pack(up, tp=TP):
+    """The rank's up shard [7168 / tp, 3584] BF16 -> FastTail7's zero-padded row-pair
+    tiles (TP16 7 clusters, 3.5 MiB; TP32 4 clusters, rows 224..255 zero)."""
+    shard = HIDDEN // tp
     assert (
-        up.shape == (SHARD, H) and up.is_contiguous() and up.dtype == torch.bfloat16
+        up.shape == (shard, H) and up.is_contiguous() and up.dtype == torch.bfloat16
     ), (up.shape, up.dtype)
-    padded = torch.zeros((7, 8, 64, 2, 32, 8), dtype=up.dtype, device=up.device)
+    n = -(-shard // 64)
+    if n * 64 != shard:
+        up = torch.cat([up, up.new_zeros((n * 64 - shard, H))])
+    padded = torch.zeros((n, 8, 64, 2, 32, 8), dtype=up.dtype, device=up.device)
     padded[:, :, :, :, :28, :].copy_(
-        up.view(7, 64, 8, 2, 28, 8).permute(0, 2, 1, 3, 4, 5)
+        up.view(n, 64, 8, 2, 28, 8).permute(0, 2, 1, 3, 4, 5)
     )
     return (
-        padded.view(7, 8, 32, 2, 2, 32, 2, 4)
+        padded.view(n, 8, 32, 2, 2, 32, 2, 4)
         .permute(0, 1, 2, 4, 6, 5, 7, 3)
         .contiguous()
     )
@@ -90,28 +96,40 @@ def install(rt):
         def __init__(
             self, tp, weight, gamma, eps, ordinal, count, batches, twoshots=(), dcp=1
         ):
+            fast = [
+                b
+                for b in batches
+                if tp in (TP, 32)
+                and b in BATCHES
+                and rt.pub8(tp, b)
+                and b not in twoshots
+                and not rt.shares(tp, b, False)
+            ]
+            # TP32 (k31-gb300 TP32-D): no 32-source WaveMoeTail / MoeTail exists, so
+            # every TP32 batch must be a FastTail7 batch; the base compiles none.
+            own = ()
+            if tp == 32:
+                if set(batches) - set(fast) or max(batches) > 8:
+                    raise ValueError(
+                        "Kimi K3 TP32 MoE tail: only published 5-8 row batches "
+                        f"(FastTail7 tp=32) exist, got {sorted(batches)}"
+                    )
+                own = tuple(fast)
             super().__init__(
-                tp, weight, gamma, eps, ordinal, count, batches, twoshots, dcp=dcp
-            )
+                tp, weight, gamma, eps, ordinal, count, batches, twoshots, dcp=dcp,
+                own=own,
+            )  # fmt: skip
             self.tp16 = {}
-            if tp != TP or (self.wrap and self.wrap > 8):
+            if tp not in (TP, 32) or (self.wrap and self.wrap > 8):
                 if tp == TP:
                     logger.info_once(
                         "Kimi K3 TP16 tail: layer 0 keeps WaveMoeTailExact"
                     )
                 return
-            fast = [
-                b
-                for b in batches
-                if b in BATCHES
-                and rt.pub8(tp, b)
-                and b not in twoshots
-                and not rt.shares(tp, b, False)
-            ]
             if not fast:
                 return
             dev = weight.device
-            self.tp16_up = pack(weight.contiguous())
+            self.tp16_up = pack(weight.contiguous(), tp)
             parity, rearm = ordinal % 3, (ordinal - 1) % count % 3
             self.tp16_const = (
                 flat(self.tp16_up),
@@ -120,8 +138,10 @@ def install(rt):
             )
             self.tp16_par = (Int32(parity), Int32(rearm))
             self.tp16_eps = Float32(eps)
+            # seam re-arm: the first and last MoE layers keep the early re-arm (one-layer parity gap at the wrap)
+            boundary = ordinal % count in (0, count - 1)
             for b in fast:
-                self.tp16[b] = (compiled(b, dev.index), Int32(self.wrap or b))
+                self.tp16[b] = (compiled(b, dev.index, tp, boundary), Int32(self.wrap or b))
             self.tp16_heads = {}
 
         def run(self, box, expanded, weights, shared, code=None, batch=None):
@@ -153,7 +173,11 @@ def install(rt):
             fn, wrap = entry
             if not _LOGGED:
                 _LOGGED.add(1)
-                logger.info("Kimi K3 TP16 tail: FastTail7 in use (batch %d)", batch)
+                logger.info(
+                    "Kimi K3 TP%d tail: FastTail7 in use (batch %d)",
+                    box.latent.tp,
+                    batch,
+                )
             fn(*head, wrap, self.tp16_eps, stream(expanded.device))
 
     rt.MoeTailWeights = MoeTailWeights

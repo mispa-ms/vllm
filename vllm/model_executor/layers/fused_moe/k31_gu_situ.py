@@ -155,10 +155,12 @@ def _gu_weights(se):
     return w_nk, lin.weight_scale
 
 
-def shared_forward(se, x: torch.Tensor) -> torch.Tensor:
+def shared_forward(se, x: torch.Tensor, qa=None) -> torch.Tensor:
     """KimiMLP.forward of an interleaved shared expert: MXFP8 activation
     quantization -> fused gate_up + SiTU + MXFP8 -> down projection on the
-    pre-quantized activation."""
+    pre-quantized activation. `qa`: x's MXFP8 copy from the producer
+    (K31_PF_ATTNRES: the AttnRes epilogue, bitwise the quantizer's
+    output), used instead of quantizing x."""
     from vllm.model_executor.layers.fusion.quant_activation import (
         QuantizedActivation,
         get_input_quant_key,
@@ -169,7 +171,10 @@ def shared_forward(se, x: torch.Tensor) -> torch.Tensor:
 
     w_nk, w_sf = _gu_weights(se)
     x2 = x.reshape(-1, x.shape[-1])
-    aq, asf = mxfp8_e4m3_quantize(x2, is_sf_swizzled_layout=True)
+    if qa is not None:
+        aq, asf = qa.data, qa.scale
+    else:
+        aq, asf = mxfp8_e4m3_quantize(x2, is_sf_swizzled_layout=True)
     q, sf = gate_up_situ_mxfp8(aq, asf, w_nk, w_sf)
     qa = QuantizedActivation(
         data=q,

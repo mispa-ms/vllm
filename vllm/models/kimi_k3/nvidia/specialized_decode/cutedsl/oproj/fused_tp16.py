@@ -50,6 +50,7 @@ import cutlass.cute as cute
 from cutlass import Constexpr, Float32, Int32, Int64, Uint16, Uint32
 
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.mailbox import rearm
+import vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.watchdog as wd
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives import (
     add_rn,
     alloc,
@@ -326,6 +327,7 @@ class FastConsumer(OprojConsumer):
         word of any of them is the sentinel."""
         raw = cute.make_rmem_tensor((count, 4), Uint32)
         ready = Int32(0)
+        wd_t44 = wd.start()
         while ready == 0:
             for r in cutlass.range_constexpr(count):
                 words = poll_load(at(mailbox, first + r, token, h))
@@ -336,6 +338,8 @@ class FastConsumer(OprojConsumer):
                 for j in cutlass.range_constexpr(4):
                     bad = bad | Uint32(raw[r, j] == Uint32(0x80000000))
             ready = Int32(bad == Uint32(0))
+            wd.check(wd_t44, "oproj.fused.poll", src=first, seen=raw[0, 0], address=wd.addr(at(mailbox, first, token, h)))
+        wd.passed("oproj.fused.poll")
         values = cute.make_rmem_tensor(8, Float32)
         for j in cutlass.range_constexpr(4):
             pair = unpack_bf16(raw[0, j])
@@ -361,6 +365,7 @@ class FastConsumer(OprojConsumer):
         flag = flags.iterator + other * 128 + tid
         own = Int32(0)
         done = load_flag(flag)
+        wd_t45 = wd.start()
         while done == 0:
             for r in cutlass.range_constexpr(4):
                 words = poll_load(at(mailbox, first + r, token, h))
@@ -373,6 +378,8 @@ class FastConsumer(OprojConsumer):
                     bad = bad | Uint32(raw[r, j] == Uint32(0x80000000))
             own = Int32(bad == Uint32(0))
             done = own | handed
+            wd.check(wd_t45, "oproj.fused.poll_handed", src=other, seen=raw[0, 0], want=done, address=wd.addr(flag))
+        wd.passed("oproj.fused.poll_handed")
         if own != 0:
             for j in cutlass.range_constexpr(4):
                 pair = unpack_bf16(raw[0, j])

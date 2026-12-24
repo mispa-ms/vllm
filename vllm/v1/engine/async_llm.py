@@ -93,6 +93,7 @@ from vllm.v1.metrics.stats import IterationStats
 logger = init_logger(__name__)
 
 _STAGING_POLL_INTERVAL_S = 0.5
+
 # K31_DEFER_PROMPT_FREE_S > 0: keep the finished request's prompt objects alive for
 # that many seconds after the final output, so the O(prompt length) deallocation of
 # the token-id lists runs after the response stream has closed instead of between the

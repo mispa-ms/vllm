@@ -23,6 +23,21 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 _E8M0_SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 # Inverse of the NVFP4 range: E2M1 max (6) times E4M3 max (448).
 _INV_NVFP4_MAX = tl.constexpr(1.0 / 2688.0)
+# [Kimi K3] prefill staging fast paths.
+# PF-fusion opt-in (K31_PF_STAGE=1): prefill-row launch shape of the NVFP4 staging kernel (prepare_megamoe_nvfp4_inputs).
+# int-39 (integration-9, lead 21:36): default ON for prefill pools (vllm/k31_pool.py); K31_PF_STAGE=0 off.
+from vllm.k31_pool import prefill_default as _k31_prefill_default  # noqa: E402
+
+_K31_PF_STAGE = _k31_prefill_default("K31_PF_STAGE")
+# PF-TAIL opt-in (K31_PF_STAGE2=1): at >= K31_PF_STAGE2_MIN rows (default 512) with a static input scale and no fused
+# shared-expert copy, the activation quantization (XQ) runs in the CuTe DSL kernel k31_stage_nvfp4 (bitwise, about
+# memory-bound) and the routing stage + alphas run in _k31_route_alpha_kernel (BLOCK_M tokens per program; the same
+# _store_topk / EPLB code and alpha arithmetic as the stock kernel, so every output is bitwise).
+_K31_PF_STAGE2 = __import__("os").environ.get("K31_PF_STAGE2", "0") == "1"
+_K31_PF_STAGE2_MIN = int(__import__("os").environ.get("K31_PF_STAGE2_MIN", "512"))
+_K31_PF_STAGE2_BM = int(__import__("os").environ.get("K31_PF_STAGE2_BM", "32"))
+_K31_PF_STAGE2_RW = int(__import__("os").environ.get("K31_PF_STAGE2_RW", "4"))
+_K31_PF_STAGE2_OVL = __import__("os").environ.get("K31_PF_STAGE2_OVL", "1") == "1"   # routing on a side stream
 
 
 @triton.jit
@@ -543,6 +558,101 @@ def _resolve_hidden_quant(hidden_quant: QuantKey, block_k: int) -> tuple[int, bo
     return group_shape.col, scale.dtype in _E8M0_SCALE_DTYPES
 
 
+@triton.jit(do_not_specialize=["num_tokens", "l2_activation_scale", "static_x_scale"])
+def _k31_route_alpha_kernel(
+    topk_ids,
+    topk_weights,
+    is_padding,
+    topk_idx_out,
+    topk_weights_out,
+    logical_to_physical,
+    replica_count,
+    expert_load,
+    record_enabled,
+    num_unpadded_tokens,
+    num_logical,
+    map_stride,
+    num_physical,
+    w2_global_scale,
+    l2_alpha,
+    a2_scales,
+    l1_global_scale,
+    l1_alpha_out,
+    x_scales,
+    topk_ids_stride_m: tl.constexpr,
+    topk_ids_stride_k: tl.constexpr,
+    topk_weights_stride_m: tl.constexpr,
+    topk_weights_stride_k: tl.constexpr,
+    is_padding_stride_m: tl.constexpr,
+    topk_idx_stride_m: tl.constexpr,
+    topk_idx_stride_k: tl.constexpr,
+    topk_weights_out_stride_m: tl.constexpr,
+    topk_weights_out_stride_k: tl.constexpr,
+    num_tokens,
+    l2_activation_scale,
+    static_x_scale,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    STATIC_X: tl.constexpr,
+    ROUTE: tl.constexpr,
+) -> None:
+    """PF-TAIL (K31_PF_STAGE2): the stock NVFP4 staging kernel's routing stage and alpha writes, BLOCK_M tokens per
+    program (the same _store_topk / EPLB code, vectorized over tokens as in _prepare_megamoe_inputs_kernel)."""
+    pid = tl.program_id(0)
+    if l2_alpha is not None:
+        experts = tl.arange(0, BLOCK_E)
+        expert_mask = (experts < num_local_experts) & (pid == 0)
+        alpha = tl.load(w2_global_scale + experts, mask=expert_mask)
+        if a2_scales is not None:
+            a2 = tl.load(a2_scales + experts, mask=expert_mask, other=1.0)
+            tl.store(l2_alpha + experts, alpha * a2, mask=expert_mask)
+        else:
+            tl.store(l2_alpha + experts, alpha * l2_activation_scale, mask=expert_mask)
+        if l1_alpha_out is not None:
+            g1 = tl.load(l1_global_scale + experts, mask=expert_mask)
+            if STATIC_X:
+                g1 = g1 * static_x_scale
+            tl.store(l1_alpha_out + experts, g1, mask=expert_mask)
+        if STATIC_X:
+            if a2_scales is not None:
+                a2_out = tl.load(a2_scales + experts, mask=expert_mask, other=1.0)
+                tl.store(x_scales + experts, a2_out, mask=expert_mask)
+    if ROUTE:
+        token_ids = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        _store_topk(
+            token_ids,
+            token_ids < num_tokens,
+            topk_ids,
+            topk_weights,
+            is_padding,
+            topk_idx_out,
+            topk_weights_out,
+            logical_to_physical,
+            replica_count,
+            expert_load,
+            record_enabled,
+            num_unpadded_tokens,
+            num_logical,
+            map_stride,
+            num_physical,
+            topk_ids_stride_m,
+            topk_ids_stride_k,
+            topk_weights_stride_m,
+            topk_weights_stride_k,
+            is_padding_stride_m,
+            topk_idx_stride_m,
+            topk_idx_stride_k,
+            topk_weights_out_stride_m,
+            topk_weights_out_stride_k,
+            top_k,
+            BLOCK_M,
+            BLOCK_TOPK,
+        )
+
+
 def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
@@ -698,6 +808,35 @@ def prepare_megamoe_inputs(
     )
 
 
+_STAGE2_SIDE = {}
+
+
+class _nullctx:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *a):
+        return False
+
+
+def _stage2_side_stream(device):
+    st = _STAGE2_SIDE.get(device)
+    if st is None:
+        st = _STAGE2_SIDE[device] = torch.cuda.Stream(device=device)
+    return st
+
+
+def _stage2_ok(hidden_states: torch.Tensor, x: torch.Tensor, x_sf: torch.Tensor) -> bool:
+    """K31_PF_STAGE2 layout check (and a one-time import / compile probe; any failure keeps the stock kernel)."""
+    try:
+        from vllm.model_executor.layers.fused_moe import k31_stage_nvfp4
+    except Exception:  # noqa: BLE001
+        return False
+    if not k31_stage_nvfp4.supported(hidden_states, x, x_sf):
+        return False
+    return True
+
+
 def prepare_megamoe_nvfp4_inputs(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -834,14 +973,78 @@ def prepare_megamoe_nvfp4_inputs(
     # Up to 512 tokens each row is split over programs; larger batches fill the
     # GPU with one program per row looping over wider chunks.
     block_h = triton.next_power_of_2(hidden_size)
+    num_warps = 4
     if num_tokens <= 512:
         block_k = min(1024, block_h)
         num_splits = triton.cdiv(hidden_size, block_k)
+    elif _K31_PF_STAGE:
+        # PF-fusion opt-in (K31_PF_STAGE=1): prefill rows use 512-wide chunks on 2 warps (no masked tail chunk at
+        # hidden 3584 = 7 x 512), split over 7 programs per token up to 4096 rows. Launch shape only: each program
+        # runs the same per-value arithmetic on a disjoint chunk, so the staged values are bitwise the stock ones
+        # (1-GPU check at 2048 / 8192 rows: 30.4 -> 21.2 us, 84.6 -> 58.0 us).
+        block_k = min(512, block_h)
+        num_splits = triton.cdiv(hidden_size, block_k) if num_tokens <= 4096 else 1
+        num_warps = 2
     else:
         block_k = min(2048, block_h)
         num_splits = 1
     if stage == "route":
         num_splits = 1
+    if (_K31_PF_STAGE2 and stage != "route" and static_x and shared_x is None and num_tokens >= _K31_PF_STAGE2_MIN
+            and _stage2_ok(hidden_states, x, x_sf)):
+        # PF-TAIL: routing + alphas in _k31_route_alpha_kernel (BLOCK_M tokens per program), activations in the
+        # CuTe DSL kernel k31_stage_nvfp4
+        from vllm.model_executor.layers.fused_moe import k31_stage_nvfp4
+
+        route = stage != "x"
+        bm = _K31_PF_STAGE2_BM
+        main = torch.cuda.current_stream()
+        side = _stage2_side_stream(hidden_states.device) if (_K31_PF_STAGE2_OVL and route) else None
+        if side is not None:
+            # the routing launch (EPLB map + atomic load record: latency / atomic bound, ~19 us in-server at 8192
+            # rows) runs beside the XQ kernel (memory bound); the outputs are disjoint, so the bytes are unchanged
+            side.wait_stream(main)
+        with torch.cuda.stream(side) if side is not None else _nullctx():
+            _k31_route_alpha_kernel[(triton.cdiv(num_tokens, bm) if route else 1,)](
+                topk_ids,
+                topk_weights,
+                is_padding,
+                topk_idx_out,
+                topk_weights_out,
+                *_eplb_kernel_args(eplb_state),
+                w2_global_scale,
+                l2_alpha,
+                a2_scales,
+                l1_global_scale,
+                l1_alpha_out,
+                x_scales,
+                topk_ids.stride(0),
+                topk_ids.stride(1),
+                topk_weights.stride(0),
+                topk_weights.stride(1),
+                is_padding.stride(0) if is_padding is not None else 0,
+                topk_idx_out.stride(0),
+                topk_idx_out.stride(1),
+                topk_weights_out.stride(0),
+                topk_weights_out.stride(1),
+                num_tokens,
+                l2_activation_scale,
+                float(static_x_scale),
+                top_k,
+                num_local_experts,
+                BLOCK_M=bm,
+                BLOCK_TOPK=triton.next_power_of_2(top_k),
+                BLOCK_E=triton.next_power_of_2(max(num_local_experts, 1)),
+                STATIC_X=static_x,
+                ROUTE=route,
+                num_warps=_K31_PF_STAGE2_RW,
+            )
+        k31_stage_nvfp4.stage_x_nvfp4(hidden_states, x, x_sf, float(static_x_scale))
+        if side is not None:
+            main.wait_stream(side)
+            for t in (topk_ids, topk_weights, topk_idx_out, topk_weights_out):
+                t.record_stream(side)
+        return
     # One program even without tokens, to write l2_alpha.
     grid = (max(num_tokens, 1), num_splits)
     _prepare_megamoe_nvfp4_inputs_kernel[grid](
@@ -894,5 +1097,5 @@ def prepare_megamoe_nvfp4_inputs(
         STATIC_X=static_x,
         ROUTE=stage != "x",
         XQ=stage != "route",
-        num_warps=4,
+        num_warps=num_warps,
     )

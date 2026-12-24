@@ -11,6 +11,7 @@ partial chunk to its column owner, whose WaveMoeTail CTAs sum and multicast it."
 
 import os
 from functools import cache
+from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -19,10 +20,11 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table, low_latency, tp16_low_latency, low_latency_on
+from ..common.policy import STEP_CAP, W112, W112_ROWS, batch_table, low_latency, tp16_low_latency, low_latency_on
 from ..common.twoshot import TwoShot
 from ..oproj.prepared import OprojMailbox
 from .tail import MoeTail, WaveMoeTail, WaveMoeTailExact, WaveMoeTailLate
@@ -50,7 +52,7 @@ UMMA = {8: "9-64:1", 16: "33-64:1"}
 # W112: the TP8 full step's 65-112 rows run the published tcgen05 tail too,
 # releasing the next AttnRes at entry.
 if W112:
-    UMMA[8], EARLY[8] = "9-112:1", "1-112:1"
+    UMMA[8], EARLY[8] = f"9-{W112_ROWS}:1", f"1-{W112_ROWS}:1"
 # Front-mode MoeTail batches per (TP size, DCP size). TAIL_GATE: one CTA barrier
 # between the CTA's front tasks (routed finalize, shared-shard stores) and its
 # latent/RS poll. POLL_NS: the latent/RS poll's sleep between rounds, ns (absent:
@@ -70,6 +72,9 @@ POLL_NS = {(16, 16): "5-8:0"}
 _on = lambda name: os.environ.get(name, "0") == "1"
 _ll = lambda name: low_latency(name) == "1"
 PUB8 = {16: "5-8:1" if _ll("K31_PUB8") else ""}
+# TP32 (k31-gb300 TP32-D): the same published B5-8 path; FastTail7(tp=32) polls the
+# 32 latent / RS sources (one-shot latent all-reduce, as TP16).
+PUB8[32] = PUB8[16]
 PUB8_POLL_NS = 0 if _on("K31_PUB8_POLL0") else None
 # K31_PUB8_RSWARP=1: a ninth warp polls its RS rows from entry (same sums).
 PUB8_RS_WARP = _on("K31_PUB8_RSWARP")
@@ -103,6 +108,13 @@ if low_latency_on("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS") and T8T[8]:
 # (WaveMoeTail.late; not the same bits as normalize-first). Default on with
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
 LATE = {8: "17-40:1"} if _ll("K31_S23DR") else {}
+# VLLM_KIMI_K3_TP16_WIDE_VERIFY: the tails of TP16 verify steps of two to four requests
+# take the tcgen05 up projection with the late scale (MXFP4 DCP16 layer, us, B16 / B24 /
+# B32: -1.4 / -0.7 / -0.2) and the T8T_POLL0 and T8T_VOTE polls (-0.3 / -0.7 / -1.8).
+if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY:
+    _wide = "16:1,24:1,32:1"
+    UMMA[16], LATE[16] = f"{_wide},{UMMA[16]}", _wide
+    T8T_POLL0[16] = T8T_VOTE[16] = _wide
 
 
 def late(tp, batch):
@@ -116,7 +128,7 @@ def flat(t):
 def pub8(tp, batch):
     """TP16 B<=8 batch on the published path (`PUB8`), run by WaveMoeTailExact."""
     table = batch_table(PUB8.get(tp, ""))
-    return tp == 16 and batch <= 8 and bool(table.get(batch, 0))
+    return tp in (16, 32) and batch <= 8 and bool(table.get(batch, 0))
 
 
 # K31_DR16=1: TP16 published 8-row tails (`PUB8`, one request at k = 7) run
@@ -148,16 +160,16 @@ def direct(tp, batch, twoshot=False):
 
 
 def published_vote(tp, batch, twoshot=False):
-    """TP8 published batch whose polls end by a warp vote (`T8T_VOTE`)."""
+    """Published batch whose polls end by a warp vote (`T8T_VOTE`)."""
     table = batch_table(T8T_VOTE.get(tp, ""))
-    on = tp == 8 and not twoshot and bool(table.get(batch, 0))
+    on = not twoshot and bool(table.get(batch, 0))
     return on and published(tp, batch)
 
 
 def published_poll_ns(tp, batch):
-    """TP8 published batch's poll sleep in ns (`T8T_POLL0`: 0), or None."""
+    """Published batch's poll sleep in ns (`T8T_POLL0`: 0), or None."""
     table = batch_table(T8T_POLL0.get(tp, ""))
-    on = tp == 8 and published(tp, batch) and bool(table.get(batch, 0))
+    on = published(tp, batch) and bool(table.get(batch, 0))
     return 0 if on else None
 
 
@@ -307,8 +319,10 @@ class MoeTailWeights:
     `dcp`: the deployment's DCP size (the TAIL_GATE / POLL_NS key)."""
 
     def __init__(
-        self, tp, weight, gamma, eps, ordinal, count, batches, twoshots=(), dcp=1
-    ):
+        self, tp, weight, gamma, eps, ordinal, count, batches, twoshots=(), dcp=1,
+        own=(),
+    ):  # fmt: skip
+        # ``own``: batches a subclass compiles itself (TP32: FastTail7 tp=32).
         self.weight, self.gamma = weight, gamma
         # Three parities rotate over the model's MoE layers; each launch re-arms the
         # previous MoE layer's slots of its batch (wrapping across decode steps, where
@@ -338,6 +352,8 @@ class MoeTailWeights:
             self.umma_map = tensor_maps([spec], weight.device)
             self.umma_views = (to_cute(self.umma_map, 64), self.views[1])
         for b in batches:  # WaveMoeTail reads the shard directly, not by TMA
+            if b in own:
+                continue
             twoshot = b in twoshots
             mode = "twoshot" if twoshot else "publish" if published(tp, b) else "front"
             views = self.views if mode == "front" else (flat(weight), self.views[1])
@@ -357,7 +373,7 @@ class MoeTailWeights:
                     b,
                     DR16_MODE,
                 )
-            if mode != "front" and tp == 8:  # T8T: only TP8 published tails
+            if mode != "front":  # T8T: only published tails
                 direct8 = direct(tp, b, twoshot)
                 sleep8 = published_poll_ns(tp, b)
                 vote8 = published_vote(tp, b, twoshot)
@@ -383,6 +399,14 @@ class MoeTailWeights:
         if share:
             rows += (flat(box.twoshot.gather if twoshot else box.reduced),)
         code(*args, *views, *rows, stream(expanded.device))
+
+
+def tail_contract(tp, rank, rms_eps):
+    """What PreparedTail reads from the stock latent-tail op (contract.tp_size,
+    contract.rms_eps, rank), for widths where that op is not built (TP32; the stock
+    op is TP 8/16 only, and eager steps keep the default latent path there)."""
+    contract = SimpleNamespace(tp_size=tp, rms_eps=float(rms_eps))
+    return SimpleNamespace(contract=contract, rank=rank)
 
 
 class PreparedTail:

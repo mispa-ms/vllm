@@ -1097,6 +1097,23 @@ class RSWAManager(FullAttentionManager):
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
 
 
+def k31_swa_ring_tokens() -> int:
+    """VLLM_K31_SWA_RING=<R> (opt-in, PD decode pools): keep every
+    running request's drafter sliding-window KV in a decode-local R-token ring
+    (worker side: vllm/v1/worker/gpu/k31_swa_ring.py) instead of pool blocks.
+    The scheduler keeps allocating the drafter (DFlashSlidingWindowManager)
+    groups' blocks as usual until a request's first step on this engine has
+    completed (they are the staging blocks a P->D push / store load lands in,
+    and the worker copies the window out of them before that step's forward),
+    then frees them and allocates no more for the request. 0 / unset = off."""
+    import os
+
+    try:
+        return max(0, int(os.environ.get("VLLM_K31_SWA_RING", "0") or 0))
+    except ValueError:
+        return 0
+
+
 class SlidingWindowManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -1709,9 +1726,81 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         # and external, until `cache_blocks` passes it. Blocks the hit did not
         # take from this cache may hold tokens the request never wrote.
         self._hit_end_block: dict[str, int] = {}
+        # VLLM_K31_SWA_RING (opt-in, PD decode pools): the drafter's
+        # window of a running request lives in the worker's ring
+        # (vllm/v1/worker/gpu/k31_swa_ring.py) once its first step on this
+        # engine has completed; its pool blocks are then only staging blocks.
+        self.k31_ring = k31_swa_ring_tokens() > 0
+        # Requests whose window lives in the ring (no pool blocks).
+        self._k31_ring_engaged: set[str] = set()
+
+    # ------------------------------------------------- VLLM_K31_SWA_RING
+    def k31_ring_release(self, request_id: str) -> int:
+        """Free the request's staging blocks once its first step has completed
+        (the worker copied the window into the ring before that step's forward)
+        and stop allocating for it. Idempotent; returns the blocks freed."""
+        if not self.k31_ring or request_id in self._k31_ring_engaged:
+            return 0
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None:
+            return 0
+        null = self._null_block
+        freed = [b for b in reversed(blocks) if not b.is_null]
+        blocks[:] = [null] * len(blocks)
+        self.num_cached_block[request_id] = len(blocks)
+        self._num_null_prefix_blocks[request_id] = len(blocks)
+        self._hit_end_block.pop(request_id, None)
+        self._partial_hit_reqs.pop(request_id, None)
+        self._k31_ring_engaged.add(request_id)
+        if freed:
+            self.block_pool.free_blocks(freed)
+        return len(freed)
+
+    def _k31_in_ring(self, request_id: str) -> bool:
+        return self.k31_ring and request_id in self._k31_ring_engaged
+
+    def get_num_blocks_to_allocate(self, request_id: str, *args, **kwargs) -> int:
+        if self._k31_in_ring(request_id):
+            return 0
+        return super().get_num_blocks_to_allocate(request_id, *args, **kwargs)
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        if self._k31_in_ring(request_id):
+            # Keep the table positional (null-padded) so length-based logic
+            # holds; the worker addresses this request's window by its ring row.
+            req_blocks = self.req_to_blocks[request_id]
+            need = cdiv(num_tokens, self.block_size) - len(req_blocks)
+            if need > 0:
+                req_blocks.extend([self._null_block] * need)
+                self.num_cached_block[request_id] = len(req_blocks)
+                self._num_null_prefix_blocks[request_id] = len(req_blocks)
+            return []
+        return super().allocate_new_blocks(
+            request_id, num_tokens, num_tokens_main_model
+        )
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        if self._k31_in_ring(request_id):
+            return
+        super().remove_skipped_blocks(
+            request_id, processed_computed_tokens, num_prompt_tokens
+        )
+
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+        if self._k31_in_ring(request_id):
+            return 0
+        return super().get_num_blocks_to_reserve(request_id, num_tokens)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._hit_end_block.pop(request_id, None)
+        self._k31_ring_engaged.discard(request_id)
         return super().pop_blocks_for_free(request_id)
 
     def _has_partial_local_hit(
@@ -1737,6 +1826,8 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        if self._k31_in_ring(request.request_id):
+            return
         super().cache_blocks(
             request,
             num_tokens,
@@ -2364,6 +2455,10 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # K31_R2D_KFREE: running requests whose state lives
+        # in the worker's R2d node regions (blocks released; nothing allocated or
+        # cached for them until they are freed / preempted).
+        self._k31_kfree_released: set[str] = set()
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2554,12 +2649,46 @@ class MambaManager(SingleTypeKVCacheManager):
             else last_block
         )
 
+    def k31_kfree_release(self, request_id: str) -> list[KVCacheBlock]:
+        """K31_R2D_KFREE: the request's state moved into the worker's R2d node
+        regions in a completed step; null its blocks and hand them back (the
+        caller frees them, fenced on the in-flight step) and stop allocating,
+        checkpointing and caching for it. Idempotent."""
+        if request_id in self._k31_kfree_released:
+            return []
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None:
+            return []
+        null = self._null_block
+        # Allocation order, like pop_blocks_for_free (callers free reversed).
+        freed = [b for b in blocks if b is not null and not b.is_null]
+        blocks[:] = [null] * len(blocks)
+        self._k31_kfree_released.add(request_id)
+        self._partial_hit_reqs.pop(request_id, None)
+        if self.prefix_caching:
+            self.last_state_block_idx.pop(request_id, None)
+            self._num_retired_blocks.pop(request_id, None)
+            self._decode_resume_blocks.pop(request_id, None)
+            self._mid_block_states.pop(request_id, None)
+            self._producer_partial_tail_reqs.pop(request_id, None)
+            self._pending_boundary_state_offloads = [
+                entry
+                for entry in self._pending_boundary_state_offloads
+                if entry[0] != request_id
+            ]
+        return freed
+
+    def k31_kfree_is_released(self, request_id: str) -> bool:
+        return request_id in self._k31_kfree_released
+
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
+        if request_id in self._k31_kfree_released:  # K31_R2D_KFREE
+            return
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
@@ -2679,6 +2808,8 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
     ) -> int:
+        if request_id in self._k31_kfree_released:  # K31_R2D_KFREE
+            return 0
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -2756,6 +2887,20 @@ class MambaManager(SingleTypeKVCacheManager):
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
+        if request_id in self._k31_kfree_released:
+            # K31_R2D_KFREE: keep the table positional (null-padded) so
+            # length-based logic holds; the worker addresses this request's
+            # state through its R2d regions / scratch block.
+            req_blocks = self.req_to_blocks[request_id]
+            n = num_tokens_main_model if self.prefix_caching else num_tokens
+            need = (
+                cdiv(n, self.block_size)
+                + self.num_speculative_blocks
+                - len(req_blocks)
+            )
+            if need > 0:
+                req_blocks.extend([self._null_block] * need)
+            return []
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -2771,7 +2916,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
-            req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
+            req_blocks = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
             num_required_blocks = (
@@ -2883,6 +3028,8 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> tuple[int, KVCacheBlock] | None:
         """Skip any mid-block input slot crossed by this prefill chunk and
         allocate/cache its detached checkpoint, returning `(offset, block)`."""
+        if request is not None and request.request_id in self._k31_kfree_released:
+            return None  # K31_R2D_KFREE: no pool block holds its state
         prompt_tokens = (
             request.num_prompt_tokens if request is not None else num_prompt_tokens
         )
@@ -3017,6 +3164,7 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._k31_kfree_released.discard(request_id)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
@@ -3067,6 +3215,8 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        if request.request_id in self._k31_kfree_released:
+            return  # K31_R2D_KFREE: decode-time states live in the R2d regions
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
@@ -3107,6 +3257,8 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state."""
+        if request.request_id in self._k31_kfree_released:
+            return  # K31_R2D_KFREE: no pool blocks hold its states
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(

@@ -83,6 +83,48 @@ def _norm_tags_kernel(
     tl.store(out_ptr + row * P + cols, (x * r * w).to(tl.bfloat16), mask=mask)
 
 
+@triton.jit
+def _poll8(ptr, tag):
+    # Each aligned int64 carries both the epoch and the sum. Issue all eight
+    # independent loads without a per-rank branch. Discard the entire sample
+    # on any tag mismatch. Add in TP rank order, exactly as the serial path.
+    valid = tag == tag
+    s = 0.0
+    for k in tl.static_range(8):
+        word = tl.load(ptr + k, volatile=True)
+        valid = valid & (((word >> 32) & 0xFFFFFFFF) == tag)
+        v = (word & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
+        s = v if k == 0 else s + v
+    return valid, s
+
+
+@triton.jit
+def _norm_poll8_kernel(
+    y_ptr,
+    words_ptr,
+    epoch_ptr,
+    w_ptr,
+    out_ptr,
+    stride,
+    hidden,
+    eps,
+    P: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tag = tl.load(epoch_ptr) & 0xFFFFFFFF
+    base = words_ptr + row * 8
+    valid, s = _poll8(base, tag)
+    while valid == 0:
+        valid, s = _poll8(base, tag)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < P
+    x = tl.load(y_ptr + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    r = libdevice.rsqrt(libdevice.div_rn(s, hidden) + eps)
+    tl.store(out_ptr + row * P + cols, (x * r * w).to(tl.bfloat16), mask=mask)
+
+
 def partial_sumsq(y):
     """Each row's FP32 sum of squares over its P columns: y [G, P] BF16 -> [G]."""
     import torch
@@ -116,7 +158,7 @@ def norm_slice(y, sumsq, weight, eps, hidden):
     return out
 
 
-def norm_slice_tags(y, words, epoch, weight, eps, hidden, tp):
+def norm_slice_tags(y, words, epoch, weight, eps, hidden, tp, *, poll8=False, logical_batch=None):
     """`norm_slice` with the row sums of squares read from MegaMoE's tagged words
     (`words` int64 [rows * tp], row j rank k at j * tp + k; `epoch` int64 [1]): it
     waits for this launch's tag and adds the tp partials in rank order (FP32)."""
@@ -124,6 +166,68 @@ def norm_slice_tags(y, words, epoch, weight, eps, hidden, tp):
 
     g, p = y.shape
     out = torch.empty(g, p, device=y.device, dtype=torch.bfloat16)
+    # Only the folded hybrid TP8 graph can opt into the grouped read.
+    # Each load contains its own payload. The up-projection's TP all-reduce
+    # follows consumption on every peer before the mailbox can be reused.
+    if (
+        poll8
+        and (p, tp, hidden) == (448, 8, 3584)
+        and (
+            (logical_batch is None and g == 48)
+            or (logical_batch, g)
+            in (
+                (1, 8),
+                (2, 16),
+                (3, 24),
+                (4, 24),
+                (5, 32),
+                (6, 40),
+                (7, 48),
+                (8, 48),
+                (9, 56),
+                (10, 64),
+                (11, 72),
+                (12, 72),
+                (13, 80),
+                (14, 88),
+                (15, 96),
+                (16, 96),
+            )
+            or (
+                logical_batch in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+                and g == logical_batch * 8
+            )
+        )
+        and y.is_cuda
+        and y.device == weight.device == words.device == epoch.device
+        and y.dtype == weight.dtype == torch.bfloat16
+        and y.is_contiguous()
+        and weight.is_contiguous()
+        and weight.numel() == p
+        and words.dtype == epoch.dtype == torch.int64
+        and words.is_contiguous()
+        and words.numel() >= g * tp
+        and epoch.numel() == 1
+        and words.data_ptr() % 8 == epoch.data_ptr() % 8 == 0
+    ):
+        from vllm.v1.worker.gpu import k31_ab
+
+        if logical_batch is None:
+            k31_ab.note("ax17_ntag_t48")
+        _norm_poll8_kernel[(g,)](
+            y,
+            words,
+            epoch,
+            weight,
+            out,
+            y.stride(0),
+            float(hidden),
+            eps,
+            P=p,
+            BLOCK=512,
+            num_warps=1,
+        )
+        return out
     _norm_tags_kernel[(g,)](
         y,
         words,

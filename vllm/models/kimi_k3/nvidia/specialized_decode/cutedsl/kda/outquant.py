@@ -17,9 +17,11 @@ the reference quantizer's operations per value, so codes and scales are bitwise
 the reference's. The scales use FlashInfer's 128x4-swizzled layout (rows padded
 to 128, scale columns to 4), which the MXFP8 linear consumes."""
 
-from cutlass import Float32, Uint32
+import cutlass
+import cutlass.cute as cute
+from cutlass import BFloat16, Float32, Uint8, Uint32
 
-from ..common.primitives import asm
+from ..common.primitives import asm, float_bits
 
 
 @asm((Uint32, Float32), pure=True)
@@ -37,6 +39,22 @@ def mx_scale(amax: Float32):
     code += "selp.u32 kr, 0, kr, kz; mov.b32 $0, kr; "
     code += "setp.eq.u32 ki, kr, 0; sub.s32 kne, 254, kr; max.s32 kne, kne, 0; "
     code += "shl.b32 kv, kne, 23; mov.b32 $1, kv; @ki mov.b32 $1, 0; }"
+    return code, "=r,=f,f", (amax,)
+
+
+@asm((Uint32, Float32), pure=True)
+def bf16_mx_scale(amax: Float32):
+    """E8M0 scale and inverse for a nonnegative, BF16-rounded warp maximum.
+
+    448 = 1.75 * 2**8. Adding 31 BF16 mantissa units carries into the
+    exponent exactly for mantissas 97..127. warp_abs_max excludes NaNs.
+    """
+    code = "{ .reg .u32 a, e, v; .reg .pred inf, zero; "
+    code += "mov.b32 a, $2; setp.eq.u32 inf, a, 0x7f800000; "
+    code += "add.u32 e, a, 0x001f0000; shr.u32 e, e, 23; "
+    code += "sub.s32 e, e, 8; max.s32 e, e, 0; @inf mov.u32 e, 254; "
+    code += "setp.eq.u32 zero, e, 0; sub.u32 v, 254, e; shl.b32 v, v, 23; "
+    code += "mov.b32 $0, e; mov.b32 $1, v; @zero mov.b32 $1, 0; }"
     return code, "=r,=f,f", (amax,)
 
 
@@ -83,3 +101,32 @@ def scale_index(row, col, cols):
 def scale_bytes(rows, dim):
     """Size of the swizzled scales of `rows` rows of `dim` values."""
     return (rows + 127) // 128 * 128 * padded_cols(dim)
+
+
+@asm(Float32)
+def warp_abs_max(value):
+    """Unsigned max on absolute FP32 bits. Ignore NaNs as in the MXFP8 packer."""
+    return (
+        "{ .reg .u32 a; .reg .pred nan; mov.b32 a, $1; "
+        "and.b32 a, a, 0x7fffffff; setp.gt.u32 nan, a, 0x7f800000; "
+        "@nan mov.u32 a, 0; redux.sync.max.u32 a,a,0xffffffff; "
+        "mov.b32 $0, a; }",
+        "=f,f",
+        (Float32(value),),
+    )
+
+
+@cute.jit
+def emit_mx(args, row, col, result, fast_scale: cutlass.Constexpr):
+    """One warp writes a 32-value block. The fixed-width buffer owns zero padding."""
+    value = Float32(BFloat16(result))
+    amax = warp_abs_max(value)
+    if cutlass.const_expr(fast_scale):
+        exponent, inv = bf16_mx_scale(amax)
+    else:
+        exponent, inv = mx_scale(amax)
+    word = Uint32(float_bits(value)) >> 16
+    pair = bf16x2_e4m3x2(word, inv)
+    args[22][row, col] = Uint8(pair & 255)
+    if col % 32 == 0:
+        args[23][scale_index(row, col // 32, 48)] = Uint8(exponent)

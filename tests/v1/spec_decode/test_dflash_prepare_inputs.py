@@ -33,10 +33,11 @@ def _run_prepare(
     draft_dcp_size: int | None = None,
     num_scheduled_tokens: int = 4,
     attn_groups: list | None = None,
-    # More draft KV groups: (block table values, block size) each.
-    extra_groups: tuple[tuple[list[int], int], ...] = (),
     draft_temperature: float | None = None,
+    second_group: tuple[int, list[int]] | None = None,
+    one_launch: bool = False,
 ):
+    # `second_group`: (block size, block table) of a second draft KV cache group.
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
     max_num_tokens = 16
@@ -60,15 +61,14 @@ def _run_prepare(
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32, device=device),
         idx_mapping=torch.tensor([2], dtype=torch.int32, device=device),
     )
-    num_groups = 1 + len(extra_groups)
     query_slot_mapping = torch.full(
-        (num_groups, max_num_tokens), -2, dtype=torch.int64, device=device
+        (max_num_tokens,), -2, dtype=torch.int64, device=device
     )
     context_positions = torch.full(
         (max_num_tokens,), -1, dtype=torch.int64, device=device
     )
     context_slot_mapping = torch.full(
-        (num_groups, max_num_tokens), -2, dtype=torch.int64, device=device
+        (max_num_tokens,), -2, dtype=torch.int64, device=device
     )
     sample_indices = torch.full(
         (max_num_reqs * num_speculative_steps,),
@@ -90,10 +90,12 @@ def _run_prepare(
     input_seeds = torch.tensor([0, 0, 17, 0], dtype=torch.int64, device=device)
     last_sampled = torch.tensor([0, 0, 99, 0], dtype=torch.int64, device=device)
     next_prefill_tokens = torch.zeros_like(last_sampled)
-    block_tables = [
-        torch.tensor([values], dtype=torch.int32, device=device)
-        for values in (block_table_values, *(g[0] for g in extra_groups))
-    ]
+    group_tables = [(4, block_table_values)]
+    if second_group is not None:
+        group_tables.append(second_group)
+    num_groups = len(group_tables)
+    query_slot_mappings = torch.stack([query_slot_mapping] * num_groups)
+    context_slot_mappings = torch.stack([context_slot_mapping] * num_groups)
 
     class InputsPrepared(Exception):
         pass
@@ -102,7 +104,8 @@ def _run_prepare(
         vllm_config=VllmConfig(),
         input_buffers=input_buffers,
         context_positions=context_positions,
-        _context_slot_mappings=context_slot_mapping,
+        _context_slot_mappings=context_slot_mappings,
+        device=device,
         sample_indices=sample_indices,
         sample_pos=sample_pos,
         sample_idx_mapping=sample_idx_mapping,
@@ -119,11 +122,14 @@ def _run_prepare(
         draft_kv_cache_group_ids=list(range(num_groups)),
         _layer_group_idx=None,
         attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]]
-        + [[SimpleNamespace(kernel_block_stride=0)]] * len(extra_groups),
+        * num_groups,
         block_tables=SimpleNamespace(
-            slot_mappings=query_slot_mapping,
-            input_block_tables=block_tables,
-            block_sizes=[4, *(g[1] for g in extra_groups)],
+            slot_mappings=query_slot_mappings,
+            input_block_tables=[
+                torch.tensor([ids], dtype=torch.int32, device=device)
+                for _, ids in group_tables
+            ],
+            block_sizes=[size for size, _ in group_tables],
             cp_rank=cp_rank,
             cp_size=cp_size,
             cp_interleave=cp_interleave,
@@ -137,6 +143,10 @@ def _run_prepare(
         max_model_len=128,
         sample_from_anchor=True,
         context_kv_only=False,
+        _prep1_check_due=lambda: False,
+    )
+    draft._dflash_prep1_tables = lambda: (
+        DFlashSpeculator._dflash_prep1_tables(draft) if one_launch else None
     )
     with (
         patch(
@@ -162,11 +172,11 @@ def _run_prepare(
     torch.accelerator.synchronize()
     return SimpleNamespace(
         input_buffers=input_buffers,
-        query_slot_mapping=query_slot_mapping[0].cpu(),
-        group_query_slot_mapping=query_slot_mapping.cpu(),
+        query_slot_mapping=query_slot_mappings[0].cpu(),
+        query_slot_mappings=query_slot_mappings.cpu(),
+        context_slot_mappings=context_slot_mappings.cpu(),
         context_positions=context_positions.cpu(),
-        context_slot_mapping=context_slot_mapping[0].cpu(),
-        group_context_slot_mapping=context_slot_mapping.cpu(),
+        context_slot_mapping=context_slot_mappings[0].cpu(),
         sample_indices=sample_indices.cpu(),
         sample_pos=sample_pos.cpu(),
         sample_idx_mapping=sample_idx_mapping.cpu(),
@@ -248,26 +258,6 @@ def test_prepare_dflash_inputs_slots_step_by_block_stride():
     assert out.query_slot_mapping[:3].tolist() == [80, 81, 82]
 
 
-def test_prepare_dflash_inputs_fills_every_kv_group():
-    # One launch prepares every draft KV group: each group's slots come from its
-    # own block table and page size; the shared inputs are the same as with one.
-    out = _run_prepare(
-        target_positions=[10, 11, 12, 13],
-        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
-        extra_groups=(([0, 5, 6, 7], 8),),
-    )
-
-    assert out.context_slot_mapping[:2].tolist() == [30, 31]
-    assert out.query_slot_mapping[:3].tolist() == [32, 33, 34]
-    group = out.group_context_slot_mapping[1]
-    assert group[:4].tolist() == [42, 43, PAD_SLOT_ID, PAD_SLOT_ID]
-    assert out.group_query_slot_mapping[1][:3].tolist() == [44, 45, 46]
-    assert (out.group_query_slot_mapping[1][3:] == PAD_SLOT_ID).all()
-    assert out.input_buffers.input_ids[:3].cpu().tolist() == [99, 123, 123]
-    assert out.input_buffers.positions[:3].cpu().tolist() == [12, 13, 14]
-    assert out.sample_idx_mapping[:3].tolist() == [2, 2, 2]
-
-
 def test_prepare_dflash_inputs_never_writes_the_null_block():
     # The valid context uses logical block 0 and the replacement query uses
     # logical block 1. Both map to the null block and must remain unwritable.
@@ -299,6 +289,41 @@ def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
     )
 
     assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA kernel")
+@pytest.mark.parametrize(
+    "target_positions, tables",
+    [
+        # Evicted (null) blocks in one group only.
+        ([10, 11, 12, 13], ([0, 0, 7, 8, 9, 10, 11, 12], [0, 21, 22, 23])),
+        # The last query row is past the 128-token context limit.
+        ([124, 125, 126, 127], (list(range(9, 41)), list(range(50, 66)))),
+    ],
+)
+def test_one_launch_prepare_matches_the_per_group_loop(target_positions, tables):
+    loop, one = (
+        _run_prepare(
+            target_positions=target_positions,
+            block_table_values=tables[0],
+            second_group=(8, tables[1]),
+            one_launch=one_launch,
+        )
+        for one_launch in (False, True)
+    )
+    for name in (
+        "query_slot_mappings",
+        "context_slot_mappings",
+        "context_positions",
+        "sample_indices",
+        "sample_pos",
+        "sample_idx_mapping",
+        "temperature",
+        "seeds",
+    ):
+        assert torch.equal(getattr(one, name), getattr(loop, name)), name
+    for name, got in vars(one.input_buffers).items():
+        assert torch.equal(got, getattr(loop.input_buffers, name)), name
 
 
 def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():

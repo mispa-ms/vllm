@@ -256,6 +256,18 @@ def mla_q_absorb_quant_pad(
     num_tokens, num_heads, qk_nope_dim = q_nope.shape
     w_heads, w_p, nope_dim = w_uk_t.shape
     rope_dim = q_pe.shape[-1]
+    from vllm.v1.attention.ops import k31_qabs
+
+    if (
+        k31_qabs.ENABLED
+        and num_tokens >= k31_qabs.MIN_TOKENS
+        and k31_qabs.supported(q_nope, q_pe, w_uk_t)
+    ):
+        # PF-K3 K31_PF_QABS (prefill rows): same bits (see
+        # k31_qabs.py), lower energy at the cap.
+        return k31_qabs.mla_q_absorb_quant_pad(
+            q_nope, q_pe, w_uk_t, scale, padded_heads
+        )
     assert (w_heads, w_p) == (num_heads, qk_nope_dim)
     assert q_pe.shape[:2] == (num_tokens, num_heads)
     assert q_nope.stride(-1) == 1 and q_pe.stride(-1) == 1

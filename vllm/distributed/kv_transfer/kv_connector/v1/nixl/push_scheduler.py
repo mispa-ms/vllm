@@ -32,6 +32,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.v1 import k31_push_f1
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
@@ -117,6 +118,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 "NixlPushConnector: announcing prefill blocks on the step after "
                 "their last chunk."
             )
+        if vllm_config.kv_transfer_config.kv_role != "kv_consumer":
+            k31_push_f1.log_boot("scheduler")
         # Prefill-only requests (max_tokens == 1) that may be announced early.
         self._early_candidates: dict[ReqId, Request] = {}
         # Requests whose last prefill chunk is in the step just built.
@@ -333,7 +336,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                     )
                 self._newly_finished_push_blocks[request.request_id] = block_ids
                 if (transfer_id := get_transfer_id(params)) is not None:
-                    self._newly_finished_transfer_ids[request.request_id] = transfer_id
+                    self._newly_finished_transfer_ids[request.request_id] = (
+                        transfer_id
+                    )
         elif early_blocks is not None:
             self._early_revoked.add(request.request_id)
 
@@ -404,6 +409,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             meta.push_finished_kv_checksums = (
                 scheduler_output.kv_checksums_to_send or {}
             )
+
+        if k31_push_f1.ENABLED and meta.push_finished_blocks:
+            # Decided on the scheduler's clock, so every PP stage's worker takes
+            # the same arm for a request.
+            now = time.time()
+            meta.k31_f1_reqs = {
+                r for r in meta.push_finished_blocks if k31_push_f1.f1_on(r, now)
+            }
 
         return meta
 

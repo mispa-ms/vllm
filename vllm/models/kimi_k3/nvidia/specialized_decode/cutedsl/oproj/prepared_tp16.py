@@ -67,8 +67,10 @@ def install(cls):
     publish), route B8 calls to it."""
     base_init, base_bind, base_run = cls.__init__, cls.bind_ahead, cls.run
 
-    def __init__(self, decoder, mailbox, batches, mla, front=None, twoshot=None):
-        base_init(self, decoder, mailbox, batches, mla, front, twoshot)
+    def __init__(
+        self, decoder, mailbox, batches, mla, front=None, twoshot=None, **options
+    ):
+        base_init(self, decoder, mailbox, batches, mla, front, twoshot, **options)
         self.tp16 = None
         shape = self.shapes.get(B)
         if mailbox.tp != TP or shape is None:
@@ -113,10 +115,10 @@ def install(cls):
             _say("FastFused ahead (next-layer AttnRes statistics) in use")
         return bound
 
-    def run(self, local, prefix, blocks, out):
+    def run(self, local, prefix, blocks, out, **options):
         tp16 = getattr(self, "tp16", None)
         if tp16 is None or local.shape[0] != B:
-            return base_run(self, local, prefix, blocks, out)
+            return base_run(self, local, prefix, blocks, out, **options)
         s = stream(self.device)
         rows = (
             dynamic_view(prefix),
@@ -130,7 +132,7 @@ def install(cls):
         x = to_cute(local)
         if B in self.ahead:
             if tp16["ahead"] is None:
-                return base_run(self, local, prefix, blocks, out)
+                return base_run(self, local, prefix, blocks, out, **options)
             tp16["ahead"](
                 x, tp16["w"], *self.head, *rows, *self.ahead_views, tp16["unused"], s
             )

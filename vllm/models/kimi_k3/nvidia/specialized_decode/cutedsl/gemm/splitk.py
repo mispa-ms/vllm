@@ -33,7 +33,7 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
 
 CTA_K, ATOM_K = 128, 64  # K per tile; K per 128-byte swizzle atom (one A box)
 
-__all__ = ["SplitKTactic", "SplitKGemm"]
+__all__ = ["SplitKTactic", "SplitKGemm", "SplitKGemmEarly"]
 
 
 def _asm(code, constraints, operands, loc, ip):
@@ -87,11 +87,24 @@ class SplitKGemm:
     # The weight warp triggers the PDL dependents once its last weight box is
     # issued; False: the dependent grid launches at this grid's end.
     pdl_trigger = True
+    # True: release the dependents at entry instead (the shared expert's split-K gate/up
+    # with K31_SHARED_SD, so the down CTAs launch with it, before the routed experts).
+    early_trigger = False
+    # A full ring of tiles is guaranteed for the TP8 k5 verification projections.
+    # Fill unused slots without waiting. Only reuse needs the empty barrier.
+    prime_stages = False
+    local_halves = False
+    compact_smem = False
 
     def __init__(self, *, tactic: SplitKTactic):
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
+        # The cluster spans split_k CTAs along N. Portable clusters
+        # support up to eight. At K=7168 a 16-way split dropped tiles
+        # and produced 0.37 relative error (HCM-F2-1G).
+        if not 1 <= tactic.split_k <= 8:
+            raise ValueError(f"SplitKGemm: split_k {tactic.split_k} outside 1..8")
         self.threads_per_cta, self.epilog_threads = 256, 128
         self.mma_tiler_mn = (tactic.mma_m, tactic.mma_n)
         self.cta_group = tcgen05.CtaGroup.ONE
@@ -117,7 +130,13 @@ class SplitKGemm:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            # Leave room for the preceding residual CTA at B3.
+            # B4 serial halves use the full reservation.
+            smem=cute.Int64(
+                223 * 1024
+                if self.compact_smem
+                else utils.get_smem_capacity_in_bytes("sm_100")
+            ),
             stream=stream,
             use_pdl=True,
         )
@@ -148,7 +167,7 @@ class SplitKGemm:
         sA = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_a(*shape))
         sB = _smem(ab_dtype, None, 1024, sm100_utils.make_smem_layout_b(*shape))
         acc_layout = cute_ext.make_tmem_layout_acc(
-            tiled_mma, self.mma_tiler_mn, acc_stage=1
+            tiled_mma, self.mma_tiler_mn, acc_stage=2 if self.local_halves else 1
         )
         bar_full = _smem(cutlass.Int64, stages, 8).iterator
         bar_empty = _smem(cutlass.Int64, stages, 8).iterator
@@ -209,6 +228,21 @@ class SplitKGemm:
             )  # fmt: skip
 
     @cute.experimental.jit
+    def load_weight_stage(
+        self, bar_full, stage, stage_bytes, k_tile,
+        s_tile: cute.Tensor, a_map: cutlass.Int64, row0: cutlass.Int32,
+    ):  # fmt: skip
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
+        with cute.arch.elect_one():
+            k0 = k_tile * self.cta_k
+            tile = s_tile[None, None, None, stage].iterator
+            for atom in cutlass.range_constexpr(self.cta_k // ATOM_K):
+                box, mbar = tile + atom * self.cta_m * ATOM_K, bar_full + stage
+                k = k0 + atom * ATOM_K
+                _tma_load_evict_first(box, mbar, a_map, k, row0)
+
+    @cute.experimental.jit
     def weight_warp(
         self, bar_full, bar_empty, s_tile: cute.Tensor, a_map: cutlass.Int64,
         row0: cutlass.Int32, k_tile_start: cutlass.Int32, k_tile_count: cutlass.Int32,
@@ -219,25 +253,45 @@ class SplitKGemm:
             s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
         )
         _acquire_tensor_map(a_map)
-        empty_phase = cutlass.Int32(1)
-        for k_tile in cutlass.range(k_tile_count, unroll=1):
+        if cutlass.const_expr(self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
+        first = stages if self.prime_stages else 0
+        if cutlass.const_expr(self.prime_stages):
+            for slot in cutlass.range_constexpr(stages):
+                self.load_weight_stage(
+                    bar_full, slot, stage_bytes, k_tile_start + slot,
+                    s_tile, a_map, row0,
+                )  # fmt: skip
+        empty_phase = cutlass.Int32(0 if self.prime_stages else 1)
+        for k_tile in cutlass.range(first, k_tile_count, unroll=1):
             stage = k_tile % stages
             cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
-            with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
-            with cute.arch.elect_one():
-                k0 = (k_tile_start + k_tile) * self.cta_k
-                tile = s_tile[None, None, None, stage].iterator
-                for atom in cutlass.range_constexpr(self.cta_k // ATOM_K):
-                    box, mbar = tile + atom * self.cta_m * ATOM_K, bar_full + stage
-                    k = k0 + atom * ATOM_K
-                    _tma_load_evict_first(box, mbar, a_map, k, row0)
+            self.load_weight_stage(
+                bar_full, stage, stage_bytes, k_tile_start + k_tile,
+                s_tile, a_map, row0,
+            )  # fmt: skip
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(self.pdl_trigger):
+        if cutlass.const_expr(self.pdl_trigger and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
+
+    @cute.experimental.jit
+    def load_activation_stage(
+        self, bar_full, stage, stage_bytes, k_tile,
+        s_tile: cute.Tensor, g_tile: cute.Tensor, cta_v_map: cute.Layout,
+    ):  # fmt: skip
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
+        cute_ext.tma_load(
+            g_tile[None, None, k_tile],
+            s_tile[None, None, None, stage],
+            (bar_full + stage).value,
+            cta_v_map=cta_v_map,
+            tma_operation_type=cute_ext.OperationTypeEnum.SM90_TMA_LOAD,
+            update_expect_tx=False,
+        )
 
     @cute.experimental.jit
     def activation_warp(
@@ -251,20 +305,21 @@ class SplitKGemm:
             s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
         )
         cute.arch.griddepcontrol_wait()
-        empty_phase = cutlass.Int32(1)
-        for k_tile in cutlass.range(k_tile_count, unroll=1):
+        first = stages if self.prime_stages else 0
+        if cutlass.const_expr(self.prime_stages):
+            for slot in cutlass.range_constexpr(stages):
+                self.load_activation_stage(
+                    bar_full, slot, stage_bytes, k_tile_start + slot,
+                    s_tile, g_tile, cta_v_map,
+                )  # fmt: skip
+        empty_phase = cutlass.Int32(0 if self.prime_stages else 1)
+        for k_tile in cutlass.range(first, k_tile_count, unroll=1):
             stage = k_tile % stages
             cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
-            with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, stage_bytes)
-            cute_ext.tma_load(
-                g_tile[None, None, k_tile_start + k_tile],
-                s_tile[None, None, None, stage],
-                (bar_full + stage).value,
-                cta_v_map=cta_v_map,
-                tma_operation_type=cute_ext.OperationTypeEnum.SM90_TMA_LOAD,
-                update_expect_tx=False,
-            )
+            self.load_activation_stage(
+                bar_full, stage, stage_bytes, k_tile_start + k_tile,
+                s_tile, g_tile, cta_v_map,
+            )  # fmt: skip
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
         self.drain(bar_empty, empty_phase, k_tile_count)
@@ -293,9 +348,12 @@ class SplitKGemm:
 
         tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
         accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
+        if cutlass.const_expr(self.local_halves):
+            second = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 1]
         mma_atom = cute.make_mma_atom(tiled_mma.op)
         full_phase = cutlass.Int32(0)
-        for k_tile in cutlass.range(k_tile_count, unroll=1):
+        tiles = k_tile_count // 2 if self.local_halves else k_tile_count
+        for k_tile in cutlass.range(tiles, unroll=1):
             stage = k_tile % self.num_ab_stage
             cute.arch.mbarrier_wait(bar_full + stage, full_phase)
             _fence_tcgen05()
@@ -312,6 +370,27 @@ class SplitKGemm:
                 tcgen05.commit(bar_empty + stage, None, self.cta_group)
             if stage == self.num_ab_stage - 1:
                 full_phase = full_phase ^ 1
+
+        # Keep the original split-K FP32 order. Restart accumulation, but
+        # carry the producer ring index and full phase across the seam.
+        if cutlass.const_expr(self.local_halves):
+            for kt in cutlass.range(k_tile_count // 2, unroll=1):
+                stage = (kt + k_tile_count // 2) % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                _fence_tcgen05()
+                for k_block in range(mma_inst_tile_k):
+                    accumulate = kt != 0 if k_block == 0 else True
+                    mma_atom.set(tcgen05.Field.ACCUMULATE, accumulate)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                        second,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + stage, None, self.cta_group)
+                if stage == self.num_ab_stage - 1:
+                    full_phase = full_phase ^ 1
 
         with cute.arch.elect_one():
             tcgen05.commit(bar_mma_epilog, None, self.cta_group)
@@ -337,6 +416,11 @@ class SplitKGemm:
             cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
             acc_layout,
         )[((None, None), 0, 0, 0)]
+        if cutlass.const_expr(self.local_halves):
+            second_view = cute.make_tensor(
+                cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
+                acc_layout,
+            )[((None, None), 0, 0, 1)]
         epi_tile = (self.cta_m, self.cta_n)
         load_op = sm100_utils.get_tmem_load_op(
             (self.cta_m, self.cta_n, self.cta_k), d_layout, c_dtype, self.acc_dtype,
@@ -349,17 +433,24 @@ class SplitKGemm:
         rmem_layout = cute_ext.make_t2r_rmem_layout(tiled_copy_t2r, gD_epi, epi_tid)
         rmem = cute.AddressSpace.rmem
         rAcc = cute_ext.allocate(self.acc_dtype, rmem, rmem_layout, alignment=32)
+        if cutlass.const_expr(self.local_halves):
+            rNext = cute_ext.allocate(self.acc_dtype, rmem, rmem_layout, alignment=32)
         rD = cute_ext.allocate(c_dtype, rmem, rmem_layout, alignment=32)
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _fence_tcgen05()
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
+        if cutlass.const_expr(self.local_halves):
+            cute_ext.partition_and_copy(thr_t2r, second_view, rNext)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
         _fence_tcgen05(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
+        if cutlass.const_expr(self.local_halves):
+            for i in cutlass.range_constexpr(cute.size(rmem_layout)):
+                rAcc[i] = rAcc[i] + rNext[i]
         # Peers publish FP32 partials; only rank 0 reduces and stores.
         if cutlass.const_expr(self.split_k > 1):
             vpt = cutlass.const_expr(cute.size(rmem_layout))  # values per thread
@@ -383,6 +474,12 @@ class SplitKGemm:
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+
+
+class SplitKGemmEarly(SplitKGemm):
+    """`SplitKGemm` that releases its dependents at entry."""
+
+    early_trigger = True
 
 
 # Split-1 GEMM whose epilogue also peer-stores its rows into the MoE tail's RS

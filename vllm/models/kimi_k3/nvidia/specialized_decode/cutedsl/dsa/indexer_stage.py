@@ -130,7 +130,10 @@ class IndexerStage:
             dcp_decode_logits_width,
             kv_cache_as_quant_view,
         )
-        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_fits
+        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+            dcp_topk_merge_fits,
+            exchange_only,
+        )
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
             dcp_topk_merge_rows,
         )
@@ -144,6 +147,10 @@ class IndexerStage:
             if done is not None:
                 return done
         indexer, n = self.indexer, self.local_topk
+        if exchange_only(indexer.dcp_world_size):
+            # DCP > 16: only the TP16 chain's exchange merge above serves it; every other
+            # shape takes the generic merge (the default kernels stop at 16 ranks).
+            return None
         index_md: Any = get_forward_context().attn_metadata[indexer.k_cache.prefix]
         decode, rows = index_md.decode, index_md.num_decode_tokens
         if (

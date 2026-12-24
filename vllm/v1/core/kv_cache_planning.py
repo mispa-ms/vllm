@@ -319,12 +319,15 @@ def _split_windowed_draft(vllm_config: VllmConfig) -> bool:
     pipeline stages with packed caches) to a decode instance without stages,
     and push refuses a layer that is in different cache groups on the two
     ends. Push mode therefore splits on every instance, so both ends group
-    the draft's layers the same way.
+    the draft's layers the same way. A DCP pair-exchange decode pulls from such
+    a prefill instead, and says so with `producer_pipeline_parallel`.
     """
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return True
     kv_transfer_config = vllm_config.kv_transfer_config
-    return kv_transfer_config is not None and kv_transfer_config.uses_nixl_push
+    return kv_transfer_config is not None and (
+        kv_transfer_config.uses_nixl_push or kv_transfer_config.nixl_producer_has_stages
+    )
 
 
 def _get_kv_cache_groups_uniform_page_size(

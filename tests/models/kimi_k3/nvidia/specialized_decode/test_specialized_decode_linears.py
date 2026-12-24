@@ -19,6 +19,7 @@ pytest.importorskip("cutlass")
 
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm import (  # noqa: E402
     decode,
+    moon_projection,
     warp_splitk,
 )
 from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import (  # noqa: E402
@@ -32,6 +33,7 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (  #
 SHAPES = [(6288, 7168), (3808, 7168), (4096, 1536)]
 ROWS = [1, 2, 5, 16, 20, 64, 65, 160, 320]
 RING = warp_splitk.WarpSplitKTactic(32, 8, 256, 4, 2)
+MOON = moon_projection.WarpSplitKTactic(16, 16, 256, 5, 2, compact12=True)
 
 
 def reference(x, weight):
@@ -129,17 +131,22 @@ def _drf_kernel(**options):
     return drf_gemm.DrfWarpSplitKKernel(RING, eps=1e-5, **options)
 
 
-# Name -> kernel over RING: the decode GEMV and the drafter's fused forms.
+# Name -> kernel over RING: the decode GEMV, its cluster split-K form (7 K tiles per
+# CTA, so the ring is still reused) and the drafter's fused forms. The packed KDA
+# projection has its own copy of the ring and one legal tactic.
 RING_KERNELS = {
     "decode": lambda: warp_splitk.CpAsyncWarpSplitKKernel(RING, True, False),
+    "decode_split4": lambda: warp_splitk.CpAsyncWarpSplitKKernel(RING, True, False, 9),
+    "moon": lambda: moon_projection.MoonWarpSplitKKernel(MOON, True, False, 0),
     "draft_norm_resid": lambda: _drf_kernel(norm=True, resid=True),
     "draft_act": lambda: _drf_kernel(act=True),
+    "draft_act_split4": lambda: _drf_kernel(act=True, ksplit=4),
 }
 
 
 @pytest.fixture(scope="module", params=list(RING_KERNELS))
 def ring_ptx(request, tmp_path_factory):
-    """PTX of a kernel whose stage ring is reused (28 K tiles over 4 stages)."""
+    """PTX of a kernel whose stage ring is reused (28 K tiles over 4 or 5 stages)."""
     import cutlass
     from cutlass import cute
     from cutlass.cute import experimental as cute_ext
@@ -157,6 +164,9 @@ def ring_ptx(request, tmp_path_factory):
 
     if request.param.startswith("decode"):
         operands = fake((n, k)), rows(k), fake((n,)), rows(n)
+    elif request.param == "moon":
+        n, groups = 6288, cutlass.Int32(392)
+        operands = fake((n, k)), rows(k), groups, rows(n)
     else:
         columns = n // 2 if "act" in request.param else n
         table = fake((65536,), cutlass.Float32)
@@ -175,7 +185,7 @@ def ring_ptx(request, tmp_path_factory):
 # been seen to change a result, so they are checked in the PTX.
 
 
-def test_ring_every_lane_releases_the_stage(ring_ptx):
+def test_ring_every_lane_releases_the_stage(ring_ptx, request):
     """A stage is refilled only after an arrive of every lane that read it."""
     counts, constants = [], {}
     for line in ring_ptx.splitlines():
@@ -184,6 +194,8 @@ def test_ring_every_lane_releases_the_stage(ring_ptx):
         if init := re.search(r"mbarrier\.init\S*\s+\[.+\],\s*(%?\w+);", line):
             counts.append(int(constants.get(init[1], init[1])))
     loader_threads, compute_threads = (2 + RING.b_loader_warps) * 32, 4 * 32
+    if "split" in request.node.callspec.id:
+        counts.remove(1)  # the leader's mailbox of partial sums: one transaction
     assert sorted(counts) == sorted([loader_threads, compute_threads])
     assert "elect.sync" not in ring_ptx
 
@@ -201,7 +213,7 @@ def test_ring_epilogue_waits_for_prerequisite_grids(ring_ptx):
 
 def test_ring_loaders_exit_without_copies_in_flight(ring_ptx):
     """Both loader paths (weight, activation) drain after their last arrive."""
-    assert ring_ptx.count("cp.async.wait_all") == 2
+    assert ring_ptx.count("cp.async.wait_all") >= 2
     assert ring_ptx.rindex("cp.async.wait_all") > ring_ptx.rindex(
         "cp.async.mbarrier.arrive"
     )

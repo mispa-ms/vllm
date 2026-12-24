@@ -476,6 +476,12 @@ def bind_kv_caches(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,
     )
+    # VLLM_K31_SWA_RING: drafter SWA layers attend over their decode-local rings;
+    # the returned pool views (connectors, staging copies) stay unchanged.
+    from vllm.v1.worker.gpu import k31_swa_ring
+
+    if k31_swa_ring.ACTIVE is not None:
+        k31_swa_ring.ACTIVE.override_bindings(bindable_caches)
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 

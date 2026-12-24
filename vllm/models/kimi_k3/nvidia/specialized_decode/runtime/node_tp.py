@@ -49,6 +49,7 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -65,9 +66,40 @@ SHARD_TACTICS = (
     (384, ((128, 256), (1, 1), False, False, 1)),
     (1 << 20, ((256, 192), (2, 1), False, False, 1)),
 )
+# --- SLOPE / SLOPE4 shard tactics (opt-in) ---------------------
+# K31_SLOPE_R2DTAC=1: the last entry was tuned at 480 rows; at 528-576
+# rows it tiles the tokens as 3 x 256 and runs 43.7-45.7 us vs 37.5-39.6 for the swap-AB
+# form of the same tile. K31_SLOPE4_CLIFF=1: at 577-768 rows the
+# non-swapped ((256, 256), (2, 1)) form (41.6 vs 53.9 us). Every listed tactic's output is
+# bitwise the default tactic's (1 GPU, cold weights).
+if os.environ.get("K31_SLOPE_R2DTAC", "0") == "1":
+    SHARD_TACTICS = SHARD_TACTICS[:3] + (
+        (504, ((256, 192), (2, 1), False, False, 1)),
+        (1 << 20, ((256, 192), (2, 1), True, False, 1)),
+    )
+if os.environ.get("K31_SLOPE4_CLIFF", "0") == "1":
+    SHARD_TACTICS = tuple((576 if hi == 1 << 20 else hi, t) for hi, t in SHARD_TACTICS) + (
+        (1 << 20, ((256, 256), (2, 1), False, False, 1)),
+    )
+# --- end -------------------------------------------------------------
+# Chosen by the time of the whole layer chain on 4 GB300 GPUs, with and without other
+# memory traffic between the layers: the order of single-call times does not carry
+# over. Same bits.
+if envs.K31_R2D_KDA_FAST:
+    SHARD_TACTICS = (
+        SHARD_TACTICS[0],
+        (256, ((128, 192), (2, 1), False, True, 1)),
+        *(entry for entry in SHARD_TACTICS if entry[0] > 256),
+    )
 # DP options that let the ranks of a node run different steps (graph mode or padded
 # token count) in one engine step.
 _PER_RANK_STEPS = ("VLLM_K31_DP_SPLIT_CG", "VLLM_K31_DP_OWN_PAD")
+# K31_KDA_NODE_TP_BF16=1 (opt-in): a BF16 in_proj (MXFP4 checkpoint) takes the node
+# path too: BF16 x gather, BF16 shard GEMM (K31_KDA_NODE_TP_BF16_GEMM: "auto" = the
+# DEP split-K projection kernel up to 160 rows, K7 split 1 up to 256, cuBLAS above;
+# "k7" = K7 split 1 up to 256, cuBLAS above; "mm" = cuBLAS), the same scatter.
+BF16 = os.environ.get("K31_KDA_NODE_TP_BF16", "0") == "1"
+BF16_GEMM = os.environ.get("K31_KDA_NODE_TP_BF16_GEMM", "auto")
 
 
 def _unswizzle(sw, n, k):
@@ -114,6 +146,17 @@ def _sharded_weights(linears) -> bool:
         if getattr(linear, "weight_scale", None) is None:
             return False
     return bool(linears)
+
+
+def _bf16_weights(linears) -> bool:
+    """Every KDA in_proj is the K3.1 shape as a row-major BF16 [N, K] weight."""
+    return bool(linears) and all(
+        getattr(lin, "weight", None) is not None
+        and lin.weight.dtype == torch.bfloat16
+        and tuple(lin.weight.shape) == (OUT, H)
+        and lin.weight.is_contiguous()
+        for lin in linears
+    )
 
 
 def _node_group():
@@ -165,17 +208,26 @@ class NodeTp:
         self.scales: dict = {}
         self.runners: dict = {}
         # Shards: [n, 12544, 7168] E4M3 rows (12448 + zero pad to whole 128-row scale
-        # tiles), swizzled E8M0 scales. Symmetric memory: the pull path reads the
-        # peers' shards.
+        # tiles), swizzled E8M0 scales; BF16: [n, 12448, 7168] rows. Symmetric
+        # memory: the pull path reads the peers' shards.
         rows = shard_rows(self.p, self.member, device)
-        pad = -self.shard_cols % 128
+        self.bf16 = linears[0].weight.dtype == torch.bfloat16
+        self.dtype = torch.bfloat16 if self.bf16 else torch.uint8
+        pad = 0 if self.bf16 else -self.shard_cols % 128
         self.padded = self.shard_cols + pad
         self.store = symm_mem.empty(
-            (n, self.padded, H), dtype=torch.uint8, device=device
+            (n, self.padded, H), dtype=self.dtype, device=device
         )
         self.handle = peer_rendezvous(self.store, self.group)
         self.shard_w, self.shard_s, self.full_s = [], [], []
+        self.linears = list(linears)
         for i, linear in enumerate(linears):
+            if self.bf16:
+                st = self.store[i]
+                st[: rows.numel()].copy_(linear.weight.index_select(0, rows))
+                st[rows.numel() :].zero_()
+                self.shard_w.append(st)
+                continue
             # [N, K] E4M3 (the kernel stores the contiguous [N, K] transposed)
             w = linear.weight.t()
             assert w.shape == (OUT, H) and w.is_contiguous(), (w.shape, w.stride())
@@ -195,20 +247,37 @@ class NodeTp:
         torch.accelerator.synchronize(device)
         dist.barrier(group=self.group)
         self.peers = [
-            self.handle.get_buffer(q, (n, self.padded, H), torch.uint8)
+            self.handle.get_buffer(q, (n, self.padded, H), self.dtype)
             if q != self.member
             else self.store
             for q in range(self.p)
         ]
-        self.pull_w = torch.empty((OUT, H), dtype=torch.uint8, device=device)
+        self.pull_w = torch.empty((OUT, H), dtype=self.dtype, device=device)
+        self.xg = self.gemms = None
+        if self.bf16:  # BF16 gather target; per-layer shard GEMM engines (prepare)
+            self.xg = torch.empty(self.p * cap, H, dtype=self.dtype, device=device)
+            self.gemms = [None] * n
+        # R2d (opt-in K31_MKDEP_R2D, runtime/r2d.py): the row-parallel o_proj's
+        # reduce-scatter back to the row owners.
+        self.rs = None
+        from . import r2d
+
+        if r2d.MODE != "0" and self.bf16:
+            raise RuntimeError("K31_MKDEP_R2D needs the MXFP8 KDA in_proj")
+        if r2d.MODE != "0":
+            self.rs = node_x.NodeReduceScatter(
+                self.group, device, self.p, self.member,
+                cap=min(r2d.ROWS, cap), slots=3 if n % 2 else 2,
+            )  # fmt: skip
         logger.info(
             "DEP decode KDA in_proj node-TP: node group of %d (member %d), %d KDA "
-            "layers, cap %d rows, shards %.1f GB",
+            "layers (%s), cap %d rows, shards %.1f GB",
             self.p,
             self.member,
             n,
+            f"BF16, GEMM {BF16_GEMM}" if self.bf16 else "MXFP8",
             cap,
-            self.store.numel() / 1e9,
+            self.store.numel() * self.store.element_size() / 1e9,
         )
 
     # ------------------------------------------------------------- the node path
@@ -281,6 +350,41 @@ class NodeTp:
         hit[0](inputs=inputs, tactic=hit[1])
         return out
 
+    def prepare_bf16(self, sizes):
+        """BF16 shard GEMM engines per layer for the node rows P * S of `sizes`
+        (rows without one run cuBLAS)."""
+        from ..cutedsl.gemm import k7
+        from ..cutedsl.gemm.projection import PreparedProjection
+        from .dep import DEP_PROJECTION, _bins
+
+        rows = sorted({self.p * s for s in sizes})
+        policies, tactics = {}, {}
+        for m in rows:
+            if BF16_GEMM == "auto" and m <= 160:
+                policies[m] = _bins(DEP_PROJECTION, m)
+            elif BF16_GEMM in ("auto", "k7") and m <= 256:
+                tactics[m] = k7.bf_tactic(m, 1)
+        for i, w in enumerate(self.shard_w):
+            if policies or tactics:
+                self.gemms[i] = PreparedProjection(
+                    w, policies, k7_tactics=tactics
+                ).prepare()
+        logger.info(
+            "DEP decode KDA in_proj node-TP BF16 shard GEMM (%s): projection kernel "
+            "at rows %s, K7 split 1 at %s, cuBLAS at the rest",
+            BF16_GEMM,
+            sorted(policies),
+            sorted(tactics),
+        )
+
+    def _shard_mm_bf16(self, xg, i):
+        m = xg.shape[0]
+        out = torch.empty((m, self.shard_cols), device=self.device, dtype=self.dtype)
+        gemm = self.gemms[i]
+        if gemm is not None and m in gemm.kernels:
+            return gemm.run(xg, out)
+        return torch.mm(xg, self.shard_w[i].t(), out=out)
+
     def project(self, i, x, out):
         """KDA layer ordinal i's TP1-layout projection [S, 49376] of this member's
         normalized rows x [S, 7168]."""
@@ -289,10 +393,24 @@ class NodeTp:
         if not x.is_contiguous():
             x = x.contiguous()
         slot = self.slot[i]
+        if self.bf16:
+            xg = self.x.all_gather(slot, x, self.xg[: self.p * s])
+            return self.x.scatter(slot, self._shard_mm_bf16(xg, i), s, out)
         codes, scales = self.codes[: self.p * s], self._scales(s)
         self.x.all_gather_quant(slot, x, codes, scales)
         y = self._shard_mm(codes.view(torch.float8_e4m3fn), scales, i)
         return self.x.scatter(slot, y, s, out)
+
+    def gather_project(self, i, x):
+        """R2d: this member's shard [P*S, 12448] of every node row's projection (owner
+        order; no scatter back)."""
+        s = x.shape[0]
+        assert s <= self.cap, (s, self.cap)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        codes, scales = self.codes[: self.p * s], self._scales(s)
+        self.x.all_gather_quant(self.slot[i], x, codes, scales)
+        return self._shard_mm(codes.view(torch.float8_e4m3fn), scales, i)
 
     # ------------------------------------------------------------- the pull path
     def pull_project(self, i, x):
@@ -309,6 +427,8 @@ class NodeTp:
                 src[4 * seg + FA : 4 * seg + FA + bh]
             )
         w[4 * HEADS : 4 * HEADS + FA].copy_(self.store[i][4 * seg : 4 * seg + FA])
+        if self.bf16:  # the stock BF16 linear's GEMM on the re-assembled weight
+            return self.method._gemm_impl(self.linears[i], x, w, None)
         # dep_decode: the engine table the DEP decode build gives its MXFP8 linears
         # (cutedsl.gemm.k7.MX_TABLE), as for the unsharded in_proj.
         layer = SimpleNamespace(
@@ -367,14 +487,20 @@ class NodeTp:
                 (ref == 0) & (got == 0)
             )
             if int(nz.sum()):
-                bad.append((s, int(nz.sum())))
-        flag = torch.tensor([len(bad)], device=self.device)
+                d = (got.float() - ref.float()).abs().max() / ref.float().abs().max()
+                bad.append((s, int(nz.sum()), float(d)))
+        # BF16: a different GEMM kernel keeps each element's K order but not
+        # necessarily its bits (same math); only a gross difference fails.
+        fail = [b for b in bad if not self.bf16 or not b[2] <= 2**-6]
+        flag = torch.tensor([len(fail)], device=self.device)
         dist.all_reduce(flag, group=self.group)
         logger.info(
             "DEP decode KDA in_proj node-TP check (layer ordinal %d, S <= %d): %s",
             i,
             min(96, self.cap),
-            "bitwise on every member" if not int(flag) else f"MISMATCH {bad}",
+            "bitwise on every member"
+            if not bad
+            else f"differences (S, elements, max |d| / max |ref|) {bad}",
         )
         if int(flag):
             raise RuntimeError(
@@ -404,7 +530,9 @@ def build(runtime):
     kdas = [d for d in runtime.layers if attention_kind(d.self_attn) == "kda"]
     linears = [d.self_attn.in_proj_qkvgfab for d in kdas]
     config = get_current_vllm_config()
-    if pd_role(config) != "decode" or not _sharded_weights(linears):
+    if pd_role(config) != "decode" or not (
+        _sharded_weights(linears) or (BF16 and _bf16_weights(linears))
+    ):
         return None
     per_rank = any(os.environ.get(k, "0") not in ("", "0") for k in _PER_RANK_STEPS)
     if per_rank or config.parallel_config.use_ubatching:
@@ -419,14 +547,19 @@ def build(runtime):
         return None
     cap = max(1, max(runtime.wide, default=0))
     node = NodeTp(group, member, p, linears, cap, runtime.device)
-    node.kernel = linears[0].quant_method.kernel
-    for i, d in enumerate(kdas):
-        d.self_attn._node_tp_site = i
-    node.check(0, linears[0])
-    # The stock forward's PIECEWISE graphs also take the node path at <= cap rows.
+    node.method = linears[0].quant_method
+    node.kernel = getattr(node.method, "kernel", None)
     sizes = set(runtime.wide)
     sizes |= set(config.compilation_config.cudagraph_capture_sizes or ())
-    node.warm(sorted(b for b in sizes if 0 < b <= cap))
+    sizes = sorted(b for b in sizes if 0 < b <= cap)
+    if node.bf16:
+        node.prepare_bf16(sizes)
+    for i, d in enumerate(kdas):
+        d.self_attn._node_tp_site = i
+        d.self_attn._k31_mkdep_site = i  # name (R2d / KFREE hooks)
+    node.check(0, linears[0])
+    # The stock forward's PIECEWISE graphs also take the node path at <= cap rows.
+    node.warm(sizes)
     _NODE.append(node)
     return node
 
@@ -480,7 +613,7 @@ class _NodeShardedMethod:
 
     def __init__(self, orig, site):
         self.site = site
-        self.kernel = orig.kernel
+        self.kernel = getattr(orig, "kernel", None)
 
     def apply(self, layer, x, bias=None):
         assert bias is None
@@ -507,7 +640,7 @@ def free_full_weights(runtime):
             continue
         linear = attention.in_proj_qkvgfab
         site = site_of(attention)
-        freed += linear.weight.numel()
+        freed += linear.weight.numel() * linear.weight.element_size()
         meta = torch.empty(
             linear.weight.shape, dtype=linear.weight.dtype, device="meta"
         )
@@ -530,6 +663,6 @@ def free_full_weights(runtime):
         freed / 1e9,
         before / 1e9,
         after / 1e9,
-        node.store.numel() / 1e9,
-        node.pull_w.numel() / 1e9,
+        node.store.numel() * node.store.element_size() / 1e9,
+        node.pull_w.numel() * node.pull_w.element_size() / 1e9,
     )

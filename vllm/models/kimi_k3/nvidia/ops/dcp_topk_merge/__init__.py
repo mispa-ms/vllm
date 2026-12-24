@@ -20,6 +20,7 @@ more than 2**17 keys, e.g. DCP4 at a 1M-token max_model_len: P = 2):
   candidate `j` (plane p < P).
 """
 
+import os
 from typing import Any
 
 from vllm.logger import init_logger
@@ -39,6 +40,21 @@ _INDEX_PLANES = [1]
 # The saturation word holds a 16-bit rank mask.
 MAX_WORLD_SIZE = 16
 _WARP = 32
+# DCP32 (k31-gb300 TP32-E): the specialized decode's NVLink exchange merge
+# (specialized_decode/cutedsl/dsa/indexer_tp16/topk_exchange.py, "fast" form with two
+# source ranks per warp) serves 16 < W <= 32; the default select / rescue kernels here
+# stay W <= 16 (their callers fall back to the generic merge above it). N at W > 16:
+# 192 (3x the fair share; 1.5x (96) saturates ~3x as often on served indexer logits
+# because the selection is position-periodic, lanes/tp32.md sec 7.1).
+EXCHANGE_MAX_WORLD_SIZE = 32
+WIDE_LOCAL_TOPK = int(os.environ.get("K31DSA_WIDE_N", "192"))
+
+
+def exchange_only(world_size: int) -> bool:
+    """Whether only the specialized exchange merge serves this DCP size (W > 16): the
+    default one-round select / rescue kernels do not, so their callers must take the
+    generic merge."""
+    return MAX_WORLD_SIZE < world_size <= EXCHANGE_MAX_WORLD_SIZE
 
 
 def dcp_merge_local_topk(topk: int, world_size: int) -> int:
@@ -90,8 +106,12 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
     planes = planes_for_local_len(max_local_len)
     backend = vllm_config.kernel_config.sparse_indexer_topk_backend
     reasons = []
-    if world_size > MAX_WORLD_SIZE:
-        reasons.append(f"DCP {world_size} > {MAX_WORLD_SIZE}")
+    if exchange_only(world_size):
+        # The specialized TP16-chain exchange merge only (K31_TP16_INDEXER).
+        if os.environ.get("K31_TP16_INDEXER", "0") != "1":
+            reasons.append(f"DCP {world_size} > {MAX_WORLD_SIZE} without K31_TP16_INDEXER")
+    elif world_size > MAX_WORLD_SIZE:
+        reasons.append(f"DCP {world_size} > {EXCHANGE_MAX_WORLD_SIZE}")
     if parallel_config.prefill_context_parallel_size > 1:
         reasons.append("PCP > 1")
     if backend not in ("auto", "deep_select"):
@@ -126,6 +146,13 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
         )
         return 0
     set_index_planes(planes)
+    if exchange_only(world_size):
+        logger.info_once(
+            "DSA DCP top-k merge: DCP %d on the NVLink exchange merge only, N = %d.",
+            world_size,
+            WIDE_LOCAL_TOPK,
+        )
+        return WIDE_LOCAL_TOPK
     if planes > 1:
         logger.info_once(
             "DSA DCP top-k merge: %d-bit local indices (%d bit planes) for a "
@@ -223,7 +250,8 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
 
     init_dcp_topk_rescue_workspace(max_rows, topk, local_topk, group)
     _MERGE_MAX_ROWS[(topk, local_topk)] = max_rows
-    if vllm_config.kernel_config.enable_jit_warmup:
+    world = parallel_config.decode_context_parallel_size
+    if vllm_config.kernel_config.enable_jit_warmup and not exchange_only(world):
         register_dcp_topk_merge_warmup(
             topk, local_topk, parallel_config.decode_context_parallel_size
         )

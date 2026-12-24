@@ -35,7 +35,9 @@ def _remap_rows():
     k = 5): the rows of 6-token verify batches up to 64 that no k = 4 batch has
     (multiples of 6, not of 5). Every batch table gives such a row the entry of the
     nearest multiple of 5 (its k = 4 neighbour), or none when that row has none.
-    Rows that are multiples of 5 keep their entries. Default off (no remapped rows).
+    Rows that are multiples of 5 keep their entries, as do 24 rows with
+    VLLM_KIMI_K3_TP16_WIDE_VERIFY (tuned for three requests at k = 7, and four at
+    k = 5). Default off (no remapped rows).
     Other values remap nothing: at 7 or 8 rows per request the last row (63, 64)
     maps to 65 rows, past the tables that index every batch, and the 8- and 16-row
     entries tuned for k = 7 would be replaced."""
@@ -56,10 +58,22 @@ def _remap_rows():
             q,
         )
         return ()
-    return tuple(r for r in range(q, 65, q) if r % 5)
+    own = (24,) if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY else ()
+    return tuple(r for r in range(q, 65, q) if r % 5 and r not in own)
 
 
 REMAP_ROWS = _remap_rows()
+
+def _full_step_rows():
+    """VLLM_KIMI_K3_FULL_STEP_MAX_ROWS, checked. At most 128: the tokens-on-N kernels
+    read TMEM in one pass of 128 columns and the MoE tail sums 16 groups of 8 tokens."""
+    import vllm.envs as envs
+
+    rows = envs.VLLM_KIMI_K3_FULL_STEP_MAX_ROWS
+    if not 112 <= rows <= 128:
+        raise ValueError(f"VLLM_KIMI_K3_FULL_STEP_MAX_ROWS must be 112 to 128: {rows}")
+    return rows
+
 
 # W112 (VLLM_KIMI_K3_FULL_STEP_112_ROWS): TP8 verify steps of 65 to W112_ROWS rows run
 # the whole specialized step (o-projection with its all-reduce and AttnRes, MoE front,
@@ -68,9 +82,10 @@ REMAP_ROWS = _remap_rows()
 # (the most rows such a step takes); every kernel that indexes them is compiled for it.
 # Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE for TP8 engines without expert
 # parallelism (vllm/k31_served_defaults.py sets 0 for the others); 0 keeps STEP_CAP
-# 64, every table and buffer as before.
+# 64, every table and buffer as before. VLLM_KIMI_K3_FULL_STEP_MAX_ROWS sets
+# W112_ROWS.
 W112 = low_latency_on("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
-W112_ROWS = 112
+W112_ROWS = _full_step_rows()
 STEP_CAP = W112_ROWS if W112 else 64
 
 

@@ -3429,18 +3429,21 @@ def test_sparse_indexer_resolved_persistent_bf16(
 
     selector = _make_topk(backend)
     resolved = selector.resolve_backend(logits, k, rows)
-    # "auto" past the cooperative row limit takes DeepSelect on BF16 logits
-    # where it applies, else persistent.
-    deep = (
-        backend == "auto"
-        and current_platform.is_device_capability_family(100)
-        and _itk._HAS_DEEP_SELECT_C
-        and _itk.is_deep_select_supported(logits, k)
-    )
+
+    # "auto" where cooperative does not apply takes DeepSelect on BF16 logits
+    # if it can, else persistent.
+    def takes_deep_select(topk: int) -> bool:
+        return (
+            backend == "auto"
+            and current_platform.is_device_capability_family(100)
+            and _itk._HAS_DEEP_SELECT_C
+            and _itk.is_deep_select_supported(logits, topk)
+        )
+
     assert resolved == (
         "cooperative"
         if backend == "auto" and rows <= 64 and _has_cooperative_topk()
-        else ("deep_select" if deep else "persistent")
+        else ("deep_select" if takes_deep_select(k) else "persistent")
     )
     if resolved != "deep_select":
         assert selector.resolve_backend(fp32, k, rows) == resolved
@@ -3451,7 +3454,7 @@ def test_sparse_indexer_resolved_persistent_bf16(
     )
     assert not selector.takes_bf16_logits(fp32, k, rows)
     assert not selector.takes_bf16_logits(logits[:, ::2], k, rows)
-    assert not selector.takes_bf16_logits(logits, 256, rows)
+    assert selector.takes_bf16_logits(logits, 256, rows) == takes_deep_select(256)
     actual = logits if takes_bf16 else fp32
     selector(actual, ends, 1, output, k, width)
     selector(fp32, ends, 1, reference, k, width)

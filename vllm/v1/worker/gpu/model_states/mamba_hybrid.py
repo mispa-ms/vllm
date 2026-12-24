@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -365,6 +366,18 @@ class MambaHybridModelState(DefaultModelState):
                     all_group_indices = ctx.compute_aligned_state_indices(
                         input_batch.seq_lens, num_reqs
                     )
+                if not for_capture:
+                    # K31_R2D_KFREE: kfree rows (KDA state in
+                    # the R2d regions, pool blocks released) -> their scratch block.
+                    r2d = sys.modules.get(
+                        "vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d"
+                    )
+                    if r2d is not None and r2d.kfree_on():
+                        r2d.kfree_substitute(
+                            all_group_indices,
+                            input_batch.idx_mapping,
+                            input_batch.num_reqs,
+                        )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
                     aligned = all_group_indices[group_idx]

@@ -145,6 +145,10 @@ class KVBlockZeroer:
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
+        # VLLM_K31_SWA_RING: ring-bound drafter layers are not block-addressed.
+        from vllm.v1.worker.gpu.k31_swa_ring import ring_layer_names
+
+        runner_only_attn_layers = set(runner_only_attn_layers) | ring_layer_names()
         # Overlaid layers (packed layouts) share a base address but may have
         # different page sizes; keep the widest span per address so newly
         # allocated blocks are fully zeroed for every overlaying group.

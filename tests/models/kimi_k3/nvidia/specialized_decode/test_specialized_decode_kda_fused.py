@@ -51,6 +51,15 @@ D, LOWER_BOUND, EPS = 128, -5.0, 1e-5
 DEVICE = torch.device("cuda")
 
 
+@pytest.fixture(autouse=True)
+def _dim_first_conv_state(monkeypatch):
+    """The stock commit reads the caches of these tests: [slot, channel, window]."""
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+        lambda: "DS",
+    )
+
+
 def _pitch(heads):
     return -(-(4 * heads * D + D + heads) // 16) * 16
 
@@ -378,6 +387,7 @@ def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, split, monkey
     KdaSplitPS) against KdaFusedWS on a deferred step with 0 to q pending tokens per
     request and a padded row, eager and from a CUDA graph: every output, cache and
     record is bitwise equal."""
+    monkeypatch.setenv("K31_HYB_KDA_FUSE", "0")  # KDA_SPLIT picks the kernel
     monkeypatch.setattr(prepared, "KDA_SPLIT_WF", split == "wf")
     monkeypatch.setattr(prepared, "FUSED_ITEMS", 0)
     monkeypatch.setattr(prepared, "FUSED_WS_ITEMS", 0)

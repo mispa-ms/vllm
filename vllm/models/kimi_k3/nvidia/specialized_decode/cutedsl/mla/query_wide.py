@@ -27,8 +27,6 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Uint16, Uint32
 
-import vllm.envs as envs
-
 from ..common.primitives import (
     alloc,
     at,
@@ -147,6 +145,9 @@ class MlaAbsorb(MlaQuery):
             poll=False,
             release=release,
         )
+        self.strip_uk = False
+        self.early_rope = False
+        self.rope_q6 = False
         self.box_arg = 11  # the q mailbox follows the query rows
         self.wide, self.tokens = True, absorb_tokens(batch)
         self.latent, self.tiles = 512 // PARTS, -(-batch // self.tokens)
@@ -180,6 +181,28 @@ class MlaAbsorb(MlaQuery):
             multicast_words(address, words)
 
     @cute.jit
+    def early_rope_rows(self, q_rows, output, qsi, tok0, part, head, tid, args=()):
+        """Two warps per CTA, each publishing four complete 64-byte FP8 rows."""
+        active = tid < 64
+        if cutlass.const_expr(self.batch % 32 != 0):
+            # At k5 a part can have fewer than eight live rows.
+            if cutlass.const_expr(self.rope_q6):
+                active = active & (tok0 + 8 * part + tid // 8 < self.batch)
+            else:
+                active = active & (tok0 + 8 * part < self.batch)
+        if active:
+            row = tok0 + 8 * part + tid // 8
+            col = (tid % 8) * 8
+            source = at(q_rows, row, head * 192 + 128 + col)
+            words = load_words(source, count=4, mutable=True)
+            values: list = []
+            for word in words:
+                values += [v * qsi for v in unpack_bf16(word)]
+            fp8 = (pack_fp8(values[0:4]), pack_fp8(values[4:8]))
+            self.publish_words(args, row, head, 512 + col, fp8)
+            store_words(at(output, row, head, 512 + col), fp8)
+
+    @cute.jit
     def rope(self, q_rows, output, qsi, tok0, part, head, tid, args=()):
         """The rope columns of the tile's tokens (8 per 16 B chunk, the PARTS CTAs
         of a head take every PARTS-th chunk): every load issued before the
@@ -197,7 +220,7 @@ class MlaAbsorb(MlaQuery):
         for t, k, words in chunks:
             if (t < T) & self.live(tok0 + t):
                 target = at(output, tok0 + t, head, 512 + 8 * k)
-                if cutlass.const_expr(self.ds):
+                if cutlass.const_expr(self.q_bf16):
                     store_words(target, words)
                     self.publish_words(args, tok0 + t, head, 512 + 8 * k, words)
                 else:
@@ -227,11 +250,11 @@ class MlaAbsorb(MlaQuery):
         # The CTA's output columns (BF16 for fp8_ds_mla's query, else FP8 bytes),
         # rows padded by 16 B: the pair stores of a warp's 8 row groups hit 8
         # different banks (unpadded, its 128 B rows put them all on one).
-        E: cutlass.Constexpr = 2 if self.ds else 1  # bytes per element
+        E: cutlass.Constexpr = 2 if self.q_bf16 else 1  # bytes per element
         P: cutlass.Constexpr = L * E + 16  # staged row pitch (bytes)
         staged = alloc(smem, cutlass.Uint8, T * P, 16)
         per_row: cutlass.Constexpr = P // (2 * E)  # pairs per staged row
-        pair = Uint32 if self.ds else Uint16
+        pair = Uint32 if self.q_bf16 else Uint16
         pairs = view(staged.iterator, 0, pair, (T, per_row), (per_row, 1))
         # The static W_UK slice loads before the PDL wait.
         for c in range(tid, 128 * L // 8, 128):
@@ -242,6 +265,10 @@ class MlaAbsorb(MlaQuery):
         self.pdl_start()
         self.stage_rows(q_rows, qn, split * T, head, tid)
         qsi = q_scale_inv[0]
+        if cutlass.const_expr(self.early_rope):
+            # EP48 k5/k7 have one tile per split. Publish the RoPE
+            # rows before KV insertion so peers can receive them during W_UK.
+            self.early_rope_rows(q_rows, output, qsi, split * T, part, head, tid, args)
         # The KV inserts overlap the staging: CTA (part, head, split) inserts tokens
         # i, i + 4HS, ... (i = 4 * (H * split + head) + part: one each up to 4HS).
         first = (split * self.heads + head) * PARTS + part
@@ -254,32 +281,58 @@ class MlaAbsorb(MlaQuery):
                 self.insert(args, ss, 0, j, True, tid)
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        # B fragments: 4 latent n-tiles of 8 per warp, 4 k-chunks of 32 nope rows.
-        b_frags = [
-            [
-                ldmatrix(
-                    uk.iterator + (32 * kp + lane) * (L + 8) + 32 * warp + 8 * n,
-                    trans=True,
-                )
-                for kp in range(4)
+        if cutlass.const_expr(not self.strip_uk):
+            # B fragments: 4 latent n-tiles of 8 per warp, 4 k-chunks of 32 nope rows.
+            b_frags = [
+                [
+                    ldmatrix(
+                        uk.iterator + (32 * kp + lane) * (L + 8) + 32 * warp + 8 * n,
+                        trans=True,
+                    )
+                    for kp in range(4)
+                ]
+                for n in range(4)
             ]
-            for n in range(4)
-        ]
         chunks: cutlass.Constexpr = L * E // 16  # 16 B chunks per row
         for tile in cutlass.range(split, self.tiles, S, unroll=1):
             tok0 = tile * T
             if tile > split:
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.sync_threads()
+            if cutlass.const_expr(self.strip_uk):
+                # q8 only. A K pair uses the same W_UK fragments for both
+                # token halves. Each FP32 chain still executes ks=0..7.
+                out0 = zeros((4, 4), Float32)
+                out1 = zeros((4, 4), Float32)
+                for kp in cutlass.range(4, unroll=1):
+                    stripe = [
+                        ldmatrix(
+                            uk.iterator + (32 * kp + lane) * (L + 8) + 32 * warp + 8 * n,
+                            trans=True,
+                        )
+                        for n in range(4)
+                    ]
+                    for hks in cutlass.range_constexpr(2):
+                        p = 32 * kp + 16 * hks + 8 * (lane // 16)
+                        t0 = lane % 8 + 8 * ((lane // 8) % 2)
+                        a0 = ldmatrix(qn.iterator + t0 * (128 + 8) + p)
+                        a1 = ldmatrix(qn.iterator + (16 + t0) * (128 + 8) + p)
+                        for n in cutlass.range_constexpr(4):
+                            b = stripe[n][2 * hks : 2 * hks + 2]
+                            mma_into(out0[n, None], a0, b, bf16=True)
+                            mma_into(out1[n, None], a1, b, bf16=True)
             for m in cutlass.range_constexpr(MT):
-                out = zeros((4, 4), Float32)
-                t = 16 * m + lane % 8 + 8 * ((lane // 8) % 2)
-                for ks in cutlass.range_constexpr(8):
-                    p = 16 * ks + 8 * (lane // 16)
-                    a = ldmatrix(qn.iterator + t * (128 + 8) + p)
-                    for n in cutlass.range_constexpr(4):
-                        b = b_frags[n][ks // 2][2 * (ks % 2) : 2 * (ks % 2) + 2]
-                        mma_into(out[n, None], a, b, bf16=True)
+                if cutlass.const_expr(self.strip_uk):
+                    out = out0 if cutlass.const_expr(m == 0) else out1
+                else:
+                    out = zeros((4, 4), Float32)
+                    nope_row = 16 * m + lane % 8 + 8 * ((lane // 8) % 2)
+                    for ks in cutlass.range_constexpr(8):
+                        p = 16 * ks + 8 * (lane // 16)
+                        a = ldmatrix(qn.iterator + nope_row * (128 + 8) + p)
+                        for n in cutlass.range_constexpr(4):
+                            b = b_frags[n][ks // 2][2 * (ks % 2) : 2 * (ks % 2) + 2]
+                            mma_into(out[n, None], a, b, bf16=True)
                 # Staged in shared memory (one pair per store): the rows leave as
                 # 16 B stores.
                 for n in cutlass.range_constexpr(4):
@@ -287,7 +340,7 @@ class MlaAbsorb(MlaQuery):
                         r = 16 * m + group + 8 * h
                         c = 32 * warp + 8 * n + 2 * quarter
                         lo, hi = out[n, 2 * h], out[n, 2 * h + 1]
-                        if cutlass.const_expr(self.ds):
+                        if cutlass.const_expr(self.q_bf16):
                             pairs[r, c // 2] = bf16x2(lo, hi)
                         else:
                             scaled = (Float32(BFloat16(v)) * qsi for v in (lo, hi))
@@ -296,7 +349,8 @@ class MlaAbsorb(MlaQuery):
             cute.arch.sync_threads()  # qn consumed, staged complete
             if tile + S < self.tiles:  # the next tile's rows load during the stores
                 self.stage_rows(q_rows, qn, tok0 + S * T, head, tid)
-            self.rope(q_rows, output, qsi, tok0, part, head, tid, args)
+            if cutlass.const_expr(not self.early_rope):
+                self.rope(q_rows, output, qsi, tok0, part, head, tid, args)
             for c in range(tid, T * chunks, 128):
                 t, k = c // chunks, c % chunks
                 if self.live(tok0 + t):
@@ -318,11 +372,6 @@ class MlaAbsorb(MlaQuery):
 # MlaAbsorb 21.1).
 QUANT_FROM = 160
 QUANT_HEADS = 64
-# The hybrid decode's wide batches (VLLM_KIMI_K3_HYBRID_WIDE_DECODE) take the bmm at
-# every head and row count (the TP1 path's numerics: same math, another rounding order
-# than MlaAbsorb).
-if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE:
-    QUANT_FROM = QUANT_HEADS = 1
 
 
 def absorb_bmm(heads: int, batch: int) -> bool:

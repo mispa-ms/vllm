@@ -4,6 +4,7 @@
 
 import math
 import os
+import re
 from collections.abc import Hashable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -154,6 +155,71 @@ _HYBRID_EP_UNBUILT = object()
 _FRONT_SITU_MIN_TOKENS = 256
 
 
+# [Kimi K3] begin pf lane: PP-SPILL
+# PP-SPILL (opt-in VLLM_K31_PP_MOE_SPILL): the env that moves the MoE / MLP half of
+# a non-final PP stage's last layer to the next stage (KV-neutral PP stage rebalancing; Q1 at equal EPLB placement).
+K31_PP_MOE_SPILL_ENV = "VLLM_K31_PP_MOE_SPILL"
+
+
+def k31_pp_moe_spill_plan(
+    spec: str | None,
+    num_hidden_layers: int,
+    pp_size: int,
+    attn_res_block_size: int | None,
+    pp_indices=None,
+) -> dict[int, int]:
+    """Parse and validate VLLM_K31_PP_MOE_SPILL -> {layer: home stage}.
+
+    `spec` is a comma list of 0-indexed layer ids, each optionally `:<stage>` = the stage that runs its MoE / MLP
+    half (it must be the layer's home stage + 1), e.g. "71:3,23:1" on the PP4 24,24,24,21 partition. Every layer
+    must be the LAST layer of a non-final stage: its attention half (and its KV) stays on its home stage, its
+    MoE / MLP half runs first on the next stage. Empty / unset -> {} (the stock model, byte for byte).
+    `pp_indices(rank) -> (start, end)` defaults to vLLM's partition (VLLM_PP_LAYER_PARTITION aware).
+    """
+    if spec is None or not spec.strip():
+        return {}
+    if pp_size < 2:
+        raise ValueError(f"{K31_PP_MOE_SPILL_ENV}={spec!r} needs pipeline parallelism (pp_size={pp_size})")
+    if attn_res_block_size is None:
+        raise NotImplementedError(f"{K31_PP_MOE_SPILL_ENV}: only the AttnRes (Kimi K3) residual stream is supported")
+    if pp_indices is None:
+        from vllm.distributed.utils import get_pp_indices
+
+        def pp_indices(r):
+            return get_pp_indices(num_hidden_layers, r, pp_size)
+
+    ends = {pp_indices(r)[1] - 1: r for r in range(pp_size - 1)}   # last layer of each non-final stage -> stage
+    plan: dict[int, int] = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        layer_s, _, dest_s = item.partition(":")
+        try:
+            layer = int(layer_s)
+            dest = int(dest_s) if dest_s.strip() else None
+        except ValueError as e:
+            raise ValueError(f"{K31_PP_MOE_SPILL_ENV}: bad item {item!r} (want <layer>[:<stage>])") from e
+        if layer not in ends:
+            raise ValueError(
+                f"{K31_PP_MOE_SPILL_ENV}: layer {layer} is not the last layer of a non-final PP stage "
+                f"(stage ends {sorted(ends)})"
+            )
+        home = ends[layer]
+        if dest is not None and dest != home + 1:
+            raise ValueError(
+                f"{K31_PP_MOE_SPILL_ENV}: layer {layer} lives on stage {home}; its MoE half can only move to "
+                f"stage {home + 1}, not {dest}"
+            )
+        if layer in plan:
+            raise ValueError(f"{K31_PP_MOE_SPILL_ENV}: layer {layer} listed twice")
+        plan[layer] = home
+    return plan
+
+
+# [Kimi K3] end pf lane: PP-SPILL
+
+
 def use_kimi_k3_sequence_parallel(vllm_config: VllmConfig) -> bool:
     """Select Kimi K3's model-level sequence parallel path.
 
@@ -199,6 +265,20 @@ def shard_sequence_parallel_mlp(
     return (
         tp_size > 1 and intermediate_size % tp_size == 0 and hidden_size % tp_size == 0
     )
+
+
+def dense_tp_under_hybrid() -> bool:
+    """K31_HYB_DENSE0_TP (default on under VLLM_KIMI_K3_HYBRID_EP_MOE; =0 opts out): build
+    the dense (layer-0) MLP TP-sharded instead of replicated under sequence parallel.
+    The hybrid decode step runs it on all group rows + one TP all-reduce
+    (`hybrid.run_dense`); stock SP steps take KimiMLP's all-gather / reduce-scatter
+    path. Each rank then streams 1/tp of the 1.45 GB BF16 weight per step instead of
+    all of it (front_dense0: in-step same-boot A-B, see the commit message).
+    Only the dense MLP: the shared experts keep VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT,
+    which would also turn off the hybrid TP-MoE path."""
+    return envs.VLLM_KIMI_K3_HYBRID_EP_MOE and os.environ.get(
+        "K31_HYB_DENSE0_TP", "1"
+    ) == "1"
 
 
 def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
@@ -269,6 +349,7 @@ class KimiMLP(nn.Module):
         prefix: str = "",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
+        force_shard: bool = False,
     ) -> None:
         super().__init__()
 
@@ -277,8 +358,22 @@ class KimiMLP(nn.Module):
             intermediate_size,
             use_sequence_parallel,
             can_shard_sequence_parallel,
+        ) or (
+            # K31_HYB_DENSE0_TP (front_dense0): the hybrid decode's dense MLP
+            # TP-sharded at build (see `dense_tp_under_hybrid`).
+            force_shard
+            and use_sequence_parallel
+            and get_tensor_model_parallel_world_size() > 1
+            and intermediate_size % get_tensor_model_parallel_world_size() == 0
+            and hidden_size % get_tensor_model_parallel_world_size() == 0
         )
         replicate = use_sequence_parallel and not self.shard_sequence_parallel
+        if force_shard and self.shard_sequence_parallel:
+            logger.info_once(
+                "K31_HYB_DENSE0_TP on: dense MLP %s TP-sharded (tp %d)",
+                prefix,
+                get_tensor_model_parallel_world_size(),
+            )
 
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
@@ -553,6 +648,13 @@ class KimiMoE(nn.Module):
         min_moe_intermediate_per_partition = getattr(
             config, "min_moe_intermediate_per_partition", 256
         )
+        # EXPERTS-32 (k31-gb300): K31_TP32_Q32=1 pads the TP32 shard (96 rows) to 128, not 256, so the
+        # specialized decode runs the q32 experts engine (w13 256 rows, w2 K 128) instead of the TP16 engine on
+        # a 512-row pad (2x the streamed bytes; 1-GPU exact D84 16.8 vs 19.9 us/call). Same math: pads are zero.
+        import os as _os_q32
+
+        if self.tp_size == 32 and _os_q32.environ.get("K31_TP32_Q32", "0") == "1":
+            min_moe_intermediate_per_partition = 128
         if self.tp_size > 1 and not vllm_config.parallel_config.enable_expert_parallel:
             moe_intermediate_per_partition = moe_intermediate_size // self.tp_size
             if moe_intermediate_per_partition < min_moe_intermediate_per_partition:
@@ -769,6 +871,10 @@ class KimiMoE(nn.Module):
         router_logits, _ = self.gate(hidden_states)
         if not self.use_mega_moe:
             return router_logits, None
+        # K31_PF_RTOPK (default ON with K31P_POOL_ROLE=prefill)
+        out = self._k31_pf_rtopk(router_logits)
+        if out is not None:
+            return out
         return fused_grouped_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,
@@ -780,6 +886,47 @@ class KimiMoE(nn.Module):
             scoring_func=self.moe_router_activation_func,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+
+    # [Kimi K3] begin pf lane: K31_PF_RTOPK
+    def _k31_pf_rtopk(self, router_logits: torch.Tensor):
+        """PF-K3 opt-in K31_PF_RTOPK=1: the MegaMoE router top-k (896 experts, top-16, sigmoid) through K10's
+        kernel (one 128-thread CTA per row; bitwise vs fused_grouped_topk for rows with >= 16 finite scores, K10
+        test suite + PF-K3 eab1 at 8192 rows) at >= K31_PF_RTOPK_MIN rows: 18.4 vs 28.0 mJ per 8192-row call at the
+        cap. Only the (weights, ids) outputs are used: the route-stage outputs go to a 1-element scratch (stride 0).
+        The extension is built and run once eagerly before any use under graph capture; else the stock op."""
+        st = getattr(self, "_k31_rtopk_state", None)
+        if st is None:
+            st = False
+            from vllm.k31_pool import prefill_default  # int-39: default ON for prefill pools; K31_PF_RTOPK=0 off
+
+            if prefill_default("K31_PF_RTOPK"):
+                from vllm.model_executor.layers.fused_moe import k31_k10_topk as k10
+
+                bias = self.gate.e_score_correction_bias
+                if (k10.supported(router_logits.shape[-1], self.experts.top_k, self.moe_router_activation_func,
+                                  self.num_expert_group, self.topk_group)
+                        and bias is not None and bias.dtype == torch.float32):
+                    st = [k10, int(os.environ.get("K31_PF_RTOPK_MIN", "256")), False, None]
+            self._k31_rtopk_state = st
+        if st is False:
+            return None
+        k10, min_rows, warm, scratch = st
+        n = router_logits.shape[0]
+        if (n < min_rows or router_logits.dtype != torch.float32 or not router_logits.is_contiguous()):
+            return None
+        if not warm:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            k10.warmup()
+            st[2] = True
+            st[3] = (torch.empty(1, 1, dtype=torch.long, device=router_logits.device),
+                     torch.empty(1, 1, dtype=torch.float32, device=router_logits.device))
+            logger.info_once("K31_PF_RTOPK on: MegaMoE router top-k via the K10 kernel (>= %d rows)", min_rows)
+        idx_s, wt_s = st[3]
+        return k10.topk_route(router_logits, self.gate.e_score_correction_bias.data, self.moe_renormalize,
+                              float(self.routed_scaling_factor), idx_s.expand(n, 16), wt_s.expand(n, 16))
+
+    # [Kimi K3] end pf lane: K31_PF_RTOPK
 
     def _maybe_overlap_router_and_down_proj(
         self, hidden_states: torch.Tensor
@@ -918,12 +1065,15 @@ class KimiMoE(nn.Module):
         self.__dict__["_front_situ"] = front
         return front
 
-    def _mega_moe_shared_forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _mega_moe_shared_forward(self, x: torch.Tensor, qa=None) -> torch.Tensor:
         """Shared expert of the MegaMoE path. With VLLM_KIMI_K3_PREFILL_SHARED_GU,
         the MXFP8 gate_up GEMM, SiTU-and-mul and the down projection's activation
         quantization run as one kernel (k31_gu_situ), switched on by the first eager
         call once its probe is bitwise equal to the stock module. It interleaves the
-        gate_up weight in place, so a graph captured first keeps the stock path."""
+        gate_up weight in place, so a graph captured first keeps the stock path.
+        `qa`: x's MXFP8 copy from the post-attention AttnRes epilogue
+        (K31_PF_ATTNRES), bitwise the quantizer's output, used instead of
+        quantizing x again."""
         se = self.shared_experts
         fused = self.__dict__.get("_shared_gu", 0)
         if fused == 0:
@@ -937,11 +1087,46 @@ class KimiMoE(nn.Module):
 
                 fused = k31_gu_situ.shared_forward if k31_gu_situ.enable(se) else None
             self.__dict__["_shared_gu"] = fused
+        if qa is not None:
+            # K31_PF_ATTNRES (PF-K2).
+            if fused is not None:
+                return fused(se, x, qa)
+            gate_up, _ = se.gate_up_proj(qa)
+            return se.down(se.act_fn(gate_up))
         return se(x) if fused is None else fused(se, x)
+
+    # begin/end attnres lane: K31_PF_ATTNRES (PF-K2).
+    def _k31_shared_takes_q(self, num_tokens: int) -> bool:
+        """Whether forward() at this row count reaches _mega_moe_shared_forward
+        (K31_PF_ATTNRES post-attention fusion): MegaMoE with a shared expert, not
+        served by the hybrid EP layer, not the front SiTU GEMM path."""
+        if not self.use_mega_moe or self.shared_experts is None:
+            return False
+        ep = self._hybrid_ep_layer()
+        if ep is not None and ep.serves(num_tokens):
+            return False
+        return not (
+            num_tokens >= _FRONT_SITU_MIN_TOKENS
+            and envs.VLLM_KIMI_K3_FRONT_SITU_GEMM
+            and self._front_situ_gemm() is not None
+        )
+
+    def _k31_take_ar_qa(self, x: torch.Tensor):
+        """The MXFP8 copy of x the post-attention AttnRes stashed for this
+        forward (K31_PF_ATTNRES), or None. Always cleared, so never reused."""
+        st = self.__dict__.pop("_k31_ar_qa", None)
+        if st is None or st[0] != x.data_ptr() or st[1].orig_shape[0] != x.shape[0]:
+            return None
+        return st[1]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        k31_ar_qa = (
+            self._k31_take_ar_qa(hidden_states)
+            if "_k31_ar_qa" in self.__dict__
+            else None
+        )
         ep = self._hybrid_ep_layer() if self.use_mega_moe else None
         if ep is not None and ep.serves(num_tokens):
             return ep.run(hidden_states)
@@ -983,7 +1168,7 @@ class KimiMoE(nn.Module):
             # The shared output is folded into the up-projection GEMM's beta-add
             # epilogue, so combining the two branches costs no extra kernel.
             shared_output = (
-                self._mega_moe_shared_forward(hidden_states)
+                self._mega_moe_shared_forward(hidden_states, k31_ar_qa)
                 if self.shared_experts is not None
                 else None
             )
@@ -1012,10 +1197,21 @@ class KimiDecoderLayer(nn.Module):
         run_gemm_rs_ar: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
         register_with_eplb: bool = False,
+        k31_part: str = "full",
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
         self.layer_idx = int(prefix.rsplit(".", 1)[1])
+        # PP-SPILL (VLLM_K31_PP_MOE_SPILL): "attn" = only the
+        # attention half (pre-attention AttnRes + attention; the owner stage, which
+        # keeps the KV), "mlp" = only the MoE / MLP half (post-attention AttnRes +
+        # MLP; the next stage: no attention module, so no KV spec). The missing
+        # half's modules are PPMissingLayer, so its checkpoint tensors skip through
+        # is_pp_missing_parameter. "full" = the stock layer.
+        assert k31_part in ("full", "attn", "mlp"), k31_part
+        self.k31_part = k31_part
+        build_attn = k31_part != "mlp"
+        build_mlp = k31_part != "attn"
 
         self.is_moe = config.is_moe
         layer_idx = self.layer_idx
@@ -1029,7 +1225,10 @@ class KimiDecoderLayer(nn.Module):
         )
 
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
-        if config.is_kda_layer(layer_idx):
+        if not build_attn:
+            # PP-SPILL "mlp": the attention half runs on the previous stage.
+            self.self_attn = PPMissingLayer()
+        elif config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
             # This class also serves standalone Kimi-Linear through the model
@@ -1095,10 +1294,16 @@ class KimiDecoderLayer(nn.Module):
                     run_gemm_rs_ar=run_gemm_rs_ar,
                 )
 
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and build_attn:
             self.self_attn.o_proj.reduce_results = False
 
-        if self.is_moe_layer:
+        if not build_mlp:
+            # PP-SPILL "attn": the MoE / MLP half runs on the next stage (no
+            # experts, no EPLB registration here).
+            if self.is_moe_layer:
+                self.block_sparse_moe = PPMissingLayer()
+            self.mlp = PPMissingLayer()
+        elif self.is_moe_layer:
             self.block_sparse_moe = KimiMoE(
                 config=config,
                 vllm_config=vllm_config,
@@ -1122,10 +1327,17 @@ class KimiDecoderLayer(nn.Module):
                 run_gemm_rs_ar=run_gemm_rs_ar,
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
+                force_shard=dense_tp_under_hybrid(),
             )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+        self.input_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if build_attn
+            else PPMissingLayer()
+        )
+        self.post_attention_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if build_mlp
+            else PPMissingLayer()
         )
 
         attn_res_block_size = config.attn_res_block_size
@@ -1136,23 +1348,37 @@ class KimiDecoderLayer(nn.Module):
             self.is_block_write_layer = layer_idx % self.attn_res_block_size == 0
             self.block_write_idx = layer_idx // self.attn_res_block_size
             self.prev_valid_blocks = cdiv(layer_idx, self.attn_res_block_size)
-            self.self_attention_res_norm = RMSNorm(
-                config.hidden_size, eps=config.rms_norm_eps
+            self.self_attention_res_norm = (
+                RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+                if build_attn
+                else PPMissingLayer()
             )
-            self.mlp_res_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            self.self_attention_res_proj = ReplicatedLinear(
-                config.hidden_size,
-                1,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.self_attention_res_proj",
+            self.mlp_res_norm = (
+                RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+                if build_mlp
+                else PPMissingLayer()
             )
-            self.mlp_res_proj = ReplicatedLinear(
-                config.hidden_size,
-                1,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.mlp_res_proj",
+            self.self_attention_res_proj = (
+                ReplicatedLinear(
+                    config.hidden_size,
+                    1,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.self_attention_res_proj",
+                )
+                if build_attn
+                else PPMissingLayer()
+            )
+            self.mlp_res_proj = (
+                ReplicatedLinear(
+                    config.hidden_size,
+                    1,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.mlp_res_proj",
+                )
+                if build_mlp
+                else PPMissingLayer()
             )
 
     def _run_self_attn(
@@ -1170,6 +1396,7 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor | None,
         residual: torch.Tensor | None,
         prefix_sum: torch.Tensor | None,
+        k31_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         if not self.use_attn_res:
             assert hidden_states is not None
@@ -1182,6 +1409,25 @@ class KimiDecoderLayer(nn.Module):
 
         assert prefix_sum is not None
         assert residual is not None
+        if k31_q and self._k31_ar_on("pre", prefix_sum.shape[0]):
+            # K31_PF_ATTNRES (PF-K2): the KDA in_proj consumes
+            # the AttnRes output as MXFP8 straight from the AttnRes kernel's
+            # epilogue (no BF16 output, no separate quantizer); bitwise to the
+            # stock pair. Only forward() / forward_attn_half() ask for it.
+            r = self._k31_ar_fused(
+                prefix_sum,
+                hidden_states,
+                residual,
+                self.self_attention_res_norm,
+                self.self_attention_res_proj,
+                self.input_layernorm,
+                self.prev_valid_blocks,
+                self.block_write_idx if self.is_block_write_layer else -1,
+                False,
+                self.self_attn.in_proj_qkvgfab,
+            )
+            if r is not None:
+                return r[1], prefix_sum, residual
         hidden_states = attn_res(
             prefix_sum,
             hidden_states,
@@ -1196,11 +1442,133 @@ class KimiDecoderLayer(nn.Module):
         )
         return hidden_states, prefix_sum, residual
 
+    # begin attnres lane: K31_PF_ATTNRES (PF-K2).
+    def _k31_ar_on(self, which: str, num_tokens: int) -> bool:
+        """K31_PF_ATTNRES: whether this layer's pre-attention ("pre": a KDA
+        layer whose in_proj takes a pre-quantized MXFP8 activation) or
+        post-attention ("post": a MegaMoE layer whose shared expert gate_up
+        takes one) AttnRes call runs with the fused MXFP8 epilogue at this row
+        count."""
+        d = self.__dict__.get("_k31_ar")
+        if d is None:
+            from vllm.models.kimi_k3.nvidia.ops import k31_attnres_q
+
+            d = {"pre": False, "post": False}
+            if (
+                self.use_attn_res
+                and not self.use_sequence_parallel
+                and k31_attnres_q.enabled()
+            ):
+                from vllm.model_executor.layers.fusion.quant_activation import (
+                    get_input_quant_key,
+                )
+                from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                    kMxfp8Dynamic,
+                )
+
+                lin = getattr(self.self_attn, "in_proj_qkvgfab", None)
+                d["pre"] = (
+                    isinstance(self.self_attn, KimiK3DeltaAttention)
+                    and lin is not None
+                    and get_input_quant_key(lin) == kMxfp8Dynamic
+                )
+                se = getattr(self.mlp, "shared_experts", None)
+                d["post"] = (
+                    isinstance(self.mlp, KimiMoE)
+                    and self.mlp.use_mega_moe
+                    and se is not None
+                    and hasattr(se, "gate_up_proj")
+                    and not getattr(se, "shard_sequence_parallel", False)
+                    and get_input_quant_key(se.gate_up_proj) == kMxfp8Dynamic
+                )
+                logger.info_once(
+                    "K31_PF_ATTNRES: fused AttnRes + MXFP8 epilogue for the KDA "
+                    "in_proj (pre) / MegaMoE shared gate_up (post) inputs"
+                )
+            self.__dict__["_k31_ar"] = d
+        if not d[which]:
+            return False
+        from vllm.models.kimi_k3.nvidia.ops import k31_attnres_q
+
+        if num_tokens < k31_attnres_q.MIN_TOKENS:
+            return False
+        if which == "pre":
+            # Keep the stock BF16 input where the KDA forward would take its
+            # captured projection-overlap path (it needs the BF16 activation).
+            return not (
+                num_tokens <= getattr(self.self_attn, "_projection_overlap_max_tokens", 0)
+                and torch.cuda.is_current_stream_capturing()
+            )
+        return self.mlp._k31_shared_takes_q(num_tokens)
+
+    def _k31_ar_fused(
+        self,
+        prefix,
+        delta,
+        blocks,
+        res_norm,
+        res_proj,
+        out_norm,
+        num_blocks,
+        block_write_idx,
+        write_bf16,
+        consumer,
+    ):
+        """The fused AttnRes + MXFP8 call when its variant passed the bitwise
+        probe: (BF16 output or None, QuantizedActivation for `consumer`);
+        None -> the caller runs the stock op."""
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+            get_input_quant_key,
+        )
+        from vllm.models.kimi_k3.nvidia.ops import k31_attnres_q
+
+        if not k31_attnres_q.supported(
+            prefix, delta, blocks, num_blocks, block_write_idx
+        ):
+            # Non-dense / out-of-range inputs: the stock op (Triton fallback).
+            return None
+        eps = res_norm.variance_epsilon
+        out_eps = out_norm.variance_epsilon
+        if not k31_attnres_q.ready(
+            num_blocks,
+            delta is not None,
+            block_write_idx,
+            write_bf16,
+            eps,
+            out_eps,
+            prefix.device,
+        ):
+            return None
+        out, q, sf = k31_attnres_q.attn_res_mxfp8(
+            prefix,
+            delta,
+            blocks,
+            res_norm.weight,
+            res_proj.weight.squeeze(0),
+            out_norm.weight,
+            num_blocks,
+            block_write_idx,
+            eps,
+            out_eps,
+            write_bf16,
+        )
+        qa = QuantizedActivation(
+            data=q,
+            scale=sf,
+            orig_dtype=prefix.dtype,
+            orig_shape=prefix.shape,
+            quant_key=get_input_quant_key(consumer),
+        )
+        return out, qa
+
+    # end attnres lane
     def _post_attn_norm(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor | None,
+        k31_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         if not self.use_attn_res:
             hidden_states, residual = self.post_attention_layernorm(
@@ -1209,12 +1577,38 @@ class KimiDecoderLayer(nn.Module):
             return hidden_states, prefix_sum, residual
 
         assert prefix_sum is not None
-        if self.is_block_write_layer:
+        if hidden_states is None:
+            # PP-SPILL "mlp": the previous stage ran the attention half and folded
+            # its output into prefix_sum (bf16 add at the PP boundary = this
+            # kernel's in-place prefix update, bitwise), or restarted the prefix at
+            # it (block-write layer): AttnRes over prefix_sum as is.
+            prefix_delta = None
+        elif self.is_block_write_layer:
             prefix_sum = hidden_states
             prefix_delta = None
         else:
             prefix_delta = hidden_states
         mlp_valid_blocks = self.prev_valid_blocks + self.is_block_write_layer
+        if k31_q and self._k31_ar_on("post", prefix_sum.shape[0]):
+            # K31_PF_ATTNRES (PF-K2): BF16 output (router /
+            # MegaMoE) plus the shared expert's MXFP8 gate_up input from the
+            # same kernel; handed to the MoE block for this forward only
+            # (KimiMoE._k31_take_ar_qa pops it).
+            r = self._k31_ar_fused(
+                prefix_sum,
+                prefix_delta,
+                residual,
+                self.mlp_res_norm,
+                self.mlp_res_proj,
+                self.post_attention_layernorm,
+                mlp_valid_blocks,
+                -1,
+                True,
+                self.mlp.shared_experts.gate_up_proj,
+            )
+            if r is not None:
+                self.mlp.__dict__["_k31_ar_qa"] = (r[0].data_ptr(), r[1])
+                return r[0], prefix_sum, residual
         hidden_states = attn_res(
             prefix_sum,
             prefix_delta,
@@ -1238,7 +1632,7 @@ class KimiDecoderLayer(nn.Module):
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         hidden_states, prefix_sum, residual = self._pre_attn_norm(
-            hidden_states, residual, prefix_sum
+            hidden_states, residual, prefix_sum, k31_q=True
         )
         assert hidden_states is not None
 
@@ -1267,10 +1661,50 @@ class KimiDecoderLayer(nn.Module):
             hidden_states = sp_reduce_scatter(hidden_states)
 
         hidden_states, prefix_sum, residual = self._post_attn_norm(
-            hidden_states, residual, prefix_sum
+            hidden_states, residual, prefix_sum, k31_q=True
         )
 
         # MoE/MLP.
+        hidden_states = self.mlp(hidden_states)
+        return hidden_states, prefix_sum, residual
+
+    # PP-SPILL halves.
+    def forward_attn_half(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """PP-SPILL owner stage (k31_part "attn"): pre-attention AttnRes +
+        attention only, the same ops as forward(). Returns (pending delta or None,
+        prefix_sum, residual) with _post_attn_norm's prefix semantics: a
+        block-write layer restarts the prefix at the attention output (delta
+        None); any other layer leaves the attention output as the pending delta,
+        which the PP boundary folds into prefix_sum."""
+        assert self.use_attn_res and not self.use_sequence_parallel
+        hidden_states, prefix_sum, residual = self._pre_attn_norm(
+            hidden_states, residual, prefix_sum, k31_q=True
+        )
+        hidden_states = self._run_self_attn(positions, hidden_states)
+        if self.is_block_write_layer:
+            return None, hidden_states, residual
+        return hidden_states, prefix_sum, residual
+
+    def forward_mlp_half(
+        self,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """PP-SPILL receiving stage (k31_part "mlp"): post-attention AttnRes over
+        the received prefix (the previous stage already folded this layer's
+        attention output into it) + the MoE / MLP. Returns (MLP output = the
+        pending delta for the next layer, prefix_sum, residual), as forward()
+        does."""
+        assert self.use_attn_res and not self.use_sequence_parallel
+        hidden_states, prefix_sum, residual = self._post_attn_norm(
+            None, residual, prefix_sum, k31_q=True
+        )
         hidden_states = self.mlp(hidden_states)
         return hidden_states, prefix_sum, residual
 
@@ -1301,6 +1735,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
     }
 
     supports_aux_hidden_states_over_pp = True
+    # PP-SPILL defaults (set per stage in __init__; class-level for
+    # instances built without it, e.g. tests).
+    _k31_spill_plan: dict[int, int] = {}
+    _k31_spill_out: int | None = None
+    _k31_spill_in: int | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1364,7 +1803,30 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 device=topk_buffer_device,
             )
 
-        def get_layer(prefix: str):
+        # PP-SPILL (opt-in VLLM_K31_PP_MOE_SPILL): {layer: home
+        # stage}. This stage's last layer may run attention only (_k31_spill_out);
+        # the previous stage's last layer may run its MoE / MLP half here first
+        # (_k31_spill_in). start_layer / end_layer, the PP tensors and every KV
+        # spec stay as stock.
+        pp_group = get_pp_group()
+        self._k31_spill_plan = k31_pp_moe_spill_plan(
+            os.environ.get(K31_PP_MOE_SPILL_ENV),
+            config.num_hidden_layers,
+            pp_group.world_size,
+            self.attn_res_block_size,
+        )
+        self._k31_spill_out = None
+        self._k31_spill_in = None
+        for spill_layer, home in self._k31_spill_plan.items():
+            if home == pp_group.rank_in_group:
+                self._k31_spill_out = spill_layer
+            elif home + 1 == pp_group.rank_in_group:
+                self._k31_spill_in = spill_layer
+
+        def get_layer(prefix: str, k31_part: str | None = None):
+            if k31_part is None:
+                idx = int(prefix.rsplit(".", 1)[1])
+                k31_part = "attn" if idx == self._k31_spill_out else "full"
             return KimiDecoderLayer(
                 config,
                 vllm_config,
@@ -1373,13 +1835,55 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 run_gemm_rs_ar=self.run_gemm_rs_ar,
                 topk_indices_buffer=self.topk_indices_buffer,
                 register_with_eplb=vllm_config.parallel_config.enable_eplb,
+                k31_part=k31_part,
             )
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            get_layer,
-            prefix=f"{prefix}.layers",
+        # The spilled-in MoE half is built first, so modules keep layer order on
+        # this stage.
+        spill_in_layer = (
+            get_layer(f"{prefix}.layers.{self._k31_spill_in}", "mlp")
+            if self._k31_spill_in is not None
+            else None
         )
+        from . import compressed_scales
+
+        use_scales = not self._k31_spill_plan and compressed_scales.enabled(vllm_config)
+        with compressed_scales.construction(use_scales) as pool:
+            self.start_layer, self.end_layer, self.layers = make_layers(
+                config.num_hidden_layers,
+                get_layer,
+                prefix=f"{prefix}.layers",
+            )
+        self._compressed_scale_device = pool.finish(self.layers) if pool else None
+        if spill_in_layer is not None:
+            assert self._k31_spill_in == self.start_layer - 1, (
+                self._k31_spill_in,
+                self.start_layer,
+            )
+            assert isinstance(self.layers[self._k31_spill_in], PPMissingLayer)
+            from vllm.model_executor.offloader import get_offloader
+
+            self.layers[self._k31_spill_in] = get_offloader().wrap_modules(
+                m for m in (spill_in_layer,)
+            )[0]
+        if self._k31_spill_out is not None:
+            assert self._k31_spill_out == self.end_layer - 1, (
+                self._k31_spill_out,
+                self.end_layer,
+            )
+        if self._k31_spill_plan:
+            logger.info(
+                "PP-SPILL %s=%s: stage %d of %d, layers [%d, %d): attention-only "
+                "last layer %s, MoE half of layer %s first",
+                K31_PP_MOE_SPILL_ENV,
+                os.environ.get(K31_PP_MOE_SPILL_ENV),
+                pp_group.rank_in_group,
+                pp_group.world_size,
+                self.start_layer,
+                self.end_layer,
+                self._k31_spill_out,
+                self._k31_spill_in,
+            )
 
         if config.dsa_config is not None:
             # A DSA layer silently built as dense MLA would be invisible in
@@ -1456,6 +1960,14 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         super()._set_aux_hidden_state_layers(layers)
+        bad = [L for L in self._k31_spill_plan if L + 1 in self.aux_hidden_state_layers]
+        if bad:
+            # PP-SPILL: the output of a spilled layer only exists on
+            # the next stage, after this stage's aux capture point.
+            raise ValueError(
+                f"{K31_PP_MOE_SPILL_ENV}: layers {bad} feed auxiliary hidden-state "
+                f"layers {self.aux_hidden_state_layers}; spill a different layer"
+            )
         if self.use_attn_res and self._aux_attn_res_stream:
             pp = get_pp_group()
             if not pp.is_last_rank and self.end_layer in self.aux_hidden_state_layers:
@@ -1571,10 +2083,28 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             hidden_states = None
             residual = block_residual
 
+        spill_out = self._k31_spill_out
+        if self._k31_spill_in is not None:
+            # PP-SPILL: the previous stage's last layer ran attention
+            # only and sent prefix_sum with its attention output folded in; its
+            # MoE / MLP half runs here before this stage's first layer.
+            assert (
+                hidden_states is None and prefix_sum is not None and residual is not None
+            )
+            hidden_states, prefix_sum, residual = self.layers[
+                self._k31_spill_in
+            ].forward_mlp_half(residual, prefix_sum)
+
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
+            if layer_idx == spill_out:
+                # PP-SPILL: attention half only; the next stage runs the MoE half.
+                hidden_states, prefix_sum, residual = layer.forward_attn_half(
+                    positions, hidden_states, residual, prefix_sum
+                )
+                continue
             hidden_states, prefix_sum, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -1594,11 +2124,15 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
                 aux_hidden_states.append(aux_hidden_state)
 
-        assert hidden_states is not None
+        assert hidden_states is not None or spill_out is not None
         assert residual is not None
         if not get_pp_group().is_last_rank:
             if prefix_sum is not None:
-                hidden_states = hidden_states + prefix_sum
+                # PP-SPILL: a spilled block-write layer restarted the prefix at its
+                # attention output (delta None).
+                hidden_states = (
+                    prefix_sum if hidden_states is None else hidden_states + prefix_sum
+                )
             if self.use_sequence_parallel and aux_hidden_states:
                 # The runner hands earlier stages' aux hidden states to the
                 # speculator as received, so they cross stages unsharded.
@@ -1764,6 +2298,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
+            if _SMOKE_TRUNCATED_LAYERS:
+                # Numerics smokes (VLLM_K31_SMOKE_TRUNCATED_LAYERS=1) build the
+                # first num_hidden_layers layers of the real checkpoint.
+                m = _LAYER_IDX_RE.search(name)
+                if m and int(m.group(1)) >= self.config.num_hidden_layers:
+                    continue
             if "rotary_emb.cos_cached" in name or "rotary_emb.sin_cached" in name:
                 # Models trained using ColossalAI may include these tensors in
                 # the checkpoint. Skip them.
@@ -1876,6 +2416,15 @@ class KimiLinearForCausalLM(
         else:
             self.lm_head = PPMissingLayer()
         enable_kimi_k3_low_latency_gemm(self, self.model_config.dtype)
+        # --- K31_PK7_LMHEAD ---------------------------------------
+        # Opt-in K31_PK7_LMHEAD=1: the lm_head on PK7 (persistent K7 pair core, weight
+        # re-laid out in place to tile-contiguous; bitwise vs the stock head). The
+        # DSpark drafter shares this module. See cutedsl/gemm/k7_head.py.
+        if os.environ.get("K31_PK7_LMHEAD", "0") == "1" and get_pp_group().is_last_rank:
+            from .specialized_decode.cutedsl.gemm.k7_head import install_pk7_lm_head
+
+            install_pk7_lm_head(self.lm_head)
+        # --- end ----------------------------------------------------
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size, scale=logit_scale
@@ -1883,6 +2432,10 @@ class KimiLinearForCausalLM(
         # decode_backend=latency_specialized: a specialized decode executor over
         # self.model, built by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
+        if self.specialized_decode_config is not None and self.model._k31_spill_plan:
+            raise NotImplementedError(
+                f"{K31_PP_MOE_SPILL_ENV} does not support the specialized decode"
+            )
         self.specialized_decode: SpecializedDecode | None = None
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
@@ -1961,9 +2514,23 @@ class KimiLinearForCausalLM(
     def build_specialized_decode(self) -> None:
         from .specialized_decode.runtime.decode import SpecializedDecode
 
+        if self.model._compressed_scale_device is not None:
+            from . import compressed_scales
+
+            compressed_scales.finalize(
+                self.model.layers, self.model._compressed_scale_device
+            )
+        if getattr(self.specialized_decode, "stem_cache", None) is not None:
+            raise RuntimeError("Immutable cached stem, restart the worker.")
         self.specialized_decode = SpecializedDecode(
             self.model, self.specialized_decode_config
         )
+        # K31_LMHEAD_TP4=1: the DEP decode's lm_head vocab-parallel over each
+        # node's DP ranks (collective over the world; no-op when off).
+        from .specialized_decode.runtime import lmhead_tp4
+
+        if lmhead_tp4.ON:
+            lmhead_tp4.build(self.specialized_decode, self.lm_head)
         # From here on forward() returns normalized hidden states on every step: the
         # specialized decode's last AttnRes applies the norm, and forward() applies it
         # to each step that falls back to the stock forward (prefills, larger batches,
@@ -2058,6 +2625,8 @@ class KimiLinearForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
+        if getattr(self.specialized_decode, "stem_cache", None) is not None:
+            self.specialized_decode.stem_cache.invalidate()
         return loader.load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
@@ -2069,7 +2638,17 @@ class KimiLinearForCausalLM(
                 if isinstance(module, KimiK3DSAAttention):
                     module.pack_projections()
         if self.specialized_decode is not None:
+            if self.model._compressed_scale_device is not None:
+                from . import compressed_scales
+
+                compressed_scales.verify(
+                    self.model.layers, self.model._compressed_scale_device
+                )
             self.specialized_decode.process_weights_after_loading()
+
+
+_SMOKE_TRUNCATED_LAYERS = os.environ.get("VLLM_K31_SMOKE_TRUNCATED_LAYERS") == "1"
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def get_spec_layer_idx_from_weight_name(
@@ -2517,5 +3096,12 @@ class KimiK3ForConditionalGeneration(
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        from . import nvfp4_view
+
+        if nvfp4_view.enabled(self.config):
+            # nvidia/Kimi-K3.1-Pro-NVFP4 through the MXFP4 model: NVFP4 experts -> MXFP4, MXFP8 -> BF16 (exact).
+            weights = nvfp4_view.view_weights(weights)
         loader = AutoWeightsLoader(self)
+        if getattr(self.language_model.specialized_decode, "stem_cache", None) is not None:
+            self.language_model.specialized_decode.stem_cache.invalidate()
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

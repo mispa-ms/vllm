@@ -31,9 +31,9 @@
 //   statistics once P has landed and publishes them on an mbarrier. Multichunk
 //   rows keep the PV accumulators in a shared-memory inbox (rescaled across
 //   chunks) and merge the four splits after the last chunk.
-// Merge CTA (16 warps): warps 0-5 poll three heads' LSEs and partial rows (they
-// never read rows/valid, so no PDL
-//   wait); each warp computes the source weights cooperatively, each thread
+// Merge CTA (16 warps): after the PDL wait (earlier grids re-armed the
+//   mailboxes), warps 0-5 poll three heads' LSEs and partial rows; each warp
+//   computes the source weights cooperatively, each thread
 //   merges eight latent columns in source order, rounds to BF16 and sends them
 //   to the CTAs that need those heads. Warps 6-11 apply transposed W_UV to all
 //   eight rows for three (head, 16-value-column) tiles, one of the two HMMA
@@ -50,8 +50,7 @@
 namespace {
 
 #ifndef DCP_BOX_CAP
-  #define DCP_BOX_CAP \
-    64  // DcpBox rows (mailbox capacity): the kernel is built for 64 and 256
+  #define DCP_BOX_CAP 64  // DcpBox rows (mailbox capacity)
 #endif
 constexpr int B = 8, DCP = 16, H = 6, QH = 128, TOPK = 2048, CAP = DCP_BOX_CAP;
 constexpr int ROW = 576, LATENT = 512, SPLIT = 4, CHUNK = 64, COLS = 128,
@@ -64,8 +63,22 @@ constexpr int ATT = B * TILES * SPLIT;  // 96 attention CTAs
 #endif
 constexpr int HPC = H / MCL;  // local heads per merge cluster
 constexpr int MRG = B * MCL;  // merge CTAs: MCL clusters of 8 (CTA rank = row)
-constexpr int CL = 8;  // cluster size: attention = two 4-CTA split groups
+#ifndef SDCP_REQS
+  #define SDCP_REQS 1  // independent 8-row blocks per launch
+#endif
+#ifndef SDCP_Q
+  #define SDCP_Q 8  // verify rows per request
+#endif
+constexpr int REQS = SDCP_REQS, Q = SDCP_Q;
+// One request: one grid in clusters of 8 (attention: two split groups each).
+// More: an attention grid with one split group per cluster, so more of the
+// producers are resident at once, then a merge grid in clusters of 8.
+constexpr int CL = 8, ACL = REQS > 1 ? SPLIT : CL;
 constexpr int GRID = ATT + MRG;
+static_assert(B == 8 && ATT == 96 && MRG == 16 && CAP >= REQS * B,
+              "whole q8 requests");
+static_assert(Q % 2 == 0 && REQS * B % Q == 0, "whole requests of row pairs");
+static_assert(ATT % ACL == 0 && MRG % CL == 0, "independent request clusters");
 
 constexpr uint32_t NEG_LOG2_448 = 0xC10CEAEDu;  // -Float32(log2(448))
 constexpr uint32_t EMPTY_BITS = 0xFF61B1E6u;    // Float32(-3.0e38)
@@ -407,28 +420,46 @@ DEVI uint32_t ld_volatile(const void* p) {
                : "memory");
   return r;
 }
-DEVI void st_global_v4(void* p, uint32_t a, uint32_t b, uint32_t c,
-                       uint32_t d) {
-  asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(a), "r"(b),
-               "r"(c), "r"(d)
-               : "memory");
-}
-DEVI void st_global_v2(void* p, uint32_t a, uint32_t b) {
-  asm volatile("st.global.v2.b32 [%0], {%1,%2};" ::"l"(p), "r"(a), "r"(b)
-               : "memory");
-}
-DEVI void st_global(void* p, uint32_t a) {
-  asm volatile("st.global.b32 [%0], %1;" ::"l"(p), "r"(a) : "memory");
-}
+// Mailbox stores (pushes and re-arms) are relaxed.sys: peer GPUs store to the
+// same words, and a weak store there would be a data race in the PTX ISA
+// memory consistency model.
 DEVI void st_relaxed_v4(uint64_t p, uint32_t a, uint32_t b, uint32_t c,
                         uint32_t d) {
   asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p),
                "r"(a), "r"(b), "r"(c), "r"(d)
                : "memory");
 }
+DEVI void st_relaxed_v2(uint64_t p, uint32_t a, uint32_t b) {
+  asm volatile("st.relaxed.sys.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(a),
+               "r"(b)
+               : "memory");
+}
 DEVI void st_relaxed(uint64_t p, uint32_t a) {
   asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(a)
                : "memory");
+}
+// Mailbox reuse across calls (PTX ISA memory consistency model): a system-scope
+// release before a thread's LSE pushes and acquire on the LSE polls, so the
+// next call's LSE exchange orders each re-arm before the peers' next stores
+// into that mailbox; and the merge CTAs' PDL wait, so their polls follow the
+// earlier grids' re-arms. SDCP_UNORDERED_UNSAFE drops all three: that order is
+// then not guaranteed by the PTX memory model.
+DEVI void lse_release() {
+#ifndef SDCP_UNORDERED_UNSAFE
+  asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
+}
+DEVI uint32_t ld_lse(const void* p) {
+#ifdef SDCP_UNORDERED_UNSAFE
+  return ld_volatile(p);
+#else
+  uint32_t r;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+               : "=r"(r)
+               : "l"(p)
+               : "memory");
+  return r;
+#endif
 }
 DEVI void st_shared_v4(uint32_t a, uint32_t x, uint32_t y, uint32_t z,
                        uint32_t w) {
@@ -443,12 +474,15 @@ DEVI uint4 ld_shared_v4(uint32_t a) {
                : "r"(a));
   return r;
 }
-DEVI void st_volatile_shared(uint32_t a, uint32_t v) {
-  asm volatile("st.volatile.shared.u32 [%0], %1;" ::"r"(a), "r"(v) : "memory");
+// Merge-warp completion masks: release / acquire at CTA scope, so a re-arm is
+// ordered after the polls that read its chunk complete.
+DEVI void st_release_shared(uint32_t a, uint32_t v) {
+  asm volatile("st.release.cta.shared.u32 [%0], %1;" ::"r"(a), "r"(v)
+               : "memory");
 }
-DEVI uint32_t ld_volatile_shared(uint32_t a) {
+DEVI uint32_t ld_acquire_shared(uint32_t a) {
   uint32_t r;
-  asm volatile("ld.volatile.shared.u32 %0, [%1];"
+  asm volatile("ld.acquire.cta.shared.u32 %0, [%1];"
                : "=r"(r)
                : "r"(a)
                : "memory");
@@ -561,6 +595,11 @@ DEVI void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 DEVI void pdl_launch() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
+DEVI void merge_pdl_wait() {
+#ifndef SDCP_UNORDERED_UNSAFE
+  pdl_wait();
+#endif
+}
 
 DEVI float shfl_xor(float v, int m) {
   return __shfl_xor_sync(0xffffffffu, v, m);
@@ -604,8 +643,8 @@ DEVI void rearm_q(const uint8_t* qrows, int s,
   constexpr int PART = 32 * (ROW / 16) / SPLIT;
   if (tid < PART) {
     const int f = s * PART + tid;
-    st_global_v4(
-        (void*)(qrows + (f / (ROW / 16)) * ROW + (f % (ROW / 16)) * 16),
+    st_relaxed_v4(
+        (uint64_t)(qrows + (f / (ROW / 16)) * ROW + (f % (ROW / 16)) * 16),
         Q_SENT_WORD, Q_SENT_WORD, Q_SENT_WORD, Q_SENT_WORD);
   }
 }
@@ -662,7 +701,7 @@ DEVI void attention(const Params& p, uint8_t* smem, int cta) {
       sbase + OFF_BAR +
       24;  // single-chunk rows: warp 15's split statistics in hst
   const int r0 =
-      (cta % CL) & ~(SPLIT - 1);  // cluster rank of this group's split 0
+      (cta % ACL) & ~(SPLIT - 1);  // cluster rank of this group's split 0
   long long* speers = reinterpret_cast<long long*>(smem + OFF_PEERS);
   if (tid == 0) {
     mbar_init(kvbar,
@@ -1050,6 +1089,8 @@ DEVI void attention(const Params& p, uint8_t* smem, int cta) {
                       f2u(alpha), 0u);
       }
     }
+    // release for the single-chunk LSE pushes (warps 8, 9; qd 0; split 0)
+    if (!MULTI && s == 0 && (warp >> 1) == 4 && qd == 0) lse_release();
     mbar_wait(pbar, c & 1);
     // every CTA of the group sent chunk 0's P, so it finished QK and read its q
     // rows: re-arm this CTA's quarter
@@ -1432,6 +1473,7 @@ DEVI void attention(const Params& p, uint8_t* smem, int cta) {
               jj = gh % H;
     const int slotw = ((p.parity * DCP + p.rank) * CAP + b) * H + jj;
     mbar_wait_cta(peerbar, 0);
+    if (s == 0 && (tid & 15) == 0) lse_release();  // before its LSE push
     if (value > u2f(EMPTY_BITS)) {
       const uint64_t dst = (uint64_t)speers[owner] +
                            ((uint64_t)slotw * LATENT + s * COLS + c8) * 2;
@@ -1493,7 +1535,7 @@ DEVI void mma_gate(const Params& p, uint32_t sbase, uint32_t lbar, int t,
     }
 }
 
-DEVI void merge(const Params& p, uint8_t* smem, int cta) {
+DEVI void merge(const Params& p, uint8_t* smem, int cta, int row0 = 0) {
   // CTA m merges row m for HPC heads using two warps per head (warps 0 .. 2 HPC
   // - 1). Warps 2 HPC .. 4 HPC - 1 project all eight rows for m-tiles HPC*m ..
   // HPC*m+HPC-1, computed transposed: out^T = W_UV^T latent^T. Each output
@@ -1512,8 +1554,7 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
       sbase + M_OFF_BAR +
       8;  // the W_UV fragment copies (issued by warps 2 HPC .. 15)
   constexpr int WTHREADS = THREADS - 64 * HPC;
-  pdl_launch();  // never reads the predecessor's outputs: no
-                 // griddepcontrol.wait
+  pdl_launch();
   if (tid == 0) {
     mbar_init(lbar, 1);
     mbar_init(wbar, WTHREADS);
@@ -1540,6 +1581,7 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
       ((((size_t)p.parity * DCP * CAP + b) * H + hg) * LATENT + c8) / 8;
   uint4 val[DCP];
   if (warp < 2 * HPC) {
+    merge_pdl_wait();  // the earlier grids' re-arms of these mailboxes
     // Every source's chunk first: the warm-up pass and the early re-arm wait on
     // these loads, not on W_UV's.
 #pragma unroll
@@ -1558,8 +1600,9 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
                                                (size_t)v * 512);
     }
     cp_async_arrive_noinc(wbar);
+    merge_pdl_wait();  // proj and lens
   }
-  if (tid < 2 * HPC) st_volatile_shared(sbase + M_OFF_D + 4 * tid, 0u);
+  if (tid < 2 * HPC) st_release_shared(sbase + M_OFF_D + 4 * tid, 0u);
   __syncthreads();           // barriers initialized, completion masks zeroed
   cluster_arrive_relaxed();  // barrier armed (matched before the st.async into
                              // this CTA)
@@ -1589,14 +1632,15 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
         if (k < nk && !fin[k]) {
           const uint32_t d = __shfl_sync(
               0xffffffffu,
-              ld_volatile_shared(sbase + M_OFF_D + 4 * (rw + 4 * k)), 0);
+              ld_acquire_shared(sbase + M_OFF_D + 4 * (rw + 4 * k)), 0);
+          __syncwarp();  // lane 0's acquire, for every lane's re-arm
           uint32_t fresh = d & 0xFFFFu & ~armed[k];
           armed[k] |= fresh;
           while (fresh) {
             const int s = __ffs(fresh) - 1;
             fresh &= fresh - 1;
-            st_global_v4((void*)(rsrc[k] + s * SRC_STRIDE4), PAIR_SENT,
-                         PAIR_SENT, PAIR_SENT, PAIR_SENT);
+            st_relaxed_v4((uint64_t)(rsrc[k] + s * SRC_STRIDE4), PAIR_SENT,
+                          PAIR_SENT, PAIR_SENT, PAIR_SENT);
           }
           fin[k] = d >> 31;
         }
@@ -1619,7 +1663,7 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
                                      128 * mh + vb + 8 * vh + g];
           sig[vh][e] = sigmoid_base(u2f((uint32_t)gb << 16));
         }
-      active = ld_s32(p.lens) > 0;
+      active = ld_s32(p.lens + (row0 + 2 * qd) / Q) > 0;
     }
     cluster_wait();
     mbar_wait_cta(wbar, 0);  // the W_UV fragments landed
@@ -1685,7 +1729,8 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
     uint32_t cm = complete();
     {
       const uint32_t wcm = __reduce_and_sync(0xffffffffu, cm);
-      if (lane == 0) st_volatile_shared(dmask, wcm);
+      __syncwarp();  // every lane's polls, before lane 0's release
+      if (lane == 0) st_release_shared(dmask, wcm);
     }
     unsigned live = 0u;
     float scale = 0.f;
@@ -1702,7 +1747,7 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
         // kernels.
         if (lane < DCP) {
           do {
-            lw = ld_volatile(lse0 + lane * LSE_STRIDE);
+            lw = ld_lse(lse0 + lane * LSE_STRIDE);
           } while (lw == LSE_SENT);
         }
         live = __ballot_sync(0xffffffffu, u2f(lw) > EMPTY);
@@ -1725,8 +1770,9 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
           const uint32_t pend = live & ~cm;
           const bool fin = __all_sync(0xffffffffu, pend == 0);
           const uint32_t wcm = __reduce_and_sync(0xffffffffu, cm);
+          __syncwarp();
           if (lane == 0)
-            st_volatile_shared(dmask, wcm | (fin ? 0x80000000u : 0u));
+            st_release_shared(dmask, wcm | (fin ? 0x80000000u : 0u));
           if (fin) break;
 #pragma unroll
           for (int s = 0; s < DCP; ++s)
@@ -1761,13 +1807,39 @@ DEVI void merge(const Params& p, uint8_t* smem, int cta) {
       // the head are done with them
       named_sync(1 + hm, 64);
       if (real && (tid & 63) < DCP)
-        st_global(lse0 + (tid & 63) * LSE_STRIDE, LSE_SENT);
+        st_relaxed((uint64_t)(lse0 + (tid & 63) * LSE_STRIDE), LSE_SENT);
     }
   }
 }
 
 }  // namespace
 
+#if SDCP_REQS > 1
+// Producer b is global (0 .. 8 REQS - 1), so its mailbox & remote slot pitch and
+// %ctaid.x tile match one request's. It never polls the mergers.
+__global__ void __cluster_dims__(ACL, 1, 1) __launch_bounds__(THREADS, 1)
+    dsa_sparse_core(const Params p) {
+  extern __shared__ __align__(1024) uint8_t smem[];
+  attention(p, smem, blockIdx.x);
+}
+
+// Launched once every producer CTA of this rank is resident, so its polls never
+// wait for a producer that is not dispatched. It keeps the one-request merge's
+// scratch, registers and FP arithmetic and shifts only each request's global
+// bases, preserving all CAP strides.
+__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(THREADS, 1)
+    dsa_sparse_merge(const Params p) {
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int req = blockIdx.x / MRG;
+  const int start = req * B;
+  Params m = p;
+  m.box_partial += start * H * LATENT / 2;  // two BF16 values per word
+  m.box_lse += start * H;
+  m.proj += start * PITCH;
+  m.out += start * H * 128;
+  merge(m, smem, ATT + blockIdx.x % MRG, start);
+}
+#else
 __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(THREADS, 1)
     dsa_sparse_core(const Params p) {
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1777,17 +1849,13 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(THREADS, 1)
   else
     merge(p, smem, cta);
 }
+#endif
 
-extern "C" int dsa_setup() {
-  cudaError_t e = cudaFuncSetAttribute(
-      dsa_sparse_core, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-  return (int)e;
-}
-
-extern "C" int dsa_launch(const void* params, void* stream) {
-  const Params* p = static_cast<const Params*>(params);
+template <class Kernel>
+static cudaError_t launch(Kernel kernel, int grid, const Params& p,
+                          void* stream) {
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(GRID, 1, 1);
+  cfg.gridDim = dim3(grid, 1, 1);
   cfg.blockDim = dim3(THREADS, 1, 1);
   cfg.dynamicSmemBytes = SMEM;
   cfg.stream = (cudaStream_t)stream;
@@ -1796,7 +1864,28 @@ extern "C" int dsa_launch(const void* params, void* stream) {
   attrs[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attrs;
   cfg.numAttrs = 1;
-  cudaError_t e = cudaLaunchKernelEx(&cfg, dsa_sparse_core, *p);
+  return cudaLaunchKernelEx(&cfg, kernel, p);
+}
+
+extern "C" int dsa_setup() {
+  cudaError_t e = cudaFuncSetAttribute(
+      dsa_sparse_core, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+#if SDCP_REQS > 1
+  if (e == cudaSuccess)
+    e = cudaFuncSetAttribute(
+        dsa_sparse_merge, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+#endif
+  return (int)e;
+}
+
+extern "C" int dsa_launch(const void* params, void* stream) {
+  const Params& p = *static_cast<const Params*>(params);
+#if SDCP_REQS > 1
+  cudaError_t e = launch(dsa_sparse_core, REQS * ATT, p, stream);
+  if (e == cudaSuccess) e = launch(dsa_sparse_merge, REQS * MRG, p, stream);
+#else
+  cudaError_t e = launch(dsa_sparse_core, GRID, p, stream);
+#endif
   return (int)e;
 }
 

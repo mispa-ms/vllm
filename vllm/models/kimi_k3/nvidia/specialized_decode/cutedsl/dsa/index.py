@@ -149,13 +149,16 @@ class DsaIndex:
     """`key`/`weight`: column offsets of the wk and wv projections in the packed
     projection row; `mx`: key scales as packed UE8M0 (MX) bytes."""
 
-    def __init__(self, key: int, weight: int, mx: bool = False):
+    def __init__(self, key: int, weight: int, mx: bool = False, *, parallel=False):
+        self.parallel = parallel
+        self.threads = 544 if parallel else 256
+        self.rounds = 1 if parallel else 2
         self.key, self.weight, self.mx = key, weight, mx
 
     @cute.jit
     def __call__(self, *args):
         batch = args[1].shape[0]
-        launch(self.kernel, args, (batch, 1, 1), 256)
+        launch(self.kernel, args, (batch, 1, 1), self.threads)
 
     @cute.kernel
     def kernel(self, args):
@@ -166,25 +169,38 @@ class DsaIndex:
         half, column = lane // 16, (lane % 16) * 8
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
-        if cutlass.const_expr(is_fp4_cache(cache)):
-            row = at(q_out, token, 0, 0)
-            for p in cutlass.range_constexpr(2):
-                head = p * 16 + warp * 2 + half
-                values = load_bf16x8(at(iq, token, head * DIM + column), mutable=True)
-                quantize_fp4_query(values, 8, row, head, lane % 16, lane)
-                if lane % 16 == 0:
-                    wv = Float32(projected[token, self.weight + head])
-                    w_out[token, head] = w_out.element_type(wv * Float32(FP4_WEIGHT))
+        # Sixteen FP8 query warps and a separate insertion warp per token.
+        if cutlass.const_expr(self.parallel):
+            if warp < 16:
+                self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
+            else:
+                key_row = token
+                key = projected, self.key, norm_w, norm_b, cache, slots, key_row, eps
+                insert_key(*key, self.mx, lane)
         else:
-            self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
-        if warp == 0:
-            key = projected, self.key, norm_w, norm_b, cache, slots, token, eps
-            insert_key(*key, self.mx, lane)
+            if cutlass.const_expr(is_fp4_cache(cache)):
+                row = at(q_out, token, 0, 0)
+                for p in cutlass.range_constexpr(2):
+                    head = p * 16 + warp * 2 + half
+                    values = load_bf16x8(
+                        at(iq, token, head * DIM + column), mutable=True
+                    )
+                    quantize_fp4_query(values, 8, row, head, lane % 16, lane)
+                    if lane % 16 == 0:
+                        wv = Float32(projected[token, self.weight + head])
+                        w_out[token, head] = w_out.element_type(
+                            wv * Float32(FP4_WEIGHT)
+                        )
+            else:
+                self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
+            if warp == 0:
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, eps
+                insert_key(*key, self.mx, lane)
 
     @cute.jit
     def fp8_query(self, projected, iq, q_out, w_out, token, warp, lane):
         half, column = lane // 16, (lane % 16) * 8
-        for p in cutlass.range_constexpr(2):
+        for p in cutlass.range_constexpr(self.rounds):
             head = p * 16 + warp * 2 + half
             values = load_bf16x8(at(iq, token, head * DIM + column), mutable=True)
             amax = Float32(1e-10)

@@ -295,6 +295,18 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         _s31_after_loading(self)
         _drf_after_loading(self)
 
+    def prepare_markov_cache(self, spec, target_model) -> None:
+        """The fused GQA sampler shares the Kimi TP8 cache writer with MLA."""
+        if spec.num_speculative_steps not in (5, 7) or not hasattr(
+            self, "sample_sequential"
+        ):
+            return
+        from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.publication import (
+            prepare,
+        )
+
+        prepare(spec, target_model, self)
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
 
@@ -414,7 +426,18 @@ _S31_LOW_LATENCY = (
     "K31_DRF_ATTN",
 )
 # With VLLM_KIMI_K3_HYBRID_EP_MOE (hybrid decode), the context projection, Markov
-# sampling, decode GEMM and all-reduce + RMSNorm levers are on by default.
+# sampling, decode GEMM and all-reduce + RMSNorm levers are on by default, and so is
+# the one-launch draft attention block (the
+# hybrid's draft group is DCP 1 with 96/t q and 16/t KV heads per rank, so
+# DraftSwaAttention serves it; 1-GPU layer context between the served DraftGemm
+# neighbours: stock block 22.6-28.7 -> 4.8-12.8 us per draft layer, i.e. -17.6 /
+# -18.3 / -18.5 / -18.0 us at TP8 b1/2/4/8 and -19.1 / -18.6 / -15.9 at TP4 b1/4/8;
+# attention output error vs FP32 equal to FA4's; the K/V cache rows are bitwise
+# except a rare 1-BF16-ulp K element from the in-register norm + RoPE (TP4 b4: 1 of
+# 5120), a rounding-order difference). Default OFF under the hybrid until the in-step
+# A-B-A: K31_DRF_ATTN=1 turns it on, and it is
+# readable through K31_AB (k31_ab.env / values, note "drf_attn"), so it can ride a
+# stacked boot as a same-boot arm without moving the baseline.
 _S31_HYBRID = ("K31_S31FC", "K31_S31MK", "K31_S31DG", "K31_S31AR")
 
 
@@ -425,6 +448,32 @@ def _s31_on(name: str) -> bool:
         name in _S31_HYBRID and envs.VLLM_KIMI_K3_HYBRID_EP_MOE
     )
     return os.environ.get(name, "1" if on else "0") not in ("", "0")
+
+
+def _drf_attn_default() -> str:
+    import vllm.envs as envs
+
+    # HDO landing: on under the hybrid too (hdo6-a same-boot -0.10/-0.05/-0.11/-0.15 ms/step b1/b2/b4/b8;
+    # det v2.1 PASS under the landing set, hdo10-b). K31_DRF_ATTN=0 opts out.
+    on = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE or envs.VLLM_KIMI_K3_HYBRID_EP_MOE
+    return "1" if on else "0"
+
+
+def _drf_attn_any() -> bool:
+    """K31_DRF_ATTN on in the process env or in any K31_AB variant (provision)."""
+    from vllm.v1.worker.gpu import k31_ab
+
+    return any(
+        v not in (None, "", "0")
+        for v in k31_ab.values("K31_DRF_ATTN", _drf_attn_default())
+    )
+
+
+def _drf_attn_active() -> bool:
+    """K31_DRF_ATTN of the active K31_AB variant (read at each call: capture time)."""
+    from vllm.v1.worker.gpu import k31_ab
+
+    return k31_ab.env("K31_DRF_ATTN", _drf_attn_default()) not in (None, "", "0")
 
 
 def _s31_init(model: "Qwen3DSparkForCausalLM", prefix: str) -> None:
@@ -742,7 +791,7 @@ def _drf_attn_eligible(attn) -> bool:
 
 def _drf_backbone_init(backbone: "Qwen3DSparkModel") -> None:
     backbone._drf_attn = False
-    if not _s31_on("K31_DRF_ATTN"):
+    if not _drf_attn_any():
         return
     attns = [layer.self_attn for layer in backbone.layers]
     if not all(_drf_attn_eligible(a) for a in attns):
@@ -843,6 +892,9 @@ def _drf_attn_impl(
 
     state = _DRF_ATTN[key]
     attn = state["attn"]
+    if not _drf_attn_active():
+        # K31_AB arm (or env) with K31_DRF_ATTN off: the stock chain.
+        return _drf_attn_stock(attn, qkv, positions)
     launcher = state["launcher"]
     md, _, kv_cache, slot_mapping = get_attention_context(attn.attn.layer_name)
     num_tokens = qkv.shape[0]
@@ -879,6 +931,10 @@ def _drf_attn_impl(
             )
         return _drf_attn_stock(attn, qkv, positions)
     state["fused"] += 1
+    if key == 0:
+        from vllm.v1.worker.gpu import k31_ab
+
+        k31_ab.note("drf_attn")
     if state["fused"] in (1, 1000, 100000) and key == 0:
         logger.info(
             "drf DSpark draft attention: fused launch (%d calls, %d requests x %d rows, "
@@ -1019,7 +1075,7 @@ def _drf_gemm_impl(
     if (
         engine is not None
         and 1 <= m <= 32
-        and (m in engine.codes or not capturing)
+        and ((m, 0) in engine.codes or not capturing)
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and x.data_ptr() % 32 == 0
@@ -1081,7 +1137,10 @@ def _drf_install_gemms(model: "Qwen3DSparkForCausalLM") -> None:
     backbone = model.model
     tp16 = get_tensor_model_parallel_world_size() == 16
     norm_on = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE and tp16
-    want_norm = os.environ.get("K31_DRF_NORM", "1" if norm_on else "0") not in ("", "0")
+    # k31gb: default OFF. On GB300 TP16 the folded-norm drafter path cuts real acceptance
+    # from 4.78 to 1.80 on GSM8k (first-position acceptance 0.86 -> 0.41), i.e. the drafter
+    # is no longer served as shipped. Opt in with K31_DRF_NORM=1 only after it is fixed.
+    want_norm = os.environ.get("K31_DRF_NORM", "0") not in ("", "0")
     want_act = _s31_on("K31_DRF_ACT") or want_norm
     backbone._drf_norm = False
     if not (want_norm or want_act):

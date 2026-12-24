@@ -11,10 +11,11 @@ import queue
 import threading
 import time
 import uuid
-from collections import defaultdict
-from collections.abc import Collection, Iterator, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -40,6 +41,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    k31_harden,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    k31_reg_chunk as _k31_reg,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    k31_hdcp_check as _k31_hdcp,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    reg_selftest as _k31_reg_selftest,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import (
     DcpGather,
     DcpGatherConfig,
@@ -57,6 +70,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
     get_nixl_compatibility_factors,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.page_zeroer import (
+    PageZeroer,
+    unwritten_blocks,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
@@ -65,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
     _is_ssm_spec,
     compute_tp_mapping,
+    head_sharded_source_ranks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
@@ -85,6 +103,7 @@ from vllm.distributed.nixl_utils import (
     nixlRemoteDisconnectError,
 )
 from vllm.distributed.parallel_state import (
+    get_dcp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -115,6 +134,10 @@ from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_pair_exchange import (
+        DcpStagedExchanger,
+        PairRegion,
+    )
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
@@ -141,6 +164,32 @@ def _is_remote_disconnect(error: BaseException | None) -> bool:
     return nixlRemoteDisconnectError is not None and isinstance(
         error, nixlRemoteDisconnectError
     )
+
+
+class NixlPeerConfigMismatch(RuntimeError):
+    """A peer whose configuration needs a different KV mapping, e.g. another
+    DCP interleave. Fatal: the handshake records it and the worker's main thread
+    re-raises it, instead of failing requests into a silent recompute."""
+
+
+def _is_pow2_ratio(ratio: int) -> bool:
+    """Whether a D/P DCP ratio is a power of two of at least 2 (the ratios
+    the staged DCP pair exchange serves)."""
+    return ratio >= 2 and ratio & (ratio - 1) == 0
+
+
+def _describe_interleave(interleave: int | None) -> str:
+    return "not advertised (older peer)" if interleave is None else str(interleave)
+
+
+@dataclass(slots=True)
+class SubBlockPeer:
+    """A prefiller whose per-rank block is `sub_blocks` times the local one
+    (see `_sub_block_remote_meta`)."""
+
+    sub_blocks: int
+    # The per-rank block size it advertised.
+    block_size: int
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -296,6 +345,61 @@ class NixlBaseConnectorWorker:
     # Non-DCP prefill -> token-interleaved DCP decode, when `dcp_gather` is set.
     _dcp_gather: DcpGather | None = None
 
+    # Unwritten-page zeroing (see page_zeroer). register_kv_caches lists the
+    # device attention groups it covers (pull mode only); the zeroer is built on
+    # first use, so pulls that write every page they were given build nothing.
+    _page_zero_groups: tuple[int, ...] = ()
+    _page_zeroer: PageZeroer | None = None
+    # Group -> attention blocks the pulls posted this step leave unwritten, and
+    # the requests whose zeroing was queued this step (set in __init__).
+    _unwritten_batch: dict[int, list[int]] | None = None
+    _fresh_zeroed_reqs: set[ReqId] | None = None
+
+    # Per-rank Mamba state page geometry advertised to peers (see
+    # NixlAgentMetadata.mamba_state_geometry); None without Mamba.
+    _mamba_state_geometry: tuple[int, list[list[int]], list[str]] | None = None
+
+    # Transfer groups holding only head-sharded draft regions (a non-MLA draft
+    # under an MLA target), and those that DCP does not shard: the drafter
+    # runs at DCP 1, so every DCP rank holds every token of its heads. Under
+    # DCP their blocks pair by position from the end, read from the ranks
+    # owning the heads. Set by register_kv_caches.
+    _head_sharded_draft_groups: frozenset[int] = frozenset()
+    _dcp_replicated_draft_groups: frozenset[int] = frozenset()
+    # Per region, whether DCP shards its token positions (advertised).
+    _region_dcp_sharded: list[bool] | None = None
+
+    # DCP pair exchange (kv_connector_extra_config `dcp_pair_exchange`, see
+    # `_is_dcp_pair_peer` and dcp_pair_exchange.py), set in __init__, and the
+    # first peer mismatch a handshake found (see _raise_peer_config_mismatch).
+    _dcp_pair_exchange: Any = False
+    _dcp_pair_transport: str = "nccl"
+    _dcp_pair_automatic: bool = False
+    _dcp_pair_chunk_units: int = 4
+    _peer_config_mismatch: NixlPeerConfigMismatch | None = None
+    # Pair mode: the exchanger register_kv_caches builds and the transfer group
+    # it rewrites, the last metadata whose exchanges ran, and the event recorded
+    # after each step's exchanges with that step's metadata (see
+    # finalize_loaded_kv).
+    _pair_exchanger: "DcpStagedExchanger | None" = None
+    # K31 hetero-DCP debug checks (k31_hdcp_check.py; env-gated, off by default).
+    _k31_hdcp_flat: "torch.Tensor | None" = None
+    _k31_hdcp_timer: "_k31_hdcp.ExchangeTimer | None" = None
+    _k31_hdcp_recv: "dict[str, tuple] | None" = None
+    _pair_group: int | None = None
+    # Side-stream exchanges (transport "peer_copy"): the next step's forward
+    # waits for them on the device.
+    _pair_side: "torch.cuda.Stream | None" = None
+    _pair_side_events: tuple[torch.cuda.Event, ...] = ()
+    _pair_consumed: NixlConnectorMetadata | None = None
+    # (metadata, event, blocks the exchange rewrites) per exchanging step.
+    _pair_events: tuple[
+        tuple[NixlConnectorMetadata, torch.cuda.Event, frozenset[int]], ...
+    ] = ()
+    # Pair mode, peers whose per-rank block is a multiple of the local one:
+    # their attention blocks are read as sub-blocks (_sub_block_remote_meta).
+    _sub_block_peers: Mapping[EngineId, SubBlockPeer] = MappingProxyType({})
+
     def _compute_desc_ids(
         self,
         block_ids: BlockIds,
@@ -418,6 +522,7 @@ class NixlBaseConnectorWorker:
         src_blocks_data: np.ndarray,
         num_fa_descs: int,
         block_size_ratio: int = 1,
+        draft_plan: TPMapping | None = None,
     ) -> Iterator[np.ndarray]:
         """Build split handle data for P_TP > D_TP scenario.
 
@@ -426,11 +531,15 @@ class NixlBaseConnectorWorker:
         FA uses rank_to_attention_slot for the slot offset;
         SSM uses the rank's positional index.
         Each Nx5 strided desc covers one region, so slicing it slices every block.
+        Under an MLA target the only split FA regions are a head-sharded draft's,
+        which `draft_plan` maps. With heterogeneous block sizes they arrive as
+        [sub-block, head, token] and are permuted on receive.
         """
         fa_idx = next(
             i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
         )
-        fa_num_splits = len(plan.source_ranks_per_group[fa_idx])
+        split_plan = draft_plan or plan
+        fa_num_splits = len(split_plan.source_ranks_per_group[fa_idx])
 
         starts = self._strided_desc_starts(src_blocks_data)
         num_descs = int(src_blocks_data[:, 4].sum())
@@ -456,7 +565,12 @@ class NixlBaseConnectorWorker:
         fa_replicated = self._fa_desc_replicated(
             starts[is_fa], num_fa_descs, block_size_ratio
         )
-        assert block_size_ratio == 1 or fa_num_splits == 1 or fa_replicated.all(), (
+        assert (
+            block_size_ratio == 1
+            or fa_num_splits == 1
+            or fa_replicated.all()
+            or draft_plan is not None
+        ), (
             "Head-sharded attention reads with P_TP > D_TP and heterogeneous "
             "block sizes are not supported"
         )
@@ -465,7 +579,7 @@ class NixlBaseConnectorWorker:
         ssm_split = ~is_fa & (starts < sharded_desc_end)
 
         for p_idx, p_rank in enumerate(plan.all_source_ranks):
-            fa_slot = plan.rank_to_attention_slot.get(p_rank, 0)
+            fa_slot = split_plan.rank_to_attention_slot.get(p_rank, 0)
             handle = src_blocks_data.copy()
             handle[fa_split, 1] //= fa_num_splits
             handle[fa_split, 0] += fa_slot * handle[fa_split, 1]
@@ -524,8 +638,10 @@ class NixlBaseConnectorWorker:
     def _resolve_head_sharded_draft_kv_heads(self) -> int | None:
         """Total KV heads of a non-MLA draft under an MLA target, else None.
 
-        Such a draft's KV is head-sharded while the target's is replicated."""
-        if not self.use_mla or self._has_mamba or self._is_csa_linear:
+        Such a draft's KV is head-sharded while the target's is replicated. A
+        hybrid (MLA + Mamba) target reads its SSM state per TP rank anyway, so
+        its draft's heads are gathered the same way."""
+        if not self.use_mla or self._is_csa_linear:
             return None
         spec_config = self.vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
@@ -533,25 +649,39 @@ class NixlBaseConnectorWorker:
             return None
         return draft_config.get_total_num_kv_heads()
 
-    def _get_head_sharded_draft_regions(self) -> set[int]:
-        heads = self._head_sharded_draft_kv_heads
-        if heads is None:
-            return set()
+    def _is_draft_layer_name(self, name: str) -> bool:
+        """Whether `name` is a layer of the speculative draft model."""
+        if name.startswith("draft_model."):
+            return True
         spec_config = self.vllm_config.speculative_config
         assert spec_config is not None and spec_config.draft_model_config is not None
         target_layers = self.model_config.get_total_num_hidden_layers()
         draft_layers = spec_config.draft_model_config.get_total_num_hidden_layers()
+        # DFlash numbers draft layers after the target instead of prefixing them.
+        match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", name)
+        return match is not None and (
+            target_layers <= int(match.group(1)) < target_layers + draft_layers
+        )
+
+    def _is_dcp_replicated_draft_layer(self, name: str, spec: KVCacheSpec) -> bool:
+        """Whether layer `name` belongs to a head-sharded draft that DCP does
+        not shard: a non-MLA drafter running at DCP 1 under an MLA target."""
+        return (
+            self._head_sharded_draft_kv_heads is not None
+            and isinstance(spec, AttentionSpec)
+            and not isinstance(spec, MLAAttentionSpec)
+            and not spec.dcp_sharded
+            and self._is_draft_layer_name(name)
+        )
+
+    def _get_head_sharded_draft_regions(self) -> set[int]:
+        heads = self._head_sharded_draft_kv_heads
+        if heads is None:
+            return set()
         regions = set[int]()
         for i, name in enumerate(self.region_names):
-            if self._is_region_replicated(i):
+            if self._is_region_replicated(i) or not self._is_draft_layer_name(name):
                 continue
-            # DFlash numbers draft layers after the target instead of prefixing them.
-            if not name.startswith("draft_model."):
-                match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", name)
-                if match is None or not (
-                    target_layers <= int(match.group(1)) < target_layers + draft_layers
-                ):
-                    continue
             spec = self._layer_specs[name]
             assert isinstance(spec, AttentionSpec) and spec.num_kv_heads <= heads, (
                 f"Draft region {name!r} is inconsistent with {heads} total KV heads"
@@ -583,6 +713,39 @@ class NixlBaseConnectorWorker:
         backends = [
             b for b in self.attn_backends if b not in other_backends
         ] or self.attn_backends
+        if self._has_packed_cache and self._has_mamba and self.use_mla:
+            # PP stages of a hybrid hold different layer slices: a stage may
+            # start on an MLA or a KDA layer, and only the last holds the
+            # drafter. Hash the target model's backends as a set, without
+            # drafter and indexer backends, so every stage and a PP=1 peer agree.
+            spec_config = self.vllm_config.speculative_config
+            has_draft = (
+                spec_config is not None and spec_config.draft_model_config is not None
+            )
+            indexer_layers = {
+                name
+                for group in self.kv_cache_config.kv_cache_groups
+                for name, spec in group.kv_cache_specs.items()
+                if isinstance(spec, AttentionSpec)
+                and spec.cache_role is SparseCacheRole.INDEXER
+            }
+            target_layers = [
+                name
+                for group in self.kv_cache_config.kv_cache_groups
+                for name in group.kv_cache_specs
+                if name not in indexer_layers
+                and not (has_draft and self._is_draft_layer_name(name))
+            ]
+            return ",".join(
+                sorted(
+                    {
+                        layer.get_attn_backend().get_name()
+                        for layer in get_layers_from_vllm_config(
+                            self.vllm_config, layer_type, target_layers
+                        ).values()
+                    }
+                )
+            )
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
             return ",".join(sorted({backend.get_name() for backend in backends}))
@@ -645,7 +808,12 @@ class NixlBaseConnectorWorker:
         nixl_agent_meta.block_strides = [
             nixl_agent_meta.block_strides[region] for region, _, _, _ in regions
         ]
-        for attr in ("region_num_blocks", "region_group_ids", "region_mem_types"):
+        for attr in (
+            "region_num_blocks",
+            "region_group_ids",
+            "region_mem_types",
+            "region_dcp_sharded",
+        ):
             values = getattr(nixl_agent_meta, attr)
             if values is not None:
                 setattr(
@@ -685,6 +853,7 @@ class NixlBaseConnectorWorker:
                 nixl_agent_meta.region_group_ids,
                 nixl_agent_meta.region_names,
                 nixl_agent_meta.region_mem_types,
+                nixl_agent_meta.region_dcp_sharded,
             )
         ):
             raise RuntimeError(
@@ -780,7 +949,8 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
                 "cache groups than this worker; use the same KV cache plan on P "
-                "and D."
+                "and D (with packed KV caches at different TP sizes, set the same "
+                "--packed-kv-state-groups on both)."
             )
         local_ssm = self._ssm_region_indices or range(len(self.block_len_per_layer))
         ssm_slot = {region: slot for slot, region in enumerate(local_ssm)}
@@ -814,6 +984,7 @@ class NixlBaseConnectorWorker:
             "region_names",
             "region_mem_types",
             "region_members",
+            "region_dcp_sharded",
         ):
             values = getattr(nixl_agent_meta, attr)
             if values:
@@ -953,6 +1124,11 @@ class NixlBaseConnectorWorker:
             )
             self._conv_decomp = derive_mamba_conv_split(mamba_spec)
             mamba_ssm_size = self._conv_decomp.ssm_sizes
+            self._mamba_state_geometry = (
+                vllm_config.parallel_config.tensor_parallel_size,
+                [list(shape) for shape in mamba_spec.shapes],
+                [str(dtype) for dtype in mamba_spec.dtypes],
+            )
         self._mamba_ssm_size = mamba_ssm_size
 
         # Agent.
@@ -990,6 +1166,14 @@ class NixlBaseConnectorWorker:
             # Handshake threads load remote agents while others post, and NIXL
             # only locks the agent given a sync mode. RW keeps posting concurrent.
             config.sync_mode = nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
+        if current_platform.is_cuda():
+            # Opt-in (VLLM_K31_NIXL_RAIL_PIN=1): UCX on this GPU's affine rail only,
+            # so a one-rail fabric fault cannot disconnect every endpoint.
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl.rail_pin import (
+                maybe_pin_rail,
+            )
+
+            maybe_pin_rail(torch.cuda.current_device())
         # Backends to create on each agent, with their params.
         self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
         if sleep_mode:
@@ -1074,6 +1258,10 @@ class NixlBaseConnectorWorker:
                 "is not supported."
             )
         self.device_kv_caches: dict[str, torch.Tensor] = {}
+        # Group -> attention blocks a pull leaves unwritten (see page_zeroer),
+        # gathered over one start_load_kv, and the requests queued this step.
+        self._unwritten_batch = {}
+        self._fresh_zeroed_reqs = set()
 
         # cpu kv buffer for xfer
         # used when device memory can not be registered under nixl
@@ -1140,6 +1328,11 @@ class NixlBaseConnectorWorker:
         # Number of NIXL regions. Currently one region per cache
         # (so 1 per layer for MLA, otherwise 2 per layer)
         self.num_regions = 0
+        # K31 (VLLM_K31_NIXL_REG_CHUNK_GB): starts of this agent's VRAM KV
+        # registration pieces (None: whole storages); peers' cuts by engine id
+        # (from their agent metadata). Strided descs are split at them.
+        self._k31_reg_cuts: list[int] | None = None
+        self._k31_remote_cuts: dict[str, list[int] | None] = {}
         self.region_mem_types: list[str] = []
         self.region_group_ids: list[int] = []
         self.region_names: list[str] = []
@@ -1159,9 +1352,23 @@ class NixlBaseConnectorWorker:
         # its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.pp_rank = get_pp_group().rank_in_group if self.pp_size > 1 else 0
+        # A PP stage of an MLA + Mamba/KDA hybrid may serve pulls as a pure
+        # producer: such a model registers every layer page as its own strided
+        # region (no whole packed rows), so a PP=1 puller pairs each stage's
+        # layers by name, as push does (see _pair_mode_pp_peer on the decoder).
+        self._pull_pp_producer = (
+            self.pp_size > 1
+            and self._TRANSFER_MODE == "pull"
+            and self.kv_transfer_config.is_kv_producer
+            and not self.kv_transfer_config.is_kv_consumer
+            and self._has_mamba
+            and vllm_config.model_config.use_mla
+            and not self._is_csa_linear
+        )
         if self.pp_size > 1:
             if (
-                self._is_hma_required
+                not self._pull_pp_producer
+                and self._is_hma_required
                 and not self._supports_pp_hma
                 and (vllm_config.model_config.use_mla or self._is_csa_linear)
             ):
@@ -1170,7 +1377,11 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            if self._has_mamba and self._TRANSFER_MODE != "push":
+            if (
+                self._has_mamba
+                and self._TRANSFER_MODE != "push"
+                and not self._pull_pp_producer
+            ):
                 raise NotImplementedError(
                     "NixlConnector (pull) does not support pipeline_parallel_size "
                     "> 1 with Mamba/SSM hybrid KV cache layouts; use "
@@ -1206,6 +1417,8 @@ class NixlBaseConnectorWorker:
         self._registered_descs: list[Any] = []
         # Memory type -> (address, length, device, "") ranges to register.
         self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
+        # K31_NIXL_REG_SELFTEST: (whole-storage, served-piece) VRAM ranges.
+        self._k31_selftest_ranges: tuple[list[Any], list[Any]] | None = None
         self._kv_unregistered = False
 
         # In progress transfers.
@@ -1230,6 +1443,16 @@ class NixlBaseConnectorWorker:
         # background handshake thread, matching the _ready_requests pattern.
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
         self._recv_failures: set[ReqId] = set()
+        # [KV-harden] begin: bounded wait for remote KV (k31_harden.py).
+        push = self._TRANSFER_MODE == "push"
+        self._k31h_wd = k31_harden.RecvWatchdog(
+            timeout_s=k31_harden.recv_wait_timeout_s(push),
+            quarantine_s=k31_harden.push_quarantine_s(kv_lease_duration)
+            if push
+            else 0.0,
+        )
+        self._k31h_stats = k31_harden.StatsLogger()
+        # [KV-harden] end
         self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
 
         gather_config = DcpGatherConfig.from_kv_transfer_config(
@@ -1237,10 +1460,20 @@ class NixlBaseConnectorWorker:
         )
         # Unset: on where nothing else pairs, a hybrid (Mamba) DCP decode that
         # pulls (other hybrid transfers need matching DCP sizes).
+        # A DCP pair-exchange decoder (dcp_pair_exchange.py) pairs non-DCP
+        # hybrid prefills itself: the gather stays off unless forced on.
+        pair_mode = (
+            self.kv_transfer_config.get_from_extra_config("dcp_pair_exchange", False)
+            is True
+            and not self.kv_transfer_config.is_kv_producer
+        )
         gather_enabled = (
             gather_config.enabled
             if gather_config.enabled is not None
-            else self._has_mamba and self.dcp_size > 1 and self._TRANSFER_MODE == "pull"
+            else self._has_mamba
+            and self.dcp_size > 1
+            and self._TRANSFER_MODE == "pull"
+            and not pair_mode
         )
         if gather_enabled:
             self._dcp_gather = DcpGather(self, gather_config)
@@ -1344,6 +1577,7 @@ class NixlBaseConnectorWorker:
             self._TRANSFER_MODE == "pull"
             and self.pp_size > 1
             and self._has_packed_cache
+            and not self._pull_pp_producer
         ):
             raise NotImplementedError(
                 "NixlConnector (pull) does not support PP with packed KV cache layout "
@@ -1363,6 +1597,116 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+        self._init_dcp_pair_exchange()
+
+    def _init_dcp_pair_exchange(self) -> None:
+        """Decoder opt-in (kv_connector_extra_config): pull at DCP interleave 1
+        from peers with this DCP size over a power of two, partner ranks
+        rewriting each pull's blocks after the reads (dcp_pair_exchange.py).
+
+        - `dcp_pair_exchange` (JSON bool, default false). Kept raw so that a
+          truthy non-boolean fails the startup checks.
+        - `dcp_pair_exchange_transport`: when omitted, try a cross-host
+          gather on qualified DCP8 layouts, otherwise NCCL. Explicit "nccl"
+          always uses NCCL. This setting only changes how partners swap
+          rows, see `DCP_PAIR_EXCHANGE_TRANSPORTS`.
+        - `dcp_pair_exchange_chunk_units` (default 4): units per swap round.
+        """
+        get = self.kv_transfer_config.get_from_extra_config
+        self._dcp_pair_exchange = get("dcp_pair_exchange", False)
+        self._sub_block_peers = {}
+        # Head-sharded DCP-1 draft from a sub-block peer (port of VR 8f397367b8's
+        # draft-head reads): per local draft head one local and, per remote
+        # rank, one remote dlist; per-region desc offsets of both sides; the
+        # peer's advertised per-region page lengths (before the sub-block view).
+        self._draft_head_dst_handles: dict[EngineId, dict[int, list[int]]] = {}
+        self._draft_head_src_handles: list[int] = []
+        self._draft_head_region_offsets: list[int] = []
+        self._draft_head_dst_region_offsets: dict[EngineId, list[int]] = {}
+        # Keyed by (engine, PP stage): each stage advertises its own pages.
+        self._remote_sub_block_pages: dict[tuple[EngineId, int], list[int]] = {}
+        # Sub-block factor per (engine, stage), and the stage holding a
+        # sub-block peer's head-sharded draft.
+        self._stage_sub_blocks: dict[EngineId, dict[int, int]] = {}
+        self._draft_head_stage: dict[EngineId, int] = {}
+        if self._dcp_pair_exchange and self.kv_transfer_config.is_kv_producer:
+            # Its scheduler ignores the flag too, so it emits no pair units.
+            logger.warning(
+                "NIXL dcp_pair_exchange is a decoder (kv_consumer) option: this "
+                "%s instance ignores it and builds no pair exchanger.",
+                self.kv_transfer_config.kv_role,
+            )
+            self._dcp_pair_exchange = False
+        if not self._dcp_pair_exchange:
+            return
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            dcp_pair_exchange,
+        )
+
+        missing = object()
+        transport = get("dcp_pair_exchange_transport", missing)
+        self._dcp_pair_automatic = transport is missing
+        self._dcp_pair_transport = dcp_pair_exchange.resolve_transport(
+            dcp_pair_exchange.DEFAULT_DCP_PAIR_EXCHANGE_TRANSPORT
+            if self._dcp_pair_automatic
+            else transport
+        )
+        chunk_units = get("dcp_pair_exchange_chunk_units", 4)
+        if type(chunk_units) is not int or chunk_units < 1:
+            raise ValueError(
+                "NIXL dcp_pair_exchange_chunk_units must be a positive integer, "
+                f"got {chunk_units!r}."
+            )
+        self._dcp_pair_chunk_units = chunk_units
+        self._validate_dcp_pair_exchange_config()
+
+    def _validate_dcp_pair_exchange_config(self) -> None:
+        """Startup checks for the decoder side of the DCP pair exchange."""
+        interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        problems = []
+        if self._dcp_pair_exchange is not True:
+            problems.append(
+                f"the flag must be a JSON boolean, got {self._dcp_pair_exchange!r}"
+            )
+        if interleave != 1:
+            problems.append(
+                f"cp_kv_cache_interleave_size is {interleave}; pass "
+                "--cp-kv-cache-interleave-size 1 explicitly"
+            )
+        if (self.dcp_size, self.pcp_size, self.pp_size) != (self.world_size, 1, 1):
+            problems.append(
+                f"DCP must equal TP with PCP 1 and PP 1 (TP {self.world_size}, "
+                f"DCP {self.dcp_size}, PCP {self.pcp_size}, PP {self.pp_size})"
+            )
+        if self._TRANSFER_MODE != "pull":
+            problems.append("NixlPullConnector is required")
+        if self.use_host_buffer or self.vllm_config.model_config.enable_sleep_mode:
+            problems.append("host transfer buffers and sleep mode are unsupported")
+        if self._physical_blocks_per_logical_kv_block != 1:
+            problems.append(
+                "the kernel block must equal the KV cache block ("
+                f"{self._physical_blocks_per_logical_kv_block} kernel blocks per "
+                "block)"
+            )
+        config = self.kv_cache_config
+        if config.transfer_group_ids != tuple(range(len(config.kv_cache_groups))):
+            problems.append("every KV cache group must be a transfer group")
+        # A head-sharded draft at DCP 1 holds every token on every rank: it is
+        # pulled whole from the rank owning its heads, not pair-exchanged.
+        replicated = [
+            name
+            for name, spec in self._layer_specs.items()
+            if isinstance(spec, AttentionSpec)
+            and not spec.dcp_sharded
+            and not self._is_dcp_replicated_draft_layer(name, spec)
+        ]
+        if replicated:
+            problems.append(
+                "every attention layer but a head-sharded draft's must be "
+                f"DCP-sharded ({len(replicated)} are not, e.g. {replicated[0]})"
+            )
+        if problems:
+            raise ValueError("NIXL dcp_pair_exchange: " + "; ".join(problems) + ".")
 
     def _validate_remote_parallel_config(
         self, agent_metadata: NixlAgentMetadata
@@ -1383,6 +1727,27 @@ class NixlBaseConnectorWorker:
                 "Replicated PCP cannot be paired with a DCP-sharded NIXL peer. "
                 f"Local PCP/DCP={local_pcp_size}/{local_dcp_size}; "
                 f"remote PCP/DCP={remote_pcp_size}/{remote_dcp_size}."
+            )
+        # A pair-mode decoder: two DCP-sharded sides lay tokens out by the same
+        # interleave or not at all; a side with DCP 1 never resolves its
+        # interleave, nor depends on it. Peers with different DCP sizes are
+        # checked further in _hetero_dcp_interleave_problem.
+        if (
+            self._dcp_pair_exchange is not True
+            or local_dcp_size == 1
+            or remote_dcp_size == 1
+        ):
+            return
+        local_interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        remote_interleave = agent_metadata.cp_kv_cache_interleave_size
+        if remote_interleave != local_interleave:
+            raise NixlPeerConfigMismatch(
+                "NIXL DCP peers must use the same cp_kv_cache_interleave_size, "
+                "as it determines how tokens are laid out in transferred blocks. "
+                f"Local: DCP {local_dcp_size}, interleave {local_interleave}; "
+                f"remote engine {agent_metadata.engine_id}: DCP {remote_dcp_size}, "
+                f"interleave {_describe_interleave(remote_interleave)}. Set the "
+                "same --cp-kv-cache-interleave-size on both instances."
             )
 
     def _sync_block_size_with_kernel(self) -> None:
@@ -1465,6 +1830,20 @@ class NixlBaseConnectorWorker:
             remote_tp_size, remote_dcp_size
         )
         remote_pp_ranks, remote_pp_size = self._remote_pp_stages(remote_pp_size)
+        if self._head_sharded_draft_groups:
+            # A head-sharded draft reads from its heads' owners, whatever the
+            # target's (DCP) sources.
+            assert self._head_sharded_draft_kv_heads is not None
+            p_remote_ranks = sorted(
+                set(p_remote_ranks)
+                | set(
+                    head_sharded_source_ranks(
+                        self.transfer_topo,
+                        remote_tp_size,
+                        self._head_sharded_draft_kv_heads,
+                    )
+                )
+            )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -1791,11 +2170,22 @@ class NixlBaseConnectorWorker:
                         self._engine_clock_offset[eid] = clock_offset
                         # Exported lease deadlines are rebased with this offset.
                         logger.info(
-                            "NIXL clock offset to engine %s: %.3fs", eid, clock_offset
+                            "NIXL clock offset to engine %s: %.3fs (remote minus local "
+                            "CLOCK_MONOTONIC; differs by host uptime, so large values "
+                            "are expected across hosts)",
+                            eid,
+                            clock_offset,
                         )
                         self._engine_last_active[eid] = time.perf_counter()
                         self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
+                        if (
+                            isinstance(e, NixlPeerConfigMismatch)
+                            and self._peer_config_mismatch is None
+                        ):
+                            # Raised on the main thread by the next
+                            # get_transfer_results / start_load_kv.
+                            self._peer_config_mismatch = e
                         self._log_failure(
                             failure_type="handshake_setup_failed",
                             req_id=None,
@@ -1831,6 +2221,10 @@ class NixlBaseConnectorWorker:
             try:
                 f.result()
                 self._ready_requests.put(entry)
+            except NixlPeerConfigMismatch:
+                # _ensure_handshake's callback records it (possibly after this
+                # one runs); the main thread raises it instead of recomputing.
+                pass
             except Exception as e:
                 self._log_failure(
                     failure_type="handshake_failed",
@@ -1879,6 +2273,16 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL host staging does not preserve CSA-linear shared tensors."
             )
+        if self.use_host_buffer and any(
+            getattr(group, "blocks_per_pool_block", 1) > 1
+            for group in self.kv_cache_config.transfer_groups
+        ):
+            # Host staging copies every block ID through every layer, so block
+            # IDs must be unique across groups, which slot IDs are not.
+            raise NotImplementedError(
+                "NIXL host staging does not support KV cache groups packed as "
+                "slots of the pool blocks (--enable-kv-slot-packing)."
+            )
 
         if self.use_host_buffer:
             self.initialize_host_xfer_buffer(kv_caches=kv_caches)
@@ -1904,8 +2308,11 @@ class NixlBaseConnectorWorker:
 
         registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
         region_mem_types: list[str] = []
+        region_dcp_sharded: list[bool] = []
         seen_base_addresses: list[int] = []
-        seen_region_keys: list[tuple[int, int]] = []
+        seen_region_keys: list[tuple[int, int, int]] = []
+        # Per region, the blocks of its group one pool block holds.
+        region_blocks_per_pool_block: list[int] = []
         self._ssm_region_indices = []
         region_groups: list[set[int]] = []
         self._ple_block_len = None
@@ -1971,7 +2378,12 @@ class NixlBaseConnectorWorker:
                 logical_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
                 assert logical_num_blocks is not None
             else:
-                logical_num_blocks = self.kv_cache_config.num_blocks
+                # A group packed as slots of the pool blocks has as many blocks
+                # as slots, its block IDs being slot IDs (KVCacheConfig
+                # .num_blocks_of). Other groups: one block per pool block.
+                logical_num_blocks = (
+                    self.kv_cache_config.num_blocks * getattr(group, "blocks_per_pool_block", 1)
+                )
             group_id = group_index
             num_blocks = (
                 logical_num_blocks
@@ -2129,16 +2541,22 @@ class NixlBaseConnectorWorker:
                         for segment_idx in range(num_segments)
                     ]
 
+            is_dcp_sharded = (
+                isinstance(layer_spec, AttentionSpec) and layer_spec.dcp_sharded
+            )
             for base_addr, block_len, block_stride in region_specs:
                 # Overlaid groups can page the same bytes with different page
                 # sizes (DSv4.1 SWA, indexer and compressor caches), so views at
                 # one address share a region only if their block_len matches.
+                # Slots packed into the pool blocks start where other groups'
+                # pages do, but never share their regions.
                 # A packed PP producer keeps one region per layer.
-                region_key = (base_addr, block_len)
+                region_key = (base_addr, block_len, getattr(group, "blocks_per_pool_block", 1))
                 if region_key in seen_region_keys and not split_packed_rows:
                     region_index = seen_region_keys.index(region_key)
                     assert region_mem_types[region_index] == mem_type
                     self._region_is_mla[region_index] |= is_mla_region
+                    region_dcp_sharded[region_index] |= is_dcp_sharded
                     if is_mla_region:
                         self.block_len_per_layer[region_index] = block_len
                         self.block_stride_per_layer[region_index] = block_stride
@@ -2156,7 +2574,9 @@ class NixlBaseConnectorWorker:
                     region_groups.append({group_id})
                     self.region_names.append(layer_name)
                     self.region_num_blocks.append(num_blocks)
+                    region_blocks_per_pool_block.append(getattr(group, "blocks_per_pool_block", 1))
                     self._region_is_mla.append(is_mla_region)
+                    region_dcp_sharded.append(is_dcp_sharded)
                     region_mem_types.append(mem_type)
 
                 if region_index == len(region_layers):
@@ -2203,23 +2623,52 @@ class NixlBaseConnectorWorker:
             == len(self.region_group_ids)
             == len(self.region_names)
             == len(self.region_num_blocks)
+            == len(region_dcp_sharded)
+            == len(region_blocks_per_pool_block)
         )
+        self._region_dcp_sharded = region_dcp_sharded
         # Descriptor ids must be region-ordered, matching the remote side.
         self._group_region_indices = [
             [r for r, groups in enumerate(region_groups) if group_id in groups] or None
             for group_id in range(len(self.kv_cache_config.transfer_groups))
         ]
         self._head_sharded_draft_regions = self._get_head_sharded_draft_regions()
+        self._head_sharded_draft_groups = frozenset(
+            g
+            for g, regions in enumerate(self._group_region_indices)
+            if regions and set(regions) <= self._head_sharded_draft_regions
+        )
+        transfer_groups = self.kv_cache_config.transfer_groups
+        self._dcp_replicated_draft_groups = frozenset(
+            g
+            for g in self._head_sharded_draft_groups
+            if all(
+                self._is_dcp_replicated_draft_layer(name, self._layer_specs[name])
+                for name in transfer_groups[g].layer_names
+                if name in self._layer_specs
+            )
+        )
 
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
         self.num_regions = len(seen_base_addresses)
         self.region_mem_types = region_mem_types
         self._mixed_mem_types = len(set(region_mem_types)) > 1
         if self._has_mamba:
-            self.region_num_blocks = [self.num_blocks] * self.num_regions
+            # Slot-packed regions hold one block per slot.
+            self.region_num_blocks = [
+                self.num_blocks * slots for slots in region_blocks_per_pool_block
+            ]
 
         self._set_region_layers(region_layers)
         self._packed_member_layouts = packed_member_layouts
+        if self._pull_pp_producer and packed_member_layouts:
+            # A PP=1 puller pairs a stage's layers page by page; whole rows
+            # would pair a stage's row with a decoder row of other layers.
+            raise NotImplementedError(
+                "NixlConnector (pull) PP producer registered whole packed KV "
+                f"rows ({len(packed_member_layouts)} layers); per-stage pulls need "
+                "one region per layer page."
+            )
 
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
@@ -2230,6 +2679,10 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
+            if self._dcp_pair_exchange:
+                raise ValueError(
+                    "NIXL dcp_pair_exchange does not support mixed-memory KV caches."
+                )
         self._registration_ranges = {}
         for mem_type in sorted(set(region_mem_types)):
             if mem_type == "DRAM" and self._skip_dram_xfer:
@@ -2243,9 +2696,35 @@ class NixlBaseConnectorWorker:
                 ) in registration_ranges.items()
                 if cache_mem_type == mem_type
             ]
+            whole_ranges = list(ranges_for_mem_type)
+            if _k31_reg.REG_CHUNK and mem_type != "DRAM":
+                # K31: register each storage as regions of at most REG_CHUNK
+                # bytes, cut only between transfer pages (k31_reg_chunk.py). A
+                # Mamba page spans a whole logical block.
+                ratio = self._physical_blocks_per_logical_kv_block
+                strides = self.block_stride_per_layer
+                ranges_for_mem_type = _k31_reg.chunk_registration(
+                    ranges_for_mem_type,
+                    seen_base_addresses,
+                    [
+                        length + (ratio - 1) * stride
+                        for length, stride in zip(self.block_len_per_layer, strides)
+                    ],
+                    [stride * ratio for stride in strides],
+                    [count // ratio for count in self.region_num_blocks],
+                )
+                self._k31_reg_cuts = _k31_reg.merge_cuts(
+                    self._k31_reg_cuts, ranges_for_mem_type
+                )
+            if mem_type == "VRAM":
+                _k31_reg.check_registration(ranges_for_mem_type, "KV")
+                if _k31_reg_selftest.enabled():
+                    self._k31_selftest_ranges = (whole_ranges, ranges_for_mem_type)
             self._registration_ranges[mem_type] = ranges_for_mem_type
 
         self.device_kv_caches = kv_caches
+        if self._TRANSFER_MODE == "pull":
+            self._page_zero_groups = self._page_zeroable_groups()
         self.dst_num_blocks[self.engine_id] = self.num_blocks
 
         if self._has_mamba:
@@ -2268,6 +2747,10 @@ class NixlBaseConnectorWorker:
     def _register_with_nixl(self) -> None:
         """Register the KV regions with the agent and build the handshake payload."""
         for mem_type, ranges in self._registration_ranges.items():
+            if mem_type == "VRAM" and self._k31_selftest_ranges is not None:
+                # K31_NIXL_REG_SELFTEST (opt-in): RDMA-loopback probes of
+                # whole-storage and served-piece registrations.
+                _k31_reg_selftest.run(*self._k31_selftest_ranges, self.tp_rank)
             descs = self.nixl_wrapper.get_reg_descs(ranges, mem_type)
             self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
             self._registered_descs.append(descs)
@@ -2300,8 +2783,12 @@ class NixlBaseConnectorWorker:
             region_group_ids=self.region_group_ids,
             region_names=self.region_names,
             region_mem_types=self.region_mem_types,
+            k31_reg_cuts=self._k31_reg_cuts,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            cp_kv_cache_interleave_size=int(
+                self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            ),
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
@@ -2309,6 +2796,8 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             packed_member_layouts=self._packed_member_layouts,
+            mamba_state_geometry=self._mamba_state_geometry,
+            region_dcp_sharded=self._region_dcp_sharded,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2319,6 +2808,216 @@ class NixlBaseConnectorWorker:
         )
         if self._dcp_gather is not None:
             self._dcp_gather.setup_local()
+        if self._dcp_pair_exchange:
+            self._build_dcp_pair_exchanger(self.device_kv_caches)
+
+    def _slot_region_indices(self) -> set[int]:
+        """Regions of groups packed as slots of the pool blocks
+        (`KVCacheGroup.blocks_per_pool_block` > 1): they hold one block per
+        slot, so more blocks than the pool."""
+        return {i for i, n in enumerate(self.region_num_blocks) if n != self.num_blocks}
+
+    def _build_dcp_pair_exchanger(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Check pair mode's geometry on the registered caches, then build the
+        exchanger, run its warm-up round trip with the partner rank and switch
+        it to the configured transport."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            dcp_pair_exchange,
+        )
+
+        if self._pair_exchanger is not None and self._pair_exchanger.fabric is not None:
+            raise RuntimeError("Cannot replace a DCP FABRIC binding")
+        group, regions = self._dcp_pair_regions(kv_caches)
+        index_kernel_rows, index_value_bytes = self._dcp_pair_index_format(regions)
+        device = kv_caches[regions[0].layer_name].device
+        # One stage per partner stride: P DCP = half this DCP size takes one
+        # stage, P DCP = DCP / R (R a power of two) log2(R) stages.
+        exchanger = dcp_pair_exchange.build_dcp_staged_exchanger(
+            regions,
+            index_kernel_rows=index_kernel_rows,
+            index_value_bytes=index_value_bytes,
+            dcp_rank=self.dcp_rank,
+            dcp_size=self.dcp_size,
+            block_size=regions[0].spec.block_size,
+            interleave=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+            device=device,
+            chunk_units=self._dcp_pair_chunk_units,
+        )
+        table = exchanger.table
+        arrays = Counter((array.kind.value, array.width) for array in table.arrays)
+        logger.info(
+            "NIXL DCP pair exchange, DCP rank %d: transfer group %d exchanges %d "
+            "layer pages; row table: %d-row blocks %d B apart, arrays %s, %d B "
+            "per unit half, %d units per swap round, transport %s.",
+            self.dcp_rank,
+            group,
+            len(regions),
+            table.block_size,
+            table.block_stride,
+            ", ".join(f"{n} x {kind} {width} B" for (kind, width), n in arrays.items()),
+            table.half_bytes,
+            self._dcp_pair_chunk_units,
+            "automatic" if self._dcp_pair_automatic else self._dcp_pair_transport,
+        )
+        if self._dcp_replicated_draft_groups:
+            logger.info(
+                "NIXL draft at DCP 1 (%d KV heads), DCP rank %d: transfer groups "
+                "%s are pulled whole from the rank owning this rank's heads, not "
+                "pair-exchanged.",
+                self._head_sharded_draft_kv_heads,
+                self.dcp_rank,
+                sorted(self._dcp_replicated_draft_groups),
+            )
+        # On every rank: checks the partner and logs the buffers and memory.
+        exchanger.warm_up()
+        try:
+            dcp_cpu_group = get_dcp_group().cpu_group
+        except AssertionError:
+            dcp_cpu_group = None  # no DCP group (unit tests): NCCL inline
+        if dcp_pair_exchange.install_transport(
+            exchanger,
+            self._dcp_pair_transport,
+            dcp_cpu_group,
+            automatic=self._dcp_pair_automatic,
+        ):
+            self._pair_side = torch.cuda.Stream(device=device)
+        self._pair_exchanger = exchanger
+        if _k31_hdcp.CKSUM_DIR or _k31_hdcp.XTIME:
+            self._k31_hdcp_flat = _k31_hdcp.flat_storage(kv_caches[regions[0].layer_name])
+            end = self._k31_hdcp_flat.data_ptr() + self._k31_hdcp_flat.numel()
+            if not (
+                self._k31_hdcp_flat.data_ptr() <= table.base_addr
+                and table.base_addr + self.num_blocks * table.block_stride <= end
+            ):
+                logger.warning("K31 HDCP check: the pair table is not in one storage; off")
+                self._k31_hdcp_flat = None
+        self._pair_group = group
+
+    def _dcp_pair_regions(
+        self, kv_caches: dict[str, torch.Tensor]
+    ) -> tuple[int, list["PairRegion"]]:
+        """The one attention transfer group, which must be DCP-sharded, and its
+        NIXL regions in region order. Each layer page must be a region of its
+        own, so that the bytes a pull writes are the bytes its backend reads.
+        A head-sharded draft's groups that DCP does not shard are pulled whole
+        instead, so they are not exchanged."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            dcp_pair_exchange,
+        )
+
+        groups = self.kv_cache_config.transfer_groups
+        attention = [
+            g
+            for g, t in enumerate(self._group_spec_types)
+            if _is_attention_spec(t) and g not in self._dcp_replicated_draft_groups
+        ]
+        if len(attention) != 1 or not groups[attention[0]].dcp_sharded:
+            raise dcp_pair_exchange.NixlPairModeError(
+                "DCP pair exchange needs exactly one attention transfer group, "
+                f"DCP-sharded; got groups {attention}, DCP-sharded "
+                f"{[groups[g].dcp_sharded for g in attention]}"
+            )
+        group = attention[0]
+        bases = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        region_of_page = {
+            page: i
+            for i, page in enumerate(
+                zip(bases, self.block_len_per_layer, self.block_stride_per_layer)
+            )
+        }
+        layer_of_region: dict[int, str] = {}
+        for name in groups[group].layer_names:
+            cache = kv_caches[name]
+            stride = cache.stride(0) * cache.element_size()
+            region = region_of_page.get(
+                (cache.data_ptr(), self._layer_specs[name].page_size_bytes, stride)
+            )
+            # One block per kernel block: the units' block ids are NIXL's.
+            if (
+                region is None
+                or region in layer_of_region
+                or self.region_group_ids[region] != group
+                or self.region_num_blocks[region] != self.num_blocks
+                or self.block_stride_per_layer[region] != stride
+            ):
+                raise dcp_pair_exchange.NixlPairModeError(
+                    f"DCP pair exchange: the pages of layer {name} are not a NIXL "
+                    "region of their own with its block stride and KV cache blocks"
+                )
+            layer_of_region[region] = name
+        unmatched = [
+            self.region_names[i]
+            for i, g in enumerate(self.region_group_ids)
+            if g == group and i not in layer_of_region
+        ]
+        if unmatched:
+            raise dcp_pair_exchange.NixlPairModeError(
+                f"DCP pair exchange: NIXL regions of transfer group {group} hold "
+                f"no single layer page (e.g. {unmatched[0]})"
+            )
+        return group, [
+            dcp_pair_exchange.PairRegion(
+                name,
+                self._layer_specs[name],
+                bases[i],
+                self.block_len_per_layer[i],
+                self.block_stride_per_layer[i],
+            )
+            for i, name in sorted(layer_of_region.items())
+        ]
+
+    def _dcp_pair_index_format(self, regions: list["PairRegion"]) -> tuple[int, int]:
+        """Rows per kernel page of the indexer caches, from the kernel block
+        views bound to their layers, and the value bytes of an indexer row (the
+        rest are its scales), from its width: index_head_dim fp8 values and a
+        4-byte scale, or index_head_dim / 2 MXFP4 (E2M1) bytes and a UE8M0 byte
+        per 32 values. Zeros without indexer caches."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            dcp_pair_exchange,
+        )
+
+        layers = self.vllm_config.compilation_config.static_forward_context
+        kernel_rows, widths = set(), set()
+        for region in regions:
+            if getattr(region.spec, "cache_role", None) != SparseCacheRole.INDEXER:
+                continue
+            view = getattr(layers.get(region.layer_name), "kv_cache", None)
+            # Kernel pages of rows: [..., rows, row bytes].
+            if (
+                not isinstance(view, torch.Tensor)
+                or view.dim() < 2
+                or view.data_ptr() != region.base_addr
+                or view.shape[-1] * view.element_size()
+                != region.spec.state_content_size_bytes
+            ):
+                raise dcp_pair_exchange.NixlPairModeError(
+                    f"DCP pair exchange: indexer layer {region.layer_name} is not "
+                    "bound to a view of its registered KV cache"
+                )
+            kernel_rows.add(view.shape[-2])
+            widths.add(region.spec.state_content_size_bytes)
+        if not kernel_rows:
+            return 0, 0
+        text_config = self.vllm_config.model_config.hf_text_config
+        head_dim = getattr(
+            getattr(text_config, "dsa_config", None), "index_head_dim", None
+        )
+        if len(kernel_rows) != 1 or len(widths) != 1 or not isinstance(head_dim, int):
+            raise dcp_pair_exchange.NixlPairModeError(
+                "DCP pair exchange: the indexer caches need one kernel page size "
+                f"(got {sorted(kernel_rows)} rows), one row width (got "
+                f"{sorted(widths)} bytes) and dsa_config.index_head_dim (got "
+                f"{head_dim!r})"
+            )
+        width = widths.pop()
+        values = {head_dim + 4: head_dim, head_dim // 2 + head_dim // 32: head_dim // 2}
+        if width not in values:
+            raise dcp_pair_exchange.NixlPairModeError(
+                f"DCP pair exchange: {width}-byte indexer rows are neither fp8 "
+                f"({head_dim} + 4 bytes) nor MXFP4 ({head_dim // 2} + "
+                f"{head_dim // 32} bytes) rows of index_head_dim {head_dim}"
+            )
+        return kernel_rows.pop(), values[width]
 
     def _ple_page_len(self) -> int:
         """Transfer length of one PLE state page.
@@ -2608,8 +3307,31 @@ class NixlBaseConnectorWorker:
         device_id = nixl_agent_meta.device_id
         block_strides = nixl_agent_meta.block_strides
         strided_descs: list[tuple[int, int, int, int, int]] = []
+        peer = self._sub_block_peers.get(nixl_agent_meta.engine_id)
+        sub_blocks = peer.sub_blocks if peer is not None else 1
+        # State and slot-packed regions are never split (_sub_block_remote_meta).
+        whole_regions = (
+            set(self._ssm_region_indices) | self._slot_region_indices()
+            if sub_blocks > 1
+            else set()
+        )
         for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
             local_region = local_region_ids[i] if local_region_ids else i
+            if sub_blocks > 1 and local_region not in whole_regions:
+                # Sub-block q of remote block b is the q-th local-block-sized
+                # run of its page (flat id X b + q).
+                strided_descs.extend(
+                    tuple(row)
+                    for row in self._block_strided_descs(
+                        base_addr,
+                        self.block_len_per_layer[local_region],
+                        block_strides[i],
+                        region_num_blocks[i] // sub_blocks,
+                        sub_blocks,
+                        device_id,
+                    ).tolist()
+                )
+                continue
             replicated = self._is_region_replicated(local_region)
             # Read our whole local region size from remote..
             local_block_len = self.block_len_per_layer[local_region]
@@ -2716,14 +3438,20 @@ class NixlBaseConnectorWorker:
                 )
             device_handle = self.nixl_wrapper.prep_xfer_dlist(
                 "NIXL_INIT_AGENT",
-                blocks_data[~strided_is_dram],
+                _k31_reg.split_strided(
+                    blocks_data[~strided_is_dram], self._k31_reg_cuts
+                ),
                 mem_type=self.nixl_memory_type,
             )
             return device_handle, blocks_data
 
         # NIXL_INIT_AGENT to be used for preparations of local descs.
         handle = self.nixl_wrapper.prep_xfer_dlist(
-            "NIXL_INIT_AGENT", blocks_data, mem_type=self.region_mem_types[0]
+            "NIXL_INIT_AGENT",
+            _k31_reg.split_strided(blocks_data, self._k31_reg_cuts)
+            if self.region_mem_types[0] != "DRAM"
+            else blocks_data,
+            mem_type=self.region_mem_types[0],
         )
         return handle, blocks_data
 
@@ -2777,6 +3505,291 @@ class NixlBaseConnectorWorker:
         meta.block_strides = list(meta.block_lens)
         if meta.region_num_blocks is not None:
             meta.region_num_blocks = [n * split for n in meta.region_num_blocks]
+
+    def _draft_head_dlists(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_rank: int,
+        remote_tp_size: int,
+        pairs: _RegionPairs | None = None,
+        remote_pp_rank: int = 0,
+    ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+        """Per local draft head `j`, the local and remote Nx5 descs of a
+        sub-block peer's head-sharded draft regions; None when
+        `remote_tp_rank` does not hold this rank's draft heads.
+
+        A draft page is `[heads, tokens, bytes per token-head]`, so a local
+        head's tokens of one remote sub-block are a contiguous run: remote
+        block `b` of head `h` holds tokens `[q T_D, (q + 1) T_D)` at
+        `(h T_P + q T_D) c`. Local block `i` of head `j` is the `j`-th
+        `T_D c` run of its page. Desc `k` of region `r` sits at the region's
+        offset plus the block id (remote: `X b + q`). Port of VR 8f397367b8.
+        """
+        engine_id = nixl_agent_meta.engine_id
+        assert self.transfer_topo is not None
+        total_heads = self._head_sharded_draft_kv_heads
+        tp_size = self.transfer_topo.tp_size
+        assert total_heads is not None
+        if total_heads % tp_size or total_heads % remote_tp_size:
+            raise NotImplementedError(
+                "NIXL sub-block draft reads need the draft KV heads "
+                f"({total_heads}) divisible by both TP sizes (local {tp_size}, "
+                f"remote {remote_tp_size})"
+            )
+        local_heads = total_heads // tp_size
+        remote_heads = total_heads // remote_tp_size
+        first = self.tp_rank * local_heads - remote_tp_rank * remote_heads
+        if not 0 <= first <= remote_heads - local_heads:
+            return None
+        peer = self._sub_block_peers[engine_id]
+        sub_blocks, remote_block = peer.sub_blocks, peer.block_size
+        page_lens = self._remote_sub_block_pages[(engine_id, remote_pp_rank)]
+        # Remote position of each local region (identity on a PP=1 peer).
+        pos = (
+            {local: i for i, local in enumerate(pairs.partner)}
+            if pairs is not None
+            else {r: r for r in self._head_sharded_draft_regions}
+        )
+        local_block = self.block_size
+        assert remote_block == sub_blocks * local_block
+        region_num_blocks = nixl_agent_meta.region_num_blocks
+        assert region_num_blocks is not None
+        local_bases = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        local: list[list[np.ndarray]] = [[] for _ in range(local_heads)]
+        remote: list[list[np.ndarray]] = [[] for _ in range(local_heads)]
+        for r in sorted(self._head_sharded_draft_regions):
+            chunk = self.block_len_per_layer[r] // local_heads
+            # Bytes per token-head: P's page over its heads and tokens.
+            k = pos[r]
+            token_head, rest = divmod(page_lens[k], remote_heads * remote_block)
+            if (
+                rest
+                or chunk * local_heads != self.block_len_per_layer[r]
+                or chunk != local_block * token_head
+            ):
+                raise NotImplementedError(
+                    f"NIXL sub-block draft reads: region {r} pages do not split "
+                    f"by head (local page {self.block_len_per_layer[r]} for "
+                    f"{local_heads} heads x {local_block} tokens, remote page "
+                    f"{page_lens[k]} for {remote_heads} heads x {remote_block})"
+                )
+            for j in range(local_heads):
+                local[j].append(
+                    self._pack_strided_descs(
+                        [
+                            (
+                                local_bases[r] + j * chunk,
+                                chunk,
+                                self.device_id,
+                                self.block_stride_per_layer[r],
+                                self.region_num_blocks[r],
+                            )
+                        ]
+                    )
+                )
+                remote[j].append(
+                    self._block_strided_descs(
+                        nixl_agent_meta.kv_caches_base_addr[k]
+                        + (first + j) * remote_block * token_head,
+                        chunk,
+                        nixl_agent_meta.block_strides[k],
+                        region_num_blocks[k] // sub_blocks,
+                        sub_blocks,
+                        nixl_agent_meta.device_id,
+                    )
+                )
+        return [np.concatenate(d) for d in local], [np.concatenate(d) for d in remote]
+
+    def _register_draft_head_dlists(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_agent_name: str,
+        remote_tp_rank: int,
+        remote_tp_size: int,
+        remote_mem_type: str,
+        pairs: _RegionPairs | None = None,
+        remote_pp_rank: int = 0,
+    ) -> None:
+        """Prepare the per-head draft dlists of a sub-block peer's rank (see
+        `_draft_head_dlists`), and the local ones once. On a PP peer only the
+        stage holding every draft region registers them."""
+        dlists = self._draft_head_dlists(
+            nixl_agent_meta, remote_tp_rank, remote_tp_size, pairs, remote_pp_rank
+        )
+        if dlists is None:
+            return
+        local, remote = dlists
+        engine_id = nixl_agent_meta.engine_id
+        regions = sorted(self._head_sharded_draft_regions)
+        region_num_blocks = nixl_agent_meta.region_num_blocks
+        assert region_num_blocks is not None
+        if not self._draft_head_src_handles:
+            self._draft_head_region_offsets = np.cumsum(
+                [0] + [self.region_num_blocks[r] for r in regions[:-1]]
+            ).tolist()
+            self._draft_head_src_handles = [
+                self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT",
+                    _k31_reg.split_strided(descs, self._k31_reg_cuts),
+                    mem_type=self.nixl_memory_type,
+                )
+                for descs in local
+            ]
+        pos = (
+            {local: i for i, local in enumerate(pairs.partner)}
+            if pairs is not None
+            else {r: r for r in regions}
+        )
+        stage = self._draft_head_stage.setdefault(engine_id, remote_pp_rank)
+        if stage != remote_pp_rank:
+            raise NotImplementedError(
+                f"NIXL sub-block draft reads: PP stages {stage} and "
+                f"{remote_pp_rank} of engine {engine_id} both hold draft regions"
+            )
+        self._draft_head_dst_region_offsets[engine_id] = np.cumsum(
+            [0] + [region_num_blocks[pos[r]] for r in regions[:-1]]
+        ).tolist()
+        self._draft_head_dst_handles.setdefault(engine_id, {})[remote_tp_rank] = [
+            self.nixl_wrapper.prep_xfer_dlist(
+                remote_agent_name,
+                _k31_reg.split_strided(descs, self._k31_remote_cuts.get(engine_id)),
+                mem_type=remote_mem_type,
+            )
+            for descs in remote
+        ]
+        logger.info_once(
+            "NIXL: sub-block peer %s: head-sharded draft read per head (%d local "
+            "heads, %d draft regions).",
+            engine_id,
+            len(local),
+            len(regions),
+        )
+
+    def _sub_block_remote_meta(
+        self,
+        meta: NixlAgentMetadata,
+        remote_dcp_size: int,
+        pairs: _RegionPairs,
+        remote_pp_size: int = 1,
+    ) -> int:
+        """View a DCP pair-mode peer's larger per-rank blocks as sub-blocks of
+        the local per-rank block; returns `X` (1: unchanged).
+
+        A packed hybrid block scales with the per-rank state page, so a TP1
+        prefiller (DEP) has X = 4 times the tokens per block of a TP4/DCP4
+        decoder. Every attention page is token-major, so sub-block q of remote
+        block b is the contiguous q-th 1/X of each attention page: the remote
+        then looks like a peer with the local per-rank block and X times the
+        blocks (flat id X b + q), and the pair-mode read map and staged
+        exchange apply unchanged. The scheduler expands P's block ids the same
+        way (`expand_sub_block_ids`). State regions are untouched: they pair by
+        state, sliced by head. So are groups packed as slots of the pool blocks
+        (`_slot_region_indices`): their blocks hold the group's own token count
+        on both sides, whatever the pool block.
+
+        Raises:
+            NixlPeerConfigMismatch: The peer packs other regions as slots than
+                this worker (e.g. a different `--prefix-match-unit`), or is a PP
+                stage whose blocks do not split into sub-blocks.
+        """
+        local_block = self.block_size * self._physical_blocks_per_logical_kv_block
+        remote_block = meta.block_size * meta.physical_blocks_per_logical_kv_block
+        if not (
+            remote_block > local_block
+            and remote_block % local_block == 0
+            and self._TRANSFER_MODE == "pull"
+            and self._dcp_pair_exchange is True
+            and self.dcp_size % remote_dcp_size == 0
+            and _is_pow2_ratio(self.dcp_size // remote_dcp_size)
+            and self._physical_blocks_per_logical_kv_block == 1
+            and meta.physical_blocks_per_logical_kv_block == 1
+            and self.pcp_size == meta.pcp_size == 1
+            and self.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+            and (remote_dcp_size == 1 or meta.cp_kv_cache_interleave_size == 1)
+            and not self.use_host_buffer
+            and not self._mixed_mem_types
+            and len(meta.block_lens) == len(pairs.partner)
+            and (
+                # A PP stage holds a slice of the layers: its regions map to
+                # the local ones through `pairs.partner`.
+                (remote_pp_size > 1 and self._pair_mode_pp_peer(meta))
+                # PP=1: remote region i pairs with local region i.
+                or (
+                    list(pairs.partner) == list(range(len(self.block_len_per_layer)))
+                    and len(meta.block_lens) == len(self.block_len_per_layer)
+                )
+            )
+        ):
+            # Equal per-rank blocks pair natively (X = 1); any other mismatch
+            # of a PP stage's block is a configuration error.
+            if (
+                remote_pp_size > 1
+                and remote_block != local_block
+                and self._pair_mode_pp_peer(meta)
+            ):
+                raise NixlPeerConfigMismatch(
+                    "NIXL DCP pair mode: PP stage of engine "
+                    f"{meta.engine_id} cannot be viewed as sub-blocks of the local "
+                    f"block (remote block {remote_block}, local {local_block}, "
+                    f"remote DCP {remote_dcp_size}, local DCP {self.dcp_size}); "
+                    "use a decoder block that divides the prefill block."
+                )
+            return 1
+        sub_blocks = remote_block // local_block
+        region_num_blocks = meta.region_num_blocks or [meta.num_blocks] * len(
+            meta.block_lens
+        )
+        # A slot-packed region advertises one block per slot, more than the
+        # pool blocks (state and pool-block attention regions: equal).
+        # Remote position i feeds local region partner[i] (the identity at PP=1).
+        partner = list(pairs.partner)
+        remote_slots = {
+            partner[i] for i, n in enumerate(region_num_blocks) if n != meta.num_blocks
+        }
+        local_slots = self._slot_region_indices() & set(partner)
+        if remote_slots != local_slots:
+            differ = sorted(remote_slots ^ local_slots)
+            raise NixlPeerConfigMismatch(
+                "NIXL DCP pair mode: the prefiller packs KV regions "
+                f"{sorted(remote_slots)} as slots of its pool blocks, this "
+                f"decoder {sorted(local_slots)} (differ: "
+                f"{[self.region_names[i] for i in differ]}), so their blocks "
+                "cannot be paired. Use the same --prefix-match-unit and drafter "
+                "on prefill and decode."
+            )
+        # A head-sharded draft in pool blocks is read per head
+        # (_draft_head_dlists): a sub-block's heads are not contiguous in its
+        # head-major page. Its sub-block descs below are never read.
+        whole_local = set(self._ssm_region_indices or ()) | local_slots
+        whole = {i for i, local in enumerate(partner) if local in whole_local}
+        split = [i for i in range(len(meta.block_lens)) if i not in whole]
+        if any(meta.block_lens[i] % sub_blocks for i in split):
+            if remote_pp_size > 1:
+                raise NixlPeerConfigMismatch(
+                    f"NIXL DCP pair mode: a PP stage of engine {meta.engine_id} "
+                    f"has attention pages not divisible into {sub_blocks} "
+                    "sub-blocks."
+                )
+            return 1
+        meta.block_size //= sub_blocks
+        meta.block_lens = [
+            n // sub_blocks if i not in whole else n
+            for i, n in enumerate(meta.block_lens)
+        ]
+        meta.region_num_blocks = [
+            n * sub_blocks if i not in whole else n
+            for i, n in enumerate(region_num_blocks)
+        ]
+        logger.info_once(
+            "NIXL: reading remote %d-token blocks as %d sub-blocks of the local "
+            "%d-token block (DCP %d -> %d pair mode).",
+            remote_block,
+            sub_blocks,
+            local_block,
+            remote_dcp_size,
+            self.dcp_size,
+        )
+        return sub_blocks
 
     def add_remote_agent(
         self,
@@ -2888,6 +3901,37 @@ class NixlBaseConnectorWorker:
             gather_geometry = GatherRemoteGeometry.of(nixl_agent_meta)
             nixl_agent_meta.block_size = self.block_size
             self._dcp_gather.add_engine(engine_id)
+        if self._dcp_pair_exchange is True:
+            remote_block_size = nixl_agent_meta.block_size
+            remote_page_lens = list(nixl_agent_meta.block_lens)
+            sub_blocks = self._sub_block_remote_meta(
+                nixl_agent_meta, remote_dcp_size, pairs, remote_pp_size
+            )
+            # Every PP stage of an engine must view its blocks alike.
+            stage_x = self._stage_sub_blocks.setdefault(engine_id, {})
+            stage_x[remote_pp_rank] = sub_blocks
+            if len(set(stage_x.values())) > 1:
+                raise NixlPeerConfigMismatch(
+                    f"NIXL DCP pair mode: the PP stages of engine {engine_id} "
+                    f"view their blocks as different sub-block counts {stage_x}."
+                )
+            if sub_blocks > 1:
+                self._remote_sub_block_pages[(engine_id, remote_pp_rank)] = (
+                    remote_page_lens
+                )
+                peer = self._sub_block_peers.setdefault(  # type: ignore[attr-defined]
+                    engine_id, SubBlockPeer(sub_blocks, remote_block_size)
+                )
+                if (peer.sub_blocks, peer.block_size) != (
+                    sub_blocks,
+                    remote_block_size,
+                ):
+                    raise NixlPeerConfigMismatch(
+                        f"NIXL DCP pair mode: PP stage {remote_pp_rank} of engine "
+                        f"{engine_id} has {sub_blocks} sub-blocks of a "
+                        f"{remote_block_size}-token block, another stage "
+                        f"{peer.sub_blocks} of {peer.block_size}."
+                    )
         # The push WRITE path is not validated with split remote blocks.
         elif self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
             self._split_remote_blocks(nixl_agent_meta)
@@ -2914,15 +3958,38 @@ class NixlBaseConnectorWorker:
             remote_tp_size=remote_tp_size,
             group_spec_types=self._group_spec_types,
             remote_dcp_size=remote_dcp_size,
+            # Producers wait for every reader of a request, the draft's too.
+            draft_kv_heads=(
+                self._head_sharded_draft_kv_heads
+                if self._head_sharded_draft_groups
+                else None
+            ),
         )
         if self._head_sharded_draft_regions:
-            self.draft_tp_mappings[engine_id] = compute_tp_mapping(
+            draft_plan = self.draft_tp_mappings[engine_id] = compute_tp_mapping(
                 transfer_topology=transfer_topo,
                 remote_tp_size=remote_tp_size,
                 group_spec_types=self._group_spec_types,
                 remote_dcp_size=remote_dcp_size,
                 head_sharded_kv_heads=self._head_sharded_draft_kv_heads,
             )
+            if self._head_sharded_draft_groups:
+                # Draft groups read their head slices from the draft's source
+                # ranks (its heads' owners), whatever the target's sources.
+                plan = self.tp_mappings[engine_id]
+                source_ranks_per_group = tuple(
+                    draft_plan.source_ranks_per_group[g]
+                    if g in self._head_sharded_draft_groups
+                    else ranks
+                    for g, ranks in enumerate(plan.source_ranks_per_group)
+                )
+                self.tp_mappings[engine_id] = replace(
+                    plan,
+                    source_ranks_per_group=source_ranks_per_group,
+                    all_source_ranks=tuple(
+                        sorted(set().union(*source_ranks_per_group))
+                    ),
+                )
 
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
@@ -2992,6 +4059,7 @@ class NixlBaseConnectorWorker:
                 src_blocks_data,
                 self.num_descs * block_size_ratio,
                 block_size_ratio,
+                self.draft_tp_mappings.get(engine_id),
             ):
                 if self._mixed_mem_types:
                     desc_is_dram = self._desc_is_dram_by_block_size[remote_block_size]
@@ -3009,7 +4077,9 @@ class NixlBaseConnectorWorker:
                     self._dram_src_handles_by_tp_ratio[split_key].append(dram_handle)
                     handle_data = handle_data[~strided_is_dram]
                 handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", handle_data, mem_type=self.nixl_memory_type
+                    "NIXL_INIT_AGENT",
+                    _k31_reg.split_strided(handle_data, self._k31_reg_cuts),
+                    mem_type=self.nixl_memory_type,
                 )
                 self.src_xfer_handles_by_tp_ratio[split_key].append(handle)
 
@@ -3052,9 +4122,31 @@ class NixlBaseConnectorWorker:
                 "NIXL pull does not yet support a mixed-memory producer"
             )
         remote_mem_type = remote_mem_types.pop()
+        self._k31_remote_cuts[engine_id] = nixl_agent_meta.k31_reg_cuts
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
-            remote_agent_name, blocks_data, mem_type=remote_mem_type
+            remote_agent_name,
+            _k31_reg.split_strided(blocks_data, self._k31_remote_cuts[engine_id])
+            if remote_mem_type != "DRAM"
+            else blocks_data,
+            mem_type=remote_mem_type,
         )
+        held_draft = self._head_sharded_draft_regions & set(pairs.partner)
+        if engine_id in self._sub_block_peers and held_draft:
+            # On a PP peer only the last stage holds the drafter, whole.
+            if held_draft != self._head_sharded_draft_regions:
+                raise NotImplementedError(
+                    f"NIXL sub-block draft reads: PP stage {remote_pp_rank} of "
+                    f"engine {engine_id} holds only part of the draft regions"
+                )
+            self._register_draft_head_dlists(
+                nixl_agent_meta,
+                remote_agent_name,
+                remote_tp_rank,
+                remote_tp_size,
+                remote_mem_type,
+                pairs,
+                remote_pp_rank,
+            )
         if gather_geometry is not None and self._dcp_gather is not None:
             self._dcp_gather.setup_remote(
                 engine_id, remote_agent_name, gather_geometry, pairs, remote_mem_type
@@ -3117,11 +4209,36 @@ class NixlBaseConnectorWorker:
         (stage,) = self._remote_stages[engine_id].values()
         return stage
 
+    def _pair_mode_pp_peer(self, nixl_agent_meta: NixlAgentMetadata) -> bool:
+        """Whether a pipeline-parallel peer feeds this DCP pair-mode decoder:
+        an MLA + Mamba/KDA hybrid, PP=1 here, pulled from a DCP1 producer whose
+        stages register every layer page as its own region (no whole packed
+        rows on either side). Per stage, layers pair by name (`_pair_regions`),
+        state by slot (`_pair_ssm_regions`), the sub-block view maps the
+        stage's regions through `pairs.partner`, and the pair exchange runs
+        once after every stage's reads have landed (`finalize_loaded_kv`)."""
+        return (
+            self._dcp_pair_exchange is True
+            and self._TRANSFER_MODE == "pull"
+            and self.pp_size == 1
+            and self._has_mamba
+            and self.use_mla
+            and not self._is_csa_linear
+            and not self._mixed_mem_types
+            and not self._packed_member_layouts
+            and not nixl_agent_meta.packed_member_layouts
+            and nixl_agent_meta.dcp_size == 1
+            and nixl_agent_meta.pcp_size == 1
+            and self.pcp_size == 1
+        )
+
     def _check_remote_pp_supported(self, nixl_agent_meta: NixlAgentMetadata) -> None:
         """Refuse layouts that per-stage pulls from a pipeline-parallel producer
         do not support. Under HMA a stage may hold no layer of a cache group (a
         draft's group on the stages before the last); it then has no pair of
         that group, so its reads skip the group."""
+        if self._pair_mode_pp_peer(nixl_agent_meta):
+            return
         if (
             self._has_packed_cache
             or KVCacheLayout[nixl_agent_meta.kv_cache_layout].is_block_outermost
@@ -3145,6 +4262,245 @@ class NixlBaseConnectorWorker:
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
                 "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
                 "only for attention KV without MLA or CSA-linear caches."
+            )
+
+    def _validate_hybrid_hetero_dcp(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+    ) -> None:
+        """Hybrid MLA+Mamba peers with different DCP sizes (e.g. a TP8/DCP8
+        prefiller feeding a TP16/DCP16 decoder).
+
+        MLA KV is matched block by block by global DCP position
+        (`_apply_dcp_prefix_caching`), which needs both sides fully DCP-sharded
+        (DCP == TP), the same per-rank logical block size, and one of the
+        interleave modes of `_hetero_dcp_interleave_problem`: a block-sized
+        interleave on each DCP-sharded side (block mode), or interleave 1 with
+        the DCP pair exchange (pair mode). On a `dcp_pair_exchange` decoder an
+        interleave or mode mismatch, or any problem in pair mode, raises
+        `NixlPeerConfigMismatch`; otherwise problems only fail the handshake.
+        Mamba state is not
+        DCP-sharded and is read from the rank owning this rank's heads
+        (`TPMapping` SSM sources).
+        """
+        local_block = self.block_size * self._physical_blocks_per_logical_kv_block
+        remote_block = (
+            nixl_agent_meta.block_size
+            * nixl_agent_meta.physical_blocks_per_logical_kv_block
+        )
+        local_interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        problems = []
+        if not self.use_mla:
+            problems.append("the attention layers must be MLA")
+        if self.world_size < remote_tp_size:
+            problems.append(
+                f"local TP {self.world_size} must be >= remote TP {remote_tp_size}"
+            )
+        if self.dcp_size != self.world_size or remote_dcp_size != remote_tp_size:
+            problems.append(
+                "DCP must span TP on both sides "
+                f"(local TP/DCP {self.world_size}/{self.dcp_size}, "
+                f"remote {remote_tp_size}/{remote_dcp_size})"
+            )
+        if self.pcp_size > 1 or nixl_agent_meta.pcp_size > 1:
+            problems.append("PCP is not supported")
+        if local_block != remote_block:
+            problems.append(
+                f"per-rank block sizes differ (local {local_block}, remote "
+                f"{remote_block}); set the same --block-size on both"
+            )
+        pair_mode = self._is_dcp_pair_peer(nixl_agent_meta, remote_dcp_size)
+        interleave_problem = self._hetero_dcp_interleave_problem(
+            nixl_agent_meta, remote_dcp_size
+        )
+        if interleave_problem is not None:
+            problems.append(interleave_problem)
+        if problems:
+            # A pair-mode decoder stops on an interleave or mode mismatch, or
+            # on any problem with a pair peer; otherwise (and in stock) the
+            # handshake fails and its requests recompute or fail.
+            fatal = self._dcp_pair_exchange is True and (
+                pair_mode or interleave_problem is not None
+            )
+            error = NixlPeerConfigMismatch if fatal else RuntimeError
+            raise error(
+                "Hybrid MLA+Mamba NIXL transfers with different DCP sizes "
+                f"(local={self.dcp_size}, remote={remote_dcp_size}): "
+                + "; ".join(problems)
+                + "."
+            )
+        logger.info_once(
+            "Hybrid MLA+Mamba NIXL transfer with heterogeneous DCP: local "
+            "TP/DCP %d/%d, remote %d/%d, per-rank block %d, interleave %d (%s "
+            "mode).",
+            self.world_size,
+            self.dcp_size,
+            remote_tp_size,
+            remote_dcp_size,
+            local_block,
+            local_interleave,
+            "pair" if pair_mode else "block",
+        )
+
+    def _is_dcp_pair_peer(
+        self, nixl_agent_meta: NixlAgentMetadata, remote_dcp_size: int
+    ) -> bool:
+        """Whether this decoder pulls from the peer in DCP pair mode: interleave
+        1 on both sides, the same per-rank block (after the sub-block view of a
+        larger remote block, `_sub_block_remote_meta`), no PCP, local DCP = R x
+        remote DCP with R a power of two (2, 4, ...), and pull mode with
+        `dcp_pair_exchange` on. Partner decoder ranks then swap half-blocks
+        after the reads, in log2(R) stages."""
+        local_block = self.block_size * self._physical_blocks_per_logical_kv_block
+        remote_block = (
+            nixl_agent_meta.block_size
+            * nixl_agent_meta.physical_blocks_per_logical_kv_block
+        )
+        local_interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        return (
+            self._dcp_pair_exchange is True
+            and self._TRANSFER_MODE == "pull"
+            and local_interleave == 1
+            # A DCP-1 peer never shards by its interleave.
+            and (
+                remote_dcp_size == 1
+                or nixl_agent_meta.cp_kv_cache_interleave_size == 1
+            )
+            and self.dcp_size % remote_dcp_size == 0
+            and _is_pow2_ratio(self.dcp_size // remote_dcp_size)
+            and local_block == remote_block
+            and self.pcp_size == nixl_agent_meta.pcp_size == 1
+        )
+
+    def _hetero_dcp_interleave_problem(
+        self, nixl_agent_meta: NixlAgentMetadata, remote_dcp_size: int
+    ) -> str | None:
+        """Why peers with different DCP sizes cannot pair their attention
+        blocks, or None when one of two modes applies.
+
+        Block mode: each DCP-sharded side's interleave equals its per-rank
+        block, so a block holds one interleave chunk and blocks match by global
+        position. Pair mode: see `_is_dcp_pair_peer`.
+        """
+        local_block = self.block_size * self._physical_blocks_per_logical_kv_block
+        remote_block = (
+            nixl_agent_meta.block_size
+            * nixl_agent_meta.physical_blocks_per_logical_kv_block
+        )
+        local_interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        remote_interleave = nixl_agent_meta.cp_kv_cache_interleave_size
+        block_mode = (self.dcp_size == 1 or local_interleave == local_block) and (
+            remote_dcp_size == 1 or remote_interleave == remote_block
+        )
+        if block_mode or self._is_dcp_pair_peer(nixl_agent_meta, remote_dcp_size):
+            return None
+        return (
+            "cp_kv_cache_interleave_size must equal the per-rank block size on "
+            "each DCP-sharded side, or be 1 on both sides with the same per-rank "
+            "block, no PCP, local DCP = remote DCP x 2^k (k >= 1), pull mode and "
+            f"dcp_pair_exchange on (local: DCP {self.dcp_size}, PCP "
+            f"{self.pcp_size}, interleave {local_interleave}, block {local_block}, "
+            f"{self._TRANSFER_MODE} mode, dcp_pair_exchange "
+            f"{'on' if self._dcp_pair_exchange else 'off'}; remote: DCP "
+            f"{remote_dcp_size}, PCP {nixl_agent_meta.pcp_size}, interleave "
+            f"{_describe_interleave(remote_interleave)}, block {remote_block})"
+        )
+
+    def _head_sharded_draft_dcp_problem(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_dcp_size: int,
+        tp_ratio: int,
+        block_size_ratio: int,
+        local_region_ids: Sequence[int] | None = None,
+    ) -> str | None:
+        """Why a head-sharded draft's KV cannot be pulled from a peer when
+        either side runs DCP, or None.
+
+        A drafter at DCP 1 (`_dcp_replicated_draft_groups`) holds every token
+        of its heads on every rank: each rank reads its heads' slice from their
+        owner by TP, its blocks paired by position from the end, whatever the
+        DCP sizes. That needs the peer's draft unsharded too, local TP >= remote
+        TP, pull mode and, unless TP and DCP sizes match, equal blocks. Any
+        other draft KV pairs ranks 1:1, so needs equal TP and DCP sizes.
+        `local_region_ids` gives the local region each (selected) remote
+        region pairs with.
+        """
+        homogeneous = tp_ratio == 1 and self.dcp_size == remote_dcp_size
+        replicated_regions = {
+            region
+            for g in self._dcp_replicated_draft_groups
+            for region in self._group_region_indices[g] or ()
+        }
+        if not self._head_sharded_draft_regions <= replicated_regions:
+            if homogeneous:
+                return None
+            return "a draft that DCP shards needs equal TP and DCP sizes"
+        if self._TRANSFER_MODE != "pull" and not homogeneous:
+            return "push mode pairs ranks 1:1, so needs equal TP and DCP sizes"
+        remote_sharded = nixl_agent_meta.region_dcp_sharded
+        if remote_sharded is None:
+            if homogeneous:
+                # The peer runs the same TP and DCP sizes, so lays it out alike.
+                return None
+            return "the peer does not advertise its DCP-sharded regions"
+        partners = local_region_ids or range(len(remote_sharded))
+        sharded = sorted(
+            local
+            for remote, local in enumerate(partners)
+            if local in replicated_regions
+            and (remote >= len(remote_sharded) or remote_sharded[remote])
+        )
+        if remote_dcp_size > 1 and sharded:
+            return (
+                f"DCP shards the peer's draft regions (local {sharded}), which hold "
+                "every token on this rank (the drafter must run at DCP 1 on both "
+                "sides)"
+            )
+        if tp_ratio < 0:
+            return "local TP must be >= remote TP"
+        if block_size_ratio != 1 and not homogeneous:
+            return (
+                f"the per-rank blocks differ (local {self.block_size}, remote "
+                f"{nixl_agent_meta.block_size} tokens)"
+            )
+        return None
+
+    def _validate_mamba_state_geometry(self, nixl_agent_meta: NixlAgentMetadata):
+        """Fail the handshake when the peers' Mamba state pages differ.
+
+        The state is sharded over TP on dim 0, so dim 0 is compared as a global
+        size and every other dim must match. Conv rows count the speculative
+        columns, so e.g. a prefiller with 3 speculative tokens paired with a
+        decoder with 7 is rejected here instead of transferring misaligned conv
+        state.
+        """
+        local = self._mamba_state_geometry
+        remote = nixl_agent_meta.mamba_state_geometry
+        if local is None:
+            return
+        if remote is None:
+            logger.warning(
+                "Remote engine %s does not advertise its Mamba state geometry; "
+                "skipping the check.",
+                nixl_agent_meta.engine_id,
+            )
+            return
+        local_tp, local_shapes, local_dtypes = local
+        remote_tp, remote_shapes, remote_dtypes = remote
+        local_global = [[s[0] * local_tp, *s[1:]] for s in local_shapes]
+        remote_global = [[s[0] * remote_tp, *s[1:]] for s in remote_shapes]
+        if local_global != remote_global or list(local_dtypes) != list(remote_dtypes):
+            raise RuntimeError(
+                "NIXL handshake with engine "
+                f"{nixl_agent_meta.engine_id} rejected: Mamba state geometry "
+                f"differs (global shapes local {local_global} vs remote "
+                f"{remote_global}; dtypes local {list(local_dtypes)} vs remote "
+                f"{list(remote_dtypes)}). Conv rows include the speculative "
+                "columns: check that both sides use the same "
+                "num_speculative_tokens and mamba_ssm_cache_dtype."
             )
 
     def _validate_remote_agent_handshake(
@@ -3179,11 +4535,25 @@ class NixlBaseConnectorWorker:
         gather = self._dcp_gather is not None and self._dcp_gather.has_engine(
             remote_engine_id
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size and not gather:
-            raise RuntimeError(
-                "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-                f"got local={self.dcp_size}, remote={remote_dcp_size}."
-            )
+        if self.dcp_size != remote_dcp_size and not gather:
+            if self._has_mamba:
+                self._validate_hybrid_hetero_dcp(
+                    nixl_agent_meta, remote_tp_size, remote_dcp_size
+                )
+            elif self._dcp_pair_exchange is True and (
+                problem := self._hetero_dcp_interleave_problem(
+                    nixl_agent_meta, remote_dcp_size
+                )
+            ):
+                # A pair-mode decoder: across DCP sizes blocks pair by global
+                # position (_apply_dcp_prefix_caching), which needs block mode
+                # or pair mode; any other interleave would scramble tokens.
+                raise NixlPeerConfigMismatch(
+                    "NIXL transfers with different DCP sizes (local="
+                    f"{self.dcp_size}, remote={remote_dcp_size}): {problem}."
+                )
+        if self._has_mamba:
+            self._validate_mamba_state_geometry(nixl_agent_meta)
         if self._dcp_replicated_groups and (
             self.dcp_size > 1 or (remote_dcp_size > 1 and self._TRANSFER_MODE != "pull")
         ):
@@ -3215,14 +4585,38 @@ class NixlBaseConnectorWorker:
             draft_remote_heads = max(
                 1, self._head_sharded_draft_kv_heads // remote_tp_size
             )
-            if tp_ratio < 0 or self.dcp_size > 1 or remote_dcp_size > 1:
+            # A hybrid target already reads its SSM state from every source
+            # rank, so the draft's heads can be gathered from them too.
+            if tp_ratio < 0 and not self._has_mamba:
                 raise NotImplementedError(
                     "NIXL head-sharded draft KV under an MLA target requires "
-                    "local TP >= remote TP and no DCP: "
+                    "local TP >= remote TP (unless the target is hybrid): "
                     f"local TP={self.transfer_topo.tp_size}, "
                     f"remote TP={remote_tp_size}, "
                     f"local DCP={self.dcp_size}, remote DCP={remote_dcp_size}, "
                     f"transfer_mode={self._TRANSFER_MODE}."
+                )
+            if (self.dcp_size > 1 or remote_dcp_size > 1) and (
+                problem := self._head_sharded_draft_dcp_problem(
+                    nixl_agent_meta,
+                    remote_dcp_size,
+                    tp_ratio,
+                    block_size_ratio,
+                    local_region_ids,
+                )
+            ):
+                # Pair mode keeps no per-request fallback (see
+                # _validate_hybrid_hetero_dcp).
+                error = (
+                    NixlPeerConfigMismatch
+                    if self._is_dcp_pair_peer(nixl_agent_meta, remote_dcp_size)
+                    else NotImplementedError
+                )
+                raise error(
+                    "NIXL head-sharded draft KV under an MLA target with DCP "
+                    f"(local TP/DCP {self.transfer_topo.tp_size}/{self.dcp_size}, "
+                    f"remote {remote_tp_size}/{remote_dcp_size}, "
+                    f"transfer_mode={self._TRANSFER_MODE}): {problem}."
                 )
 
         remote_physical_per_logical = (
@@ -3400,10 +4794,29 @@ class NixlBaseConnectorWorker:
             # match up to the kernel block size ratio even under
             # heterogeneous TP (remote kernel blocks may be smaller).
             # SSM geometry is validated via ssm_sizes/conv offsets instead.
+            # A head-sharded draft's blocks also scale with its heads per rank.
             local_lens = [self.block_len_per_layer[r] for r in local_regions]
-            assert local_lens == [
-                block_len * block_size_ratio for block_len in nixl_agent_meta.block_lens
-            ], (
+            assert len(local_lens) == len(nixl_agent_meta.block_lens), (
+                "Hybrid MLA regions must pair one to one between P and D: "
+                f"local={local_lens}, remote={nixl_agent_meta.block_lens}."
+            )
+            remote_lens = [
+                block_len * block_size_ratio * draft_local_heads // draft_remote_heads
+                if local_region in self._head_sharded_draft_regions
+                else block_len * block_size_ratio
+                for local_region, block_len in zip(
+                    local_regions, nixl_agent_meta.block_lens
+                )
+            ]
+            if self._has_packed_cache:
+                # Block-outermost pages: an SSM region is the per-rank state,
+                # which scales with 1/TP (validated through ssm_sizes and the
+                # Mamba state geometry). Compare the attention regions only.
+                ssm = set(self._ssm_region_indices)
+                attention = [i for i, r in enumerate(local_regions) if r not in ssm]
+                local_lens = [local_lens[i] for i in attention]
+                remote_lens = [remote_lens[i] for i in attention]
+            assert local_lens == remote_lens, (
                 "Hybrid MLA kernel-granularity block lengths must match "
                 f"between P and D (block_size_ratio={block_size_ratio}): "
                 f"local={local_lens}, remote={nixl_agent_meta.block_lens}."
@@ -3700,13 +5113,111 @@ class NixlBaseConnectorWorker:
             for block in blocks:
                 pages[block].zero_()
 
+    def _page_zeroable_groups(self) -> tuple[int, ...]:
+        """Transfer groups whose pages a pull may leave unwritten: the device
+        attention groups (state groups transfer whole state slots)."""
+        groups = []
+        for g, group in enumerate(self.kv_cache_config.transfer_groups):
+            if (
+                not _is_attention_spec(self._group_spec_types[g])
+                or group.host_resident
+            ):
+                continue
+            if any(
+                name in self.device_kv_caches
+                and self.device_kv_caches[name].device.type != "cpu"
+                for name in group.layer_names
+            ):
+                groups.append(g)
+        return tuple(groups)
+
+    def _get_page_zeroer(self) -> PageZeroer | None:
+        """The segment table over the device views of the attention groups,
+        built on first use."""
+        if self._page_zeroer is None and self._page_zero_groups:
+            caches_by_group: dict[int, list[torch.Tensor]] = {}
+            flat_page_bytes: dict[int, list[int | None]] = {}
+            for g in self._page_zero_groups:
+                group = self.kv_cache_config.transfer_groups[g]
+                names = [
+                    name
+                    for name in group.layer_names
+                    if name in self.device_kv_caches
+                    and self.device_kv_caches[name].device.type != "cpu"
+                ]
+                caches_by_group[g] = [self.device_kv_caches[name] for name in names]
+                # Only a flat 1-D view needs it: its own layer's kernel page, as
+                # registration computes it (the group's page_size_bytes sums
+                # every layer of the group).
+                flat_page_bytes[g] = [
+                    self._layer_specs[name].page_size_bytes
+                    // self._physical_blocks_per_logical_kv_block
+                    if self.device_kv_caches[name].ndim == 1
+                    else None
+                    for name in names
+                ]
+            self._page_zeroer = PageZeroer(caches_by_group, flat_page_bytes)
+        return self._page_zeroer
+
+    def _queue_unwritten_zeroing(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        written: list[set[int]],
+        block_size_ratio: int,
+    ) -> None:
+        """Queue the attention blocks the posted reads of a pull leave unwritten.
+
+        The scheduler skipped their alloc-time zeroing, since the pull was to
+        fill them. The reads never touch them, so they can be zeroed now, while
+        the transfer is in flight. With a host buffer they are deferred: the
+        h2d sync at completion would copy the stale host pages back. A pull
+        that writes every block it was given queues nothing.
+        """
+        if not self._page_zero_groups:
+            return
+        local = meta.local_physical_block_ids
+        ids = {
+            g: blocks
+            for g in self._page_zero_groups
+            if g < len(local)
+            and g < len(written)
+            and (blocks := unwritten_blocks(local[g], written[g], block_size_ratio))
+        }
+        if not ids:
+            return
+        if self.use_host_buffer:
+            meta.unwritten_blocks = ids
+            return
+        assert self._unwritten_batch is not None and self._fresh_zeroed_reqs is not None
+        for g, blocks in ids.items():
+            self._unwritten_batch.setdefault(g, []).extend(blocks)
+        self._fresh_zeroed_reqs.add(req_id)
+
+    def _flush_unwritten_zeroing(self) -> None:
+        """Zero the queued blocks in one launch per group, off the main stream."""
+        if not self._unwritten_batch:
+            return
+        batch, self._unwritten_batch = self._unwritten_batch, {}
+        zeroer = self._get_page_zeroer()
+        if zeroer is None:
+            return
+        logger.info_once(
+            "NIXL pull: zeroing local attention blocks the pull leaves unwritten "
+            "(first batch: %d kernel blocks)",
+            sum(len(ids) for ids in batch.values()),
+        )
+        zeroer.zero_async(batch)
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Get transfers that completed on this specific worker.
 
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
+        self._raise_peer_config_mismatch()
         assert self.transfer_topo is not None
+        self._k31h_poll_recvs()  # [KV-harden]
         done_sending = self._get_new_notifs()
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
         if newly_failed:
@@ -3767,6 +5278,9 @@ class NixlBaseConnectorWorker:
 
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
+                # The scheduler owns the zeroing of these partly written blocks
+                # (`record_blocks_for_zeroing`): zeroed from here, they may
+                # already hold the KV of another request's load.
                 self._pending_recv_notifs.pop(req_id, None)
                 if self._report_invalid_block_ids:
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
@@ -3782,6 +5296,9 @@ class NixlBaseConnectorWorker:
             self._failed_reqs_by_engine.pop(meta.remote.engine_id, None)
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
+                if meta.unwritten_blocks and (zeroer := self._get_page_zeroer()):
+                    # The sync above restored the stale pages.
+                    zeroer.zero(meta.unwritten_blocks)
 
             direct_device_recving.add(req_id)
 
@@ -3807,6 +5324,15 @@ class NixlBaseConnectorWorker:
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
+                        continue
+                    if (
+                        block_size_ratio == 1
+                        and not self.enable_permute_local_kv
+                        and g in self._page_zero_groups
+                    ):
+                        # Only whole blocks can be stale here, and the blocks
+                        # the reads left unwritten were zeroed when they were
+                        # posted (_queue_unwritten_zeroing).
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
@@ -3839,6 +5365,22 @@ class NixlBaseConnectorWorker:
             convert = not self.use_mla and (
                 block_size_ratio > 1 or self.enable_permute_local_kv
             )
+            drafts = [
+                entry
+                for entry in block_ids_list
+                if entry[0] in self._head_sharded_draft_groups
+            ]
+            if drafts and self.use_mla:
+                # A head-sharded draft's sub-blocks arrive as [sub-block, head,
+                # token], under an MLA target too.
+                self.post_process_device_kv_on_receive(
+                    block_size_ratio, drafts, convert=block_size_ratio > 1
+                )
+                block_ids_list = [
+                    entry
+                    for entry in block_ids_list
+                    if entry[0] not in self._head_sharded_draft_groups
+                ]
             self.post_process_device_kv_on_receive(
                 block_size_ratio, block_ids_list, convert
             )
@@ -3847,6 +5389,17 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
+
+        if self._page_zeroer is not None:
+            # Order the next forward after the zeroing queued in earlier steps;
+            # it ran beside this step's forward, so the wait is free. Zeroing
+            # queued this step is waited on only for a pull that also finished
+            # this step, the one case where the next forward may read it.
+            assert self._fresh_zeroed_reqs is not None
+            self._page_zeroer.step_fence(
+                include_fresh=not self._fresh_zeroed_reqs.isdisjoint(done_recving)
+            )
+            self._fresh_zeroed_reqs.clear()
 
         if self.deferred_recv_report is not None:
             self.deferred_recv_report.on_step(post_processed)
@@ -3860,10 +5413,346 @@ class NixlBaseConnectorWorker:
             failed_recving=failed_recv_reqs,
         )
 
+    def _raise_peer_config_mismatch(self) -> None:
+        """Re-raise on the main thread the peer mismatch a handshake found, so
+        the engine stops instead of recomputing that peer's requests."""
+        if self._peer_config_mismatch is not None:
+            raise self._peer_config_mismatch
+
+    def finalize_loaded_kv(self, metadata: NixlConnectorMetadata) -> None:
+        """Run this step's DCP pair exchanges, before the model runner zeroes
+        new blocks, applies copy-on-write copies and runs the forward."""
+        if self._pair_side_events:
+            # Earlier steps' side-stream exchanges finish before this step's
+            # device work (their requests may be admitted now; an aborted
+            # one's freed blocks may be reused), without a host wait.
+            stream = torch.cuda.current_stream()
+            for event in self._pair_side_events:
+                stream.wait_event(event)
+            self._pair_side_events = ()
+        if metadata.reqs_to_pair_exchange:
+            self.run_pair_exchanges(metadata)
+            self._pair_consumed = metadata
+
+    def check_pair_exchanges_ran(self, metadata: NixlConnectorMetadata) -> None:
+        """Stop before the forward if this step's DCP pair exchanges did not
+        run: its blocks would be read in P's row order."""
+        if metadata.reqs_to_pair_exchange and self._pair_consumed is not metadata:
+            raise RuntimeError(
+                "NIXL DCP pair exchange did not run before the forward: the model "
+                "runner (or a connector wrapping NIXL) did not call "
+                "finalize_loaded_kv for this step."
+            )
+
+    def run_pair_exchanges(self, metadata: NixlConnectorMetadata) -> None:
+        """Exchange the units of every request with the partner rank, in
+        metadata order as on every rank, and record an event after them."""
+        exchanger = self._pair_exchanger
+        if exchanger is None:
+            raise RuntimeError(
+                "NIXL DCP pair exchange: the scheduler emitted pair units, but "
+                "this worker built no exchanger (dcp_pair_exchange is off)."
+            )
+        units = [u for plan in metadata.reqs_to_pair_exchange.values() for u in plan]
+        # The exchanger addresses only block ids: a unit of another group, or a
+        # block twice, would rewrite blocks it does not own. Every rank checks
+        # the same units, so all raise before any swap round.
+        groups = {u.group for u in units}
+        num_blocks = len({u.block_id for u in units})
+        if groups - {self._pair_group} or num_blocks != len(units):
+            raise RuntimeError(
+                f"NIXL DCP pair exchange: {len(units)} units of transfer groups "
+                f"{sorted(groups)} on {num_blocks} distinct blocks, but the "
+                "exchanger rewrites distinct blocks of transfer group "
+                f"{self._pair_group}."
+            )
+        if not units:
+            return
+        side = self._pair_side
+        t_start = None
+        if _k31_hdcp.XTIME:
+            if self._k31_hdcp_timer is None:
+                self._k31_hdcp_timer = _k31_hdcp.ExchangeTimer()
+            self._k31_hdcp_timer.poll(self.dcp_rank)
+            t_start = self._k31_hdcp_timer.start()
+        # Packs run here, after everything queued so far (the pulls' zeroing
+        # and receive post-processing) and before this step's forward; with a
+        # side stream, the swaps and unpacks run beside the forward
+        # (DcpPairExchanger._run: no peer ever waits for an SM kernel queued
+        # behind a spinning one).
+        if side is None:
+            exchanger.exchange(units)
+        else:
+            exchanger.exchange(units, side=side)
+        with contextlib.nullcontext() if side is None else torch.cuda.stream(side):
+            event = exchanger.record_event()
+        if t_start is not None and self._k31_hdcp_timer is not None:
+            self._k31_hdcp_timer.end(t_start, len(units), side is not None, side)
+        if side is not None:
+            self._pair_side_events += (event,)
+        self._pair_events += ((metadata, event, frozenset(u.block_id for u in units)),)
+        if _k31_hdcp.CKSUM_DIR and self._k31_hdcp_flat is not None:
+            self._k31_hdcp_cksum_after_exchange(metadata, event)
+
+    _k31_hdcp_ptab: "tuple | None" = None
+
+    def _k31_hdcp_p_table(self):
+        """Prefiller side of the debug gate: the row table of the DSA transfer
+        group (the one holding indexer caches), as the decoder's exchanger
+        builds it, and a flat view of its storage. None if not buildable."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            dcp_pair_exchange,
+        )
+
+        groups = self.kv_cache_config.transfer_groups
+        group = next(
+            (
+                g
+                for g, grp in enumerate(groups)
+                if any(
+                    getattr(self._layer_specs.get(n), "cache_role", None)
+                    == SparseCacheRole.INDEXER
+                    for n in grp.layer_names
+                )
+            ),
+            None,
+        )
+        if group is None:
+            return None
+        bases = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        region_of_page = {
+            page: i
+            for i, page in enumerate(
+                zip(bases, self.block_len_per_layer, self.block_stride_per_layer)
+            )
+        }
+        regions = []
+        for name in groups[group].layer_names:
+            cache = self.device_kv_caches[name]
+            stride = cache.stride(0) * cache.element_size()
+            i = region_of_page.get(
+                (cache.data_ptr(), self._layer_specs[name].page_size_bytes, stride)
+            )
+            if i is None:
+                logger.warning("K31 HDCP check (P): layer %s is no NIXL region; off", name)
+                return None
+            regions.append((i, name))
+        pair_regions = [
+            dcp_pair_exchange.PairRegion(
+                name,
+                self._layer_specs[name],
+                bases[i],
+                self.block_len_per_layer[i],
+                self.block_stride_per_layer[i],
+            )
+            for i, name in sorted(regions)
+        ]
+        rows, value_bytes = self._dcp_pair_index_format(pair_regions)
+        table = dcp_pair_exchange.build_pair_row_table(
+            pair_regions, index_kernel_rows=rows, index_value_bytes=value_bytes
+        )
+        flat = _k31_hdcp.flat_storage(self.device_kv_caches[pair_regions[0].layer_name])
+        return group, table, flat
+
+    def _k31_hdcp_p_cksum(self, reqs) -> None:
+        """Debug gate (VLLM_K31_HDCP_CKSUM), prefiller: hash every row of the
+        finished requests' DSA pages (their KV is complete and pinned)."""
+        if self._k31_hdcp_ptab is None:
+            try:
+                self._k31_hdcp_ptab = self._k31_hdcp_p_table() or ()
+            except Exception as e:  # debug only: never break serving
+                logger.warning("K31 HDCP check (P) off: %r", e)
+                self._k31_hdcp_ptab = ()
+        if not self._k31_hdcp_ptab:
+            return
+        group, table, flat = self._k31_hdcp_ptab
+        n_groups = len(self.kv_cache_config.transfer_groups)
+        torch.cuda.synchronize()
+        bsz = table.block_size
+        for req_id, (block_ids, num_tokens) in reqs.items():
+            gid = (
+                group
+                if len(block_ids) == n_groups
+                else self.kv_cache_config.transfer_group_ids[group]
+            )
+            blocks = [b for b in block_ids[gid]]
+            sums = _k31_hdcp.table_sums(
+                table, flat, blocks, lambda k, y: k * bsz + y, num_tokens,
+                per_block=True,
+            )
+            _k31_hdcp.write(
+                "P",
+                dict(p_req=req_id, rank=self.tp_rank, pp_rank=self.pp_rank,
+                     block_size=bsz, num_tokens=num_tokens, blocks=blocks,
+                     per_block=sums),
+            )
+
+    def _k31_hdcp_cksum_after_exchange(self, metadata, event) -> None:
+        """Debug gate (VLLM_K31_HDCP_CKSUM): hash this rank's rows of every
+        request exchanged this step, after its exchange and before any forward."""
+        event.synchronize()
+        exchanger = self._pair_exchanger
+        assert exchanger is not None
+        table = exchanger.table
+        g, r, bsz = self.dcp_size, self.dcp_rank, table.block_size
+        recv = self._k31_hdcp_recv or {}
+        for req_id, plan in metadata.reqs_to_pair_exchange.items():
+            p_req, n, cached = recv.get(req_id, (None, None, None))
+            m = int(cached[self._pair_group]) if cached else 0
+            blocks = [u.block_id for u in plan if u.group == self._pair_group]
+            sums = _k31_hdcp.table_sums(
+                table,
+                self._k31_hdcp_flat,
+                blocks,
+                lambda i, y: (i + m) * bsz * g + y * g + r,
+                n if n is not None else (1 << 62),
+            )
+            _k31_hdcp.write(
+                "D",
+                dict(d_req=req_id, p_req=p_req, rank=r, dcp=g, block_size=bsz,
+                     num_tokens=n, cached_blocks=m, blocks=blocks, sums=sums),
+            )
+
+    def _drain_pair_events(self, metadata: NixlConnectorMetadata) -> None:
+        """Wait for the exchanges of earlier steps that this step's READs
+        could race.
+
+        An aborted request frees its blocks while its exchange may still be
+        queued, and a later pull can READ into them. Only a READ into a block
+        an unfinished exchange rewrites is a hazard (NIXL writes are not
+        stream-ordered; everything else on the device is), so the host waits
+        only for those exchanges: a full wait would drain the async-scheduling
+        lookahead on every step after an admission. This step's exchanges
+        need no wait: their requests were alive when this metadata was built,
+        so its pulls do not target their blocks.
+        """
+        if not self._pair_events:
+            return
+        targets: set[int] | None = None
+        pending = []
+        for meta, event, blocks in self._pair_events:
+            if meta is metadata:
+                pending.append((meta, event, blocks))
+                continue
+            if event.query():
+                continue
+            if targets is None:
+                targets = self._pair_read_targets(metadata)
+            if targets.isdisjoint(blocks):
+                pending.append((meta, event, blocks))
+                continue
+            with gpu_sync_allowed():
+                event.synchronize()
+        self._pair_events = tuple(pending)
+
+    def _pair_read_targets(self, metadata: NixlConnectorMetadata) -> set[int]:
+        """Blocks of the exchanged group that this step's pulls READ into."""
+        group = self._pair_group
+        assert group is not None
+        targets: set[int] = set()
+        for meta in metadata.reqs_to_recv.values():
+            if group < len(meta.local_block_ids):
+                targets.update(meta.local_block_ids[group])
+        return targets
+
     def get_finished(self) -> tuple[set[str], set[str]]:
         """Compatibility wrapper for the legacy completion API."""
         results = self.get_transfer_results()
         return results.finished_sending, results.finished_recving
+
+    # [KV-harden] begin: bounded wait for remote KV (k31_harden.py).
+    def _k31h_recv_wd(self) -> k31_harden.RecvWatchdog:
+        wd = getattr(self, "_k31h_wd", None)
+        if wd is None:  # Workers built without __init__ (unit-test stubs).
+            wd = self._k31h_wd = k31_harden.RecvWatchdog(
+                quarantine_s=k31_harden.push_quarantine_s(30)
+                if self._TRANSFER_MODE == "push"
+                else 0.0
+            )
+        return wd
+
+    def _k31h_poll_recvs(self) -> None:
+        """Abandon admitted recvs that waited past VLLM_K31_KV_WAIT_TIMEOUT_S
+        and report them failed once that is safe; the scheduler's
+        kv_load_failure_policy then recomputes or fails them and frees their
+        blocks."""
+        wd = self._k31h_recv_wd()
+        newly = wd.poll(self._recving_metadata)
+        if newly is None:
+            return
+        for req_id in newly:
+            self._k31h_abandon_recv(req_id)
+        for req_id in wd.due():
+            if req_id not in self._recving_metadata:
+                wd.forget(req_id)
+                continue
+            reading = bool(self._recving_transfers.get(req_id))
+            if not self._k31h_release_recv(req_id):
+                wd.defer(req_id, 1.0)
+            elif reading:
+                # A posted RDMA READ may still land after its release.
+                wd.defer(req_id, k31_harden.READ_DRAIN_S, quarantine=True)
+            else:
+                self.consumer_notification_counts_by_req.pop(req_id, None)
+                wd.mark_failed(req_id)
+                self._failed_recv_reqs.put(req_id)
+        stats = getattr(self, "_k31h_stats", None)
+        if stats is not None:
+            stats.maybe_log(
+                "D recv watchdog",
+                abandoned=wd.n_abandoned,
+                failed_fast=wd.n_failed_fast,
+                failed_after_quarantine=wd.n_failed_quarantined,
+                push_reg_skipped=wd.n_send_skipped,
+            )
+
+    def _k31h_needs_quarantine(self, req_id: ReqId) -> bool:
+        """Whether an abandoned recv must wait out the quarantine even if this
+        worker's own PUSH_REG never reached the producer (push overrides)."""
+        return False
+
+    def _k31h_abandon_recv(self, req_id: ReqId, why: str | None = None) -> float:
+        wd = self._k31h_recv_wd()
+        meta = self._recving_metadata.get(req_id)
+        remote = meta.remote if meta is not None else None
+        fail_at = wd.abandon(
+            req_id,
+            remote.request_id if remote else None,
+            force_quarantine=self._k31h_needs_quarantine(req_id),
+        )
+        wait = fail_at - wd.now()
+        logger.warning(
+            "[KV-harden] request %s %s for its KV from engine "
+            "%s; abandoning the transfer and %s.",
+            req_id,
+            why or f"waited over {wd.timeout_s:.0f} s",
+            remote.engine_id if remote else "?",
+            "failing it now"
+            if wait <= 0
+            else f"failing it in {wait:.0f} s, once the producer can no "
+            "longer write into its blocks",
+        )
+        return fail_at
+
+    def _k31h_release_recv(self, req_id: ReqId) -> bool:
+        """Release this worker's in-flight reads for a request about to be
+        failed. False: keep it (a read could not be stopped, or the request is
+        completing right now) and retry later."""
+        if req_id not in self._recving_transfers:
+            return True
+        handles = self._recving_transfers[req_id]
+        if not handles:
+            return False  # Every notif arrived; it reports done this step.
+        if self._dcp_gather is not None:
+            return False  # Gathered reads are tracked by DcpGather; not bounded.
+        kept = [h for h in handles if not self._try_release_xfer_handle(req_id, h)]
+        if kept:
+            self._recving_transfers[req_id] = kept
+            return False
+        del self._recving_transfers[req_id]
+        return True
+
+    # [KV-harden] end
 
     def _sync_device_after_direct_recv(self, done_recving: set[str]) -> None:
         """Make direct NIXL writes visible before model execution."""
@@ -3934,15 +5823,19 @@ class NixlBaseConnectorWorker:
                      "req_abc,req_def".
 
         """
-        new_expiry = time.perf_counter() + self._lease_extension
+        candidate = time.perf_counter() + self._lease_extension
         for req_id in payload.split(","):
             if req_id in self._reqs_to_send:
                 old = self._reqs_to_send[req_id]
-                self._reqs_to_send[req_id] = max(old, new_expiry)
+                # A lease never moves backwards: a heartbeat whose now + extension
+                # falls before the current deadline leaves it unchanged.
+                new_expiry = max(old, candidate)
+                self._reqs_to_send[req_id] = new_expiry
                 logger.debug(
-                    "Heartbeat extended lease for request %s "
-                    "by %ds (old_expiry=%.1f, new_expiry=%.1f)",
+                    "Heartbeat for request %s: lease %s (extension %ds, "
+                    "old_expiry=%.1f, new_expiry=%.1f)",
                     req_id,
+                    "extended" if new_expiry > old else "unchanged",
                     self._lease_extension,
                     old,
                     new_expiry,
@@ -4097,8 +5990,22 @@ class NixlBaseConnectorWorker:
                 )
                 self.xfer_stats.record_failed_notification()
 
+    def _on_heartbeat_send_failed(
+        self, engine_id: EngineId, agent_name: str, error: BaseException
+    ) -> None:
+        """Hook: a heartbeat notif to one of the engine's agents failed."""
+        return
+
     def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
         """Send heartbeats to remote engines, extending the lease on KV blocks."""
+        # [KV-harden] begin: abandoned recvs stop renewing the remote lease.
+        if metadata.heartbeat_by_engine and (
+            drops := self._k31h_recv_wd().heartbeat_drops()
+        ):
+            metadata.heartbeat_by_engine = k31_harden.strip_heartbeats(
+                metadata.heartbeat_by_engine, drops
+            )
+        # [KV-harden] end
         now = time.perf_counter()
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
             # Proactive handshake (this request may still be in waiting queue) so
@@ -4122,17 +6029,23 @@ class NixlBaseConnectorWorker:
             # so requests are still waiting on this engine
             self._engine_last_active[engine_id] = time.perf_counter()
             hb_msg = (HB_NOTIF_PREFIX + ",".join(hb_info.req_ids)).encode()
-            all_sent = True
-            for agent_name in self._remote_agents[engine_id].values():
+            # Snapshot under the lock: push recovery may drop a dead engine's
+            # agents from another thread, and indexing the defaultdict would
+            # then re-create an empty entry that looks handshaked forever.
+            with self._handshake_lock:
+                hb_agents = list((self._remote_agents.get(engine_id) or {}).values())
+            all_sent = bool(hb_agents)
+            for agent_name in hb_agents:
                 try:
                     self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
-                except Exception:
+                except Exception as e:
                     all_sent = False
                     logger.debug(
                         "Failed to send heartbeat to engine %s",
                         engine_id,
                         exc_info=True,
                     )
+                    self._on_heartbeat_send_failed(engine_id, agent_name, e)
             clock_offset = self._engine_clock_offset.get(engine_id)
             if all_sent and clock_offset is not None:
                 # Only count rounds that reached every remote rank.
@@ -4355,6 +6268,43 @@ class NixlBaseConnectorWorker:
         if num_remote_blocks is not None and matched_blocks < len(local_slice):
             raise ValueError("Remote KV pages do not cover the requested range")
         return local_slice[:matched_blocks], remote_slice[:matched_blocks]
+
+    def _num_unsharded_group_blocks(
+        self, group: int, num_tokens: int | None
+    ) -> int | None:
+        """Blocks of transfer group `group`, which DCP does not shard, holding
+        `num_tokens` tokens; None when the count is unknown."""
+        if num_tokens is None:
+            return None
+        return cdiv(num_tokens, self.kv_cache_config.transfer_groups[group].block_size)
+
+    @staticmethod
+    def _pair_blocks_from_end(
+        local_ids: list[int],
+        remote_ids: list[int],
+        num_remote_blocks: int | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Pair the blocks of a group DCP does not shard (a DCP-replicated
+        draft's) by position: both lists end at the block of the last
+        transferred token, and the local one starts after its prefix-cache hit
+        (a sliding window keeps only its tail). `num_remote_blocks`, the
+        blocks holding the remote's computed tokens, first drops the
+        speculative lookahead blocks a prefiller may allocate past them. Local
+        blocks without a remote one stay unwritten, so they are zeroed."""
+        if num_remote_blocks is not None:
+            remote_ids = remote_ids[:num_remote_blocks]
+        num_blocks = min(len(local_ids), len(remote_ids))
+        if num_blocks < len(local_ids):
+            logger.warning_once(
+                "NIXL pull: %d local blocks of a DCP-replicated draft group have "
+                "no remote block (remote has %d); zeroing them.",
+                len(local_ids) - num_blocks,
+                len(remote_ids),
+            )
+        return (
+            local_ids[len(local_ids) - num_blocks :],
+            remote_ids[len(remote_ids) - num_blocks :],
+        )
 
     @staticmethod
     def _block_ids_by_region(
@@ -4732,6 +6682,16 @@ class NixlBaseConnectorWorker:
                 self.nixl_wrapper.release_dlist_handle(handle)
         if self._dcp_gather is not None:
             self._dcp_gather.release(engine_id)
+        if self._sub_block_peers:
+            self._sub_block_peers.pop(engine_id, None)  # type: ignore[attr-defined]
+        for handles in self._draft_head_dst_handles.pop(engine_id, {}).values():
+            for handle in handles:
+                self.nixl_wrapper.release_dlist_handle(handle)
+        self._draft_head_dst_region_offsets.pop(engine_id, None)
+        for key in [k for k in self._remote_sub_block_pages if k[0] == engine_id]:
+            self._remote_sub_block_pages.pop(key, None)
+        self._stage_sub_blocks.pop(engine_id, None)
+        self._draft_head_stage.pop(engine_id, None)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
@@ -4814,6 +6774,14 @@ class NixlBaseConnectorWorker:
     def _create_nixl_wrapper(self) -> Any:
         # Each restored copy of the process needs a new agent name.
         wrapper = self._nixl_wrapper_cls(str(uuid.uuid4()), self._nixl_agent_config)
+        # TEST ONLY (VLLM_K31_FAULT_FILE): inject REMOTE_DISCONNECTs; a no-op
+        # returning the wrapper itself when the env is unset.
+        from vllm.distributed.kv_transfer.kv_connector.v1 import k31_fault_inject
+
+        if k31_fault_inject.enabled():
+            wrapper = k31_fault_inject.maybe_wrap_nixl(
+                wrapper, get_tensor_model_parallel_rank()
+            )
         for backend, params in self._nixl_backend_params:
             wrapper.create_backend(backend, params)
         return wrapper

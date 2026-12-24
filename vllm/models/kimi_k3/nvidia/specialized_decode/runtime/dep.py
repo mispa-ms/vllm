@@ -99,9 +99,8 @@ DEP_OPROJ = {
 # With the DEP split-K GEMMs (VLLM_KIMI_K3_DEP_SPLITK_GEMMS) the input projection
 # at 161-192 rows and o_proj at 65-192 rows get a tactic too, so PreparedProjection
 # consults k7.BF_TABLE there instead of leaving them to cuBLAS: K7 split 1 for the
-# projection; for o_proj K7 split 2 at 65-78 and 121-192 rows and, where the table
-# keeps the caller's kernel (79-120 rows), the 64-row tactic above. Same math as
-# cuBLAS (FP32 accumulation; only the split-K summation order differs).
+# projection, K7 split 2 for o_proj at 65-192 rows. Same math as cuBLAS (FP32
+# accumulation; only the split-K summation order differs).
 if envs.VLLM_KIMI_K3_DEP_SPLITK_GEMMS:
     DEP_PROJECTION[192] = DEP_PROJECTION[160]
     DEP_OPROJ[192] = DEP_OPROJ[64]
@@ -304,6 +303,18 @@ class DepKda:
         self.oq = None
         if q > 1 and self.output.mx is not None:
             self.oq = _flashinfer_mx_key(attention.o_proj)
+        if q > 1 and self.oq is None:
+            # boot line (K31_KDA_OQ): name why the KDA core keeps BF16 output.
+            from vllm.logger import init_logger
+
+            method = getattr(attention.o_proj, "quant_method", None)
+            init_logger(__name__).warning_once(
+                "K31_KDA_OQ off: o_proj is not a FlashInfer MXFP8 linear (q=%d, "
+                "mx=%s, method=%s, kernel=%s)", q, self.output.mx is not None,
+                type(method).__name__,
+                type(getattr(method, "kernel", None)).__name__,
+            )  # fmt: skip
+        self.oq_logged = False
         if self.oq is not None:
             from ..cutedsl.kda.outquant import scale_bytes
 
@@ -324,13 +335,42 @@ class DepKda:
                 }
             self.oq_codes = runtime.buffers["dep.kda.oq.codes"]
             self.oq_scales = runtime.buffers["dep.kda.oq.scales"]
+        # R2d (opt-in K31_MKDEP_R2D, runtime/r2d.py): the whole
+        # KDA layer node-TP over the node's DP ranks on the FULL verify steps it serves.
+        self.r2d = None
+        if node is not None:
+            from . import r2d
+
+            if r2d.enabled(node):
+                key = _flashinfer_mx_key(attention.o_proj) if q > 1 else None
+                self.r2d = r2d.R2dKda(
+                    node, node_tp.site_of(attention), attention, runtime, q, key
+                )
 
     def prepare_layout(self, caches):
         self.core.prepare_caches(caches)
+        if self.r2d is not None:
+            self.r2d.prepare(caches)
+        if self.oq is not None and not self.oq_logged:
+            # boot line (K31_KDA_OQ; same wording as the reference tree): the verify
+            # batches whose KDA core writes o_proj's MXFP8 input (no separate
+            # activation quantize on those steps).
+            from vllm.logger import init_logger
+
+            keys = sorted(self.core.quant_keys)
+            init_logger(__name__).info_once(
+                "K31_KDA_OQ: KDA core writes o_proj's MXFP8 input at %d of %d verify "
+                "batches (requests, q): %s", len(keys), len(self.oq_scales), str(keys),
+            )  # fmt: skip
+            self.oq_logged = True
 
     def run_wide(self, x, caches, metadata, slot_mapping, q):
         """The attention output [B, 7168] of the normalized rows `x`."""
         b = x.shape[0]
+        if self.r2d is not None:
+            if self.r2d.serves(b, q):
+                return self.r2d.run(x, metadata, q, x.new_empty((b, x.shape[1])))
+            self.r2d.pull_before(metadata)
         projected = self.projection.run(x, self.projected[:b])
         local = self.local[:b]
         if q > 1:  # uniform q-token verify rows
@@ -347,6 +387,8 @@ class DepKda:
                 deferred=getattr(metadata, "recoverssm_deferred", None),
                 quant=quant,
             )
+            if self.r2d is not None:  # K31_R2D_KFREE: kfree rows back into the regions
+                self.r2d.push_after(metadata)
             if quant is not None:
                 from vllm.model_executor.layers.fusion.quant_activation import (
                     QuantizedActivation,
@@ -363,6 +405,8 @@ class DepKda:
         else:
             slots = metadata.non_spec_state_indices_tensor
             self.core.run(projected, local, caches=caches, slots=slots)
+            if self.r2d is not None:  # K31_R2D_KFREE: kfree rows back into the regions
+                self.r2d.push_after(metadata)
         return self.output.run(local, x.new_empty((b, x.shape[1])))
 
 
@@ -491,8 +535,10 @@ def _split_front_kernel(
 
 
 # DepMoeMx FR3: the widest latent-down rows whose K7 epilogue also stages
-# MegaMoE's NVFP4 input (the measured range).
-FR3_MAX_ROWS = 96
+# MegaMoE's NVFP4 input (the measured range). K31_DEPFRONT_FR3_MAX=<rows>
+# (DEP-FRONT FR3; 192 is served together with K31_K7_ALIAS=1 and
+# K31_K7_DYNEPI=1, which measured faster at 129-192 rows).
+FR3_MAX_ROWS = int(os.environ.get("K31_DEPFRONT_FR3_MAX", "96") or 96)
 
 
 def pack_router_latent(moe):

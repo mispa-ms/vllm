@@ -59,9 +59,9 @@ def pregrouped(tp, batch):
     return batch > 64 or batch > 8 and bool(table.get(batch, 0))
 
 
-PREGROUP = {8: "9-32:1", 16: "9-32:1"}
+PREGROUP = {8: "9-32:1", 16: "9-32:1", 32: "9-32:1"}
 # With the shared join skipped (moe.prepared.JOIN), TP8 B16 releases at entry.
-EARLY = {8: "9-16:1", 16: ""}
+EARLY = {8: "9-16:1", 16: "", 32: ""}
 
 
 def early_group(tp, batch):
@@ -105,7 +105,7 @@ DYNAMIC = "4-8:1"
 
 def tables(spec, default):
     """Per-TP batch tables from "<tp>=<table>;..." ("1": `default`)."""
-    out: dict[int, dict] = {8: {}, 16: {}}
+    out: dict[int, dict] = {8: {}, 16: {}, 32: {}}
     spec = default if spec == "1" else "" if spec == "0" else spec
     for part in filter(None, spec.split(";")):
         tp, _, table = part.partition("=")
@@ -219,11 +219,38 @@ PREPARE_KNOBS = (
     ("mma2", 0),
     ("mma2_spin", 0),
 )
+# K31EXP_KNOBS="name=value,..." (WIDEPROXY 1-GPU hang bisect; default unset = no change): override PREPARE_KNOBS.
+# (TP32-BENCH 12-11: parsed in a helper so no loop temporaries become module globals; the hot bench's env arms
+# re-run this module and diff its globals, and a temp that exists only when the knob is set broke the restore.)
+_KNOB_ENV = __import__("os").environ.get("K31EXP_KNOBS", "")
 
 
-def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
-    extra = PREPARE_KNOBS
-    claimed8 = tp == 16 and batch == 8 and len(knobs) > 7 and bool(knobs[7])
+def _apply_knob_env(knobs, env):
+    if not env:
+        return knobs
+    kd = dict(knobs)
+    for kv in env.split(","):
+        k, v = kv.split("=")
+        assert k in kd, f"K31EXP_KNOBS: unknown knob {k}"
+        kd[k] = type(kd[k])(v)
+    return tuple(kd.items())
+
+
+PREPARE_KNOBS = _apply_knob_env(PREPARE_KNOBS, _KNOB_ENV)
+
+
+def compile_experts(
+    tp, experts, batch, grid, device, publish=False,
+    *knobs, world=None, pair_index=False, lag=0,
+):
+    """`world` (TP32-HANG): the decode's TP when the engine's differs (the publish slot follows it); None = `tp`."""
+    from . import experts_tp16 as _x16k
+
+    # EXPBUILD2: the q32 FC2 packing knobs are module switches read at trace time; key the code cache on them
+    extra = PREPARE_KNOBS + (("q32pack_key", (_x16k.Q32PACK2, _x16k.Q32BOX1)), ("hredux", _x16k.HREDUX))
+    if getattr(_x16k, "CLAIM_DMIN", 0) or getattr(_x16k, "AHEAD_DMAX", 0):  # EXPERTS-S1 D gates (off: key unchanged)
+        extra = extra + (("dgate", (_x16k.CLAIM_DMIN, _x16k.CLAIM_HI, _x16k.AHEAD_DMAX)),)
+    claimed8 = tp in (16, 32) and batch == 8 and len(knobs) > 7 and bool(knobs[7])
     return _compile_experts(
         tp,
         experts,
@@ -235,12 +262,16 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
         ahead_mode(claimed8),
         extra,
         *knobs,
+        world=world,
+        pair_index=pair_index,
+        lag=lag,
     )
 
 
 @functools.cache
 def _compile_experts(
-    tp, experts, batch, grid, device, publish, split, amode, extra, *knobs
+    tp, experts, batch, grid, device, publish, split, amode, extra,
+    *knobs, world=None, pair_index=False, lag=0,
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. `knobs`:
     (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic[, claimed, the
@@ -253,8 +284,22 @@ def _compile_experts(
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp, capacity, experts, grid, publish, stream, grouped, steal, listed, ahead,
-        walk, claims, claimed, cuts,
+        walk, claims, claimed, cuts, world=world, lag=lag,
     )  # fmt: skip
+    if pair_index:
+        if not (
+            tp == 16 and world in (None, 16) and batch == 16 and experts == 896
+            and not (steal or grouped or listed or stream)
+            and publish is True and claimed == (4 if lag else 2) and (grid, cuts) == (145, 148)
+            and moe.threads == 384 and not (moe.paired or moe.q32 or moe.claim_wide)
+            and moe.claim_cap == 256 and moe.smem_bytes == (230272 if lag else 227584)
+            and moe.at_ids + 2 * moe.claim_cap <= moe.smem_bytes
+        ):
+            raise ValueError("Indexed expert rows require the TP16 verify schedule")
+        moe.at_index = moe.smem_bytes
+        moe.smem_bytes += 2 * experts
+        moe.pair_index = True
+    tp = moe.tp  # TP32-A: tp 32 follows every TP16 switch
     from .experts_tp16 import FEATURE_BATCHES
 
     # the default path (static FC2, end-of-stream ahead prefetch)
@@ -293,6 +338,12 @@ def _compile_experts(
         else:
             moe.off_rtable = (moe.smem_bytes + 127) // 128 * 128
             moe.smem_bytes = moe.off_rtable + 4 * 896
+    from . import experts_tp16 as _x16
+
+    if _x16.HREG and moe.claimed and not moe.grouped:
+        # HREG (EXPERTS-4 C2): the second amax buffer (256 B) + 8 warp call counters, appended
+        moe.off_hreg = (moe.smem_bytes + 127) // 128 * 128
+        moe.smem_bytes = moe.off_hreg + 512
     if (
         moe.claimed
         and tp == 16
@@ -342,25 +393,25 @@ def _compile_experts(
         return cute.compile(moe, *tensors, *scalars, make_fake_stream())
 
 
-def compile_final(tp, capacity, batch, device):
+def compile_final(tp, capacity, batch, device, world=None):
     """SPLITFIN: the B8 finalize kernel (experts_final_tp16.ExpertsFinal); args
     (workspace, weights, mc, parity,
-    rank)."""
+    rank). `world`: as `compile_experts`."""
     knobs = (0, 0, 1, 8)  # wait, sleep, release, warps
-    return _compile_final(tp, capacity, batch, device, *knobs)
+    return _compile_final(tp, capacity, batch, device, *knobs, world=world)
 
 
 @functools.cache
-def _compile_final(tp, capacity, batch, device, wait, sleep, release, warps):
+def _compile_final(tp, capacity, batch, device, wait, sleep, release, warps, world=None):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         prepare_shared_carveout,
     )
 
     from .experts_final_tp16 import ExpertsFinal
 
-    geometry = ExpertsGeometry(tp, capacity)
+    geometry = ExpertsGeometry(tp, capacity, world)
     kernel = ExpertsFinal(
-        tp,
+        geometry.pub_tp,  # its tp only places the publish slot
         capacity,
         batch,
         geometry.ws_stage,
@@ -394,23 +445,23 @@ class EndLauncher:
         return self.code(*args)
 
 
-def compile_end(tp, capacity, batch, device):
-    """ENDK: the end kernel (experts_final_tp16.ExpertsEnd)."""
+def compile_end(tp, capacity, batch, device, world=None):
+    """ENDK: the end kernel (experts_final_tp16.ExpertsEnd). `world`: as `compile_experts`."""
     knobs = (4, 0, 32, 0, 0)  # fwarps, sleep, lateskip, split, grid
-    return EndLauncher(_compile_end(tp, capacity, batch, device, *knobs))
+    return EndLauncher(_compile_end(tp, capacity, batch, device, *knobs, world=world))
 
 
 @functools.cache
-def _compile_end(tp, capacity, batch, device, fwarps, sleep, lateskip, split, grid):
+def _compile_end(tp, capacity, batch, device, fwarps, sleep, lateskip, split, grid, world=None):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         prepare_shared_carveout,
     )
 
     from .experts_final_tp16 import ExpertsEnd
 
-    geometry = ExpertsGeometry(tp, capacity)
+    geometry = ExpertsGeometry(tp, capacity, world)
     kernel = ExpertsEnd(
-        tp,
+        geometry.pub_tp,  # its tp only places the publish slot
         capacity,
         batch,
         geometry.ws_stage,
@@ -459,12 +510,64 @@ def compile_plan(batch, device, early=False):
         return cute.compile(kernel, *args)
 
 
+# K31EXP_STAMP_ON archive: rows for every experts call (call k -> row k % STAMP_CALLS,
+# in launch order; `STAMP_COUNT` counts calls issued or captured since the last reset).
+STAMPS = None
+STAMP_ARCHIVE = None
+STAMP_CALLS = 128
+STAMP_COUNT = 0
+
+
+def stamp_reset():
+    """Restart the archive row counter (call before capturing / running one step)."""
+    global STAMP_COUNT
+    STAMP_COUNT = 0
+
+
 def scratch(tp, device, wide=False):
     """Model-owned expert buffers: the workspace and the grouped plan (MXFP8 x, written
     by the routing kernel or `compile_plan`). `wide`: the wide engines' own
     workspace and plan (B > 64), never shared with the B <= 64 engines."""
     geometry = ExpertsGeometry(tp, WIDE_ROWS if wide else 8)
+    import os
+
+    if os.environ.get("K31EXP_STAMP_ON") == "1" and not wide:
+        # k31-gb300 EXPERTS in-step anatomy (debug): one [160, 128] u64 stamp buffer per
+        # device, written by every experts call (the last call of a step stays); the
+        # stamped kernel traces it at compile time (prepare runs after scratch).
+        from . import experts_tp16 as _x
+
+        global STAMPS, STAMP_ARCHIVE
+        STAMPS = torch.zeros((160, _x.STAMP_SLOTS), dtype=torch.int64, device=device)
+        # every experts call of a step: `run` copies STAMPS into the next archive row
+        # (a stream-ordered D2D copy, captured into the decode graph at a fixed row per
+        # call site; debug only, it adds one ~80 KB copy per call)
+        STAMP_ARCHIVE = torch.zeros(
+            (STAMP_CALLS, 160, _x.STAMP_SLOTS), dtype=torch.int64, device=device
+        )
+        _x.STAMP = STAMPS.data_ptr()
+        dump = os.environ.get("K31EXP_STAMP_DUMP")
+        if dump:  # EXPERTS-6: write the archive (and the call count) at process exit
+            import atexit
+
+            def _dump(path=dump, dev=device):
+                try:
+                    rank = os.environ.get("RANK", os.environ.get("SLURM_PROCID", "0"))
+                    torch.cuda.synchronize(dev)
+                    torch.save(
+                        {"archive": STAMP_ARCHIVE.cpu(), "count": STAMP_COUNT},
+                        f"{path}.rank{rank}.dev{dev.index if hasattr(dev, 'index') else dev}.pt",
+                    )
+                except Exception as ex:  # debug only
+                    print(f"K31EXP_STAMP_DUMP failed: {ex!r}", flush=True)
+
+            atexit.register(_dump)
     size, u8 = (geometry.workspace_bytes, torch.uint8)
+    if tp == 32:
+        # TP32-HANG (k31-gb300): a TP32 decode runs the q32 engine (96-row shard, 256 rows) or, on the served
+        # MXFP4 weights (the shard padded to 512 rows), the TP16 engine, whose layout is 2.36 MB larger: its
+        # counters (claim, lines, ready, fin2, end) sat past a q32-sized workspace, in memory never set to -1.
+        size = max(size, ExpertsGeometry(16, WIDE_ROWS if wide else 8).workspace_bytes)
     workspace = torch.full((size,), 255, device=device, dtype=u8)
     plan = torch.empty(plan_bytes(geometry.plan_rows), device=device, dtype=u8)
     buffers = {"workspace": workspace, "plan": plan}
@@ -482,6 +585,25 @@ class PersistentExperts:
     def __init__(self, w13, s13, w2, s2, *, beta=4.0, linear_beta=25.0):
         experts, rows, _ = w13.shape
         self.tp, self.grid = (8, 136) if rows == 768 else (16, 152)
+        # TP32-A: rows 256 = the 96-row TP32 shard (gate/up 2 x 128 padded, interleaved); w2 [E, 3584, 48 B] (K 96)
+        self.q32 = rows == 256
+        if self.q32:
+            from .experts_tp16 import Q32MASK as _q32mask
+
+            # EXPSTRUCT: the masked FC1 map zero-fills rows 192-255 of each expert (TMA OOB) instead of reading them,
+            # which is bitwise only if those rows are zero in memory (the 128-row pad puts them there).
+            if _q32mask and bool(w13[:, 192:].view(torch.uint8).any()):
+                raise RuntimeError("K31_TP32_Q32_MASK / K31EXP_Q32MASK: q32 w13 rows 192-255 are not zero; the masked map would change results")
+        if self.q32 and w2.untyped_storage().nbytes() - w2.storage_offset() * w2.element_size() < w2.numel() * w2.element_size() + 4096:
+            # EXPERTS-32: the q32 FC2 map's chunk-1 box reads 32 B past each 64-byte row; give the last row slack
+            # (f1_bench's layout). One copy at load.
+            n = w2.numel() * w2.element_size()
+            buf = torch.zeros(n + 4096, dtype=torch.uint8, device=w2.device)
+            buf[:n].copy_(w2.reshape(-1).view(torch.uint8))
+            w2 = buf[:n].view(w2.dtype).view(w2.shape)
+        # TP32-HANG: the decode's TP (`decode.py` sets it); the engine's publish slot follows it when it differs
+        # from the engine's own (the TP16 engine on 512-row TP32 weights). None: the engine's.
+        self.world = None
         self.device, self.experts = w13.device, experts
         self.weights = (w13, s13, w2, s2)
         # TP8: B3-4 on 148 CTAs; B5-8 publish on 128-136 CTAs, leaving SMs for the
@@ -502,7 +624,13 @@ class PersistentExperts:
         from .experts_tp16 import W2FULL
 
         w2_tile = (192, 3, 64) if self.tp == 8 else (128, 2, 64 if W2FULL else 32)
-        specs = [(w13, rows, 1792, 28, 64, 2, True), (w2, 3584, *w2_tile, 2, False)]
+        if self.q32:
+            w2_tile = (w2.shape[2], 2, 32)  # 64-byte rows (48 real); chunk 0 holds K 0..127 (K 96..127 unused: 3 K32 steps)
+        from . import experts_tp16 as _x16b
+
+        # EXPBUILD2: Q32BOX1 / Q32PACK2: the q32 FC2 box is one 128-element chunk (8 KB tx; chunk 1 was never read)
+        w2_box = 1 if self.q32 and (_x16b.Q32BOX1 or _x16b.Q32PACK2) else 2
+        specs = [(w13, rows, 1792, 28, 64, 2, True), (w2, 3584, *w2_tile, w2_box, False)]
         if self.tp == 8:
             specs += [specs[0]] + [(w2, 3584, 192, 3, 64, box, True) for box in (2, 1)]
         dtype = cuda.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B
@@ -525,15 +653,30 @@ class PersistentExperts:
         if self.tp == 8:
             shape = (128, experts * 3584, 3), (192, 64), (128, 256, 1)
             maps.append((w2.data_ptr(), dtype, *shape, swizzle, l2[False]))
+        from .experts_tp16 import Q32MASK
+
+        if self.q32 and Q32MASK:  # 4-D FC1 map: (K, 192 real rows, 28 chunks, expert): pad rows 192-255 are OOB
+            maps[0] = (w13.data_ptr(), dtype, (128, 192, 28, experts), (1792, 64, 256 * 1792), (128, 128, 2, 1),
+                       swizzle, l2[True])
         self.maps = tensor_maps(maps, self.device)
         scales = (tensor(s.view(torch.uint8)) for s in (s13, s2))
         self.views = (to_cute(self.maps[:256], 64), *scales)
+        # EXPBUILD2: q32 keeps both FC2 boxes (2 chunks served, 1 chunk for Q32BOX1/Q32PACK2); `prepare` picks the one the
+        # compiled code expects, so the knobs switch at prepare time (no reload).
+        self._w2box_views = {}
+        if self.q32:
+            self._w2box_views[w2_box] = self.views[0]
+            other = list(maps)
+            other[1] = other[1][:4] + ((128, 128, 3 - w2_box),) + other[1][5:]
+            self._w2box_maps = tensor_maps(other, self.device)
+            self._w2box_views[3 - w2_box] = to_cute(self._w2box_maps[:256], 64)
         self.all_maps = to_cute(self.maps, 64)  # TP8 FC2 pairs: maps 0-5
         self.prepared, self.ahead = {}, {}
 
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False,
         early=False, ahead=False, listed=False, claimed=None, release=None,
+        fc1_cuts=None, pair_index=False, lag=0,
     ):  # fmt: skip
         """`publish`: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (`twoshot`: the `common.twoshot` push box); `planned`: B>8 calls
@@ -543,7 +686,8 @@ class PersistentExperts:
         (`buffers["lists"]`, passed to `run` as `ids`) and wrote the plan; no
         unit-table kernel runs. `claimed`: FC2 tile pairs per claim of the claimed
         work list (default: EXP8, TP16 B8: 2; 0: the static engine); `release`: claimed
-        grouped batches' plan writer releases them at entry (default EXP8_EARLY)."""
+        grouped batches' plan writer releases them at entry (default EXP8_EARLY); `lag`:
+        `ExpertsKernel.dealt`."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch)
         listed = listed and batch > 64
@@ -553,21 +697,53 @@ class PersistentExperts:
             claimed = EXP8[self.tp].get(batch, 0)
             if self.tp == 16 and batch == 8:
                 claimed = int(EXP8[self.tp].get(batch, 2))
+            import os as _osq
+
+            # EXPBUILD2: K31EXP_Q32CLAIM=k: FC2 tiles per claimed item of the q32 B8 walker (served 2; 4 wins at D >= ~70,
+            # loses +0.8 us at D44). Read at prepare (runtime switch); outputs bitwise.
+            if self.q32 and batch == 8 and _osq.environ.get("K31EXP_Q32CLAIM"):
+                claimed = int(_osq.environ["K31EXP_Q32CLAIM"])
+        if self.q32:
+            import os as _osb
+            from . import experts_tp16 as _x16e
+
+            # EXPBUILD2: K31EXP_Q32BOX1 read at prepare too, so the one-chunk FC2 box switches without a reload
+            if _osb.environ.get("K31EXP_Q32BOX1") is not None:
+                _x16e.Q32BOX1 = int(_osb.environ["K31EXP_Q32BOX1"])
+            # EXPERTS-S1 D gates, read at prepare too (runtime switch; bitwise)
+            _x16e.CLAIM_DMIN = int(_osb.environ.get("K31EXP_Q32CLAIM_DMIN", "48"))  # same default as experts_tp16.CLAIM_DMIN (d75e12567c)
+            _x16e.CLAIM_HI = int(_osb.environ.get("K31EXP_Q32CLAIM_HI", "4"))
+            _x16e.AHEAD_DMAX = int(_osb.environ.get("K31_TP32_AHEAD_DMAX", "0"))
+            if _x16e.CLAIM_DMIN or _x16e.AHEAD_DMAX:
+                _mark = getattr(__import__("builtins"), "hb_engaged", None)
+                if _mark is not None:
+                    _mark(f"experts dgate claim>={_x16e.CLAIM_DMIN}:{_x16e.CLAIM_HI} ahead<{_x16e.AHEAD_DMAX}")
         claimed = claimed if (batch > 8 or streamed(batch)) and batch <= 64 else 0
         if claimed:
             # The grouped batches group the routes in the experts kernel itself.
             grouped, cuts = (False, args[1])
             grid = EXP8_GRID[self.tp].get(batch, cuts)
+            if fc1_cuts is not None:
+                cuts = fc1_cuts
             if self.tp == 16 and batch == 8:
                 # Whole tiles retain the static engine's segment boundaries and ordered
                 # FP32 additions, even when the scheduler launches fewer CTAs.
                 cuts = 144
+                import os as _os8
+
+                # EXPERTS-8 stand-in: another static cut grid (FP32 segment grouping changes: Q2 reorder)
+                cuts = int(_os8.environ.get("K31EXP_CUTS", cuts))
             args = (batch, grid, self.device.index, mode, streamed(batch), False)
             args += (False, False, ahead, False, False, claimed, cuts)
         else:
             args += (streamed(batch), grouped, stealing(batch), listed, ahead)
             args += (static(batch), dynamic(batch))
-        code = compile_experts(self.tp, self.experts, *args)
+        if pair_index and not (batch == 16 and claimed in (2, 4) and planned and early):
+            raise ValueError("Indexed rows require preplanned TP16 verification")
+        code = compile_experts(
+            32 if self.q32 else self.tp, self.experts, *args, world=self.world_arg(),
+            pair_index=pair_index, lag=lag,
+        )
         # CTAs wait on other clusters' partials: the whole grid must be resident.
         from .experts_tp16 import ATMEM, FEATURE_BATCHES
 
@@ -592,7 +768,17 @@ class PersistentExperts:
         check_residency(
             code, self.device.index, args[1], threads, "Kimi K3 MoE experts"
         )
+        need = ExpertsGeometry(32 if self.q32 else self.tp, WIDE_ROWS if batch > 64 else 8).workspace_bytes
+        if buffers["workspace"].numel() < need:  # TP32-HANG: never index past the workspace
+            raise ValueError(
+                f"Kimi K3 experts: workspace {buffers['workspace'].numel()} B < the "
+                f"{'q32' if self.q32 else f'TP{self.tp}'} engine's {need} B"
+            )
         ws, maps = tensor(buffers["workspace"]), self.views[0]
+        if self.q32:
+            from . import experts_tp16 as _x16p
+
+            maps = self._w2box_views[1 if (_x16p.Q32BOX1 or _x16p.Q32PACK2) else 2]
         plan: tuple | None = None
         capacity = 1 << (batch - 1).bit_length()
         if fc2_pairs(self.tp, capacity, batch > 8 or streamed(batch)):
@@ -625,7 +811,8 @@ class PersistentExperts:
             and not grouped
         ):
             self.finals[batch] = compile_final(
-                self.tp, capacity, batch, self.device.index
+                32 if self.q32 else self.tp, capacity, batch, self.device.index,
+                self.world_arg(),
             )
         if (
             dict(PREPARE_KNOBS)["endk"]
@@ -637,7 +824,8 @@ class PersistentExperts:
             and publish
         ):
             self.finals[batch] = compile_end(
-                self.tp, capacity, batch, self.device.index
+                32 if self.q32 else self.tp, capacity, batch, self.device.index,
+                self.world_arg(),
             )
         self.ahead[batch] = ahead
         from .experts_tp16 import FEATURE_BATCHES, SHPF
@@ -645,6 +833,12 @@ class PersistentExperts:
         self.shpf_batches = getattr(self, "shpf_batches", set())
         if SHPF and ahead and batch in FEATURE_BATCHES:
             self.shpf_batches.add(batch)
+
+    def world_arg(self):
+        """`world` for the compilers: the decode's TP if it differs from the engine's publish TP, else None
+        (so TP16 and q32 compile exactly as before)."""
+        own = 32 if self.q32 else self.tp
+        return self.world if self.world and self.world != own else None
 
     def group(self, ids):
         """Pregrouped batches prepared `early`: the unit-table kernel (run it on the
@@ -683,4 +877,8 @@ class PersistentExperts:
             final(workspace, output, *box, tail[0], stream(self.device))
         elif final is not None:
             final(workspace, output, *box, stream(self.device))
+        if STAMP_ARCHIVE is not None:  # K31EXP_STAMP_ON: keep this call's stamps
+            global STAMP_COUNT
+            STAMP_ARCHIVE[STAMP_COUNT % STAMP_CALLS].copy_(STAMPS, non_blocking=True)
+            STAMP_COUNT += 1
         return out

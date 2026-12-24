@@ -73,6 +73,17 @@ from .utils import (
 # ----------------------------------------------------------------- #
 
 
+@pytest.fixture
+def k31_recover_off(monkeypatch: pytest.MonkeyPatch):
+    """The pre-recovery failure semantics (VLLM_K31_PUSH_RECOVER=0): a failed
+    push is left to the lease, a PUSH_REG that reached nobody fails at once.
+    The recovery path is covered in test_k31_nixl_push_recover.py."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+    monkeypatch.setattr(push_worker, "_K31_PUSH_RECOVER", False)
+
+
+
 def _make_request(
     *,
     request_id: str,
@@ -526,6 +537,15 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._reg_fences = {}
         w._fenced_regs = []
         w._push_fences = {}
+        w._push_transfer_ids = {}
+        w._push_kv_checksums = {}
+        w._received_kv_checksums = {}
+        # K31 VLLM_K31_PUSH_F1 writer state (off unless the env is set).
+        w._k31_f1_reqs = set()
+        w._k31_f1_done_h = set()
+        w._k31_f1_pending = False
+        w._k31_src_held = []
+        w._k31_src_held_t0 = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -537,6 +557,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
 
         # Base worker fields touched by start_load_kv / _get_new_notifs.
         w._recving_metadata = {}
+        w._remote_sub_block_pages = {}
         w._pending_recv_notifs = {}
         w._failed_recv_reqs = queue.Queue()
         w._recv_failures = set()
@@ -550,6 +571,11 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.draft_tp_mappings = {}
         w._head_sharded_draft_kv_heads = None
         w._head_sharded_draft_regions = set()
+        w._draft_head_dst_handles = {}
+        w._draft_head_dst_region_offsets = {}
+        w._draft_head_stage = {}
+        w._stage_sub_blocks = {}
+        w._replicated_pcp_done_sending = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
         w.pcp_rank = 0
@@ -561,6 +587,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._remote_agents = {}
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
+        w._failed_reqs_by_engine = defaultdict(set)
         w._invalid_remote_engines = set()
         w._handshake_lock = threading.RLock()
         w._physical_blocks_per_logical_kv_block = 1
@@ -576,11 +603,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._engine_by_address = {}
         w._inflight_pushes = {}
         w._next_held_lease_check = 0.0
-        w._push_transfer_ids = {}
-        w._push_kv_checksums = {}
-        w._received_kv_checksums = {}
-        w._failed_reqs_by_engine = defaultdict(set)
-        w._replicated_pcp_done_sending = set()
+        # K31 push recovery state (VLLM_K31_PUSH_RECOVER).
+        w._k31_init_recover_state()
 
         # Track _do_start_push_kv invocations.
         calls: list[tuple[str, tuple[list[int], ...], dict[str, object]]] = []
@@ -664,6 +688,7 @@ class TestPushWriterRegSend:
                 list(group) for group in rd["local_block_ids"]
             ]
 
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_queues_failed_request_when_engine_not_handshaked(
         self, monkeypatch: pytest.MonkeyPatch
     ):
@@ -1289,6 +1314,7 @@ class TestPushWriterNotifs:
         w._reqs_to_process.add(request_id)
         return request_id
 
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_failed_push_send_is_not_reported_done_sending(self):
         """A failed P-side WRITE must not surface as finished sending.
 
@@ -1339,6 +1365,7 @@ class TestPushWriterNotifs:
         w.xfer_stats.record_kv_expired_req.assert_not_called()
 
     @pytest.mark.parametrize("sibling_state", ["ERR", "DONE"])
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_push_failure_survives_until_lease_expiry(self, sibling_state):
         """A later sibling completion must not turn a failed send into success."""
         w = self._pollable_worker()
@@ -1359,6 +1386,7 @@ class TestPushWriterNotifs:
         assert w._evict_finished_inbox.get_nowait() == request_id
 
     @pytest.mark.parametrize("release_fails", [False, True])
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_push_submission_failure_is_remembered_after_sibling_success(
         self, release_fails, monkeypatch: pytest.MonkeyPatch
     ):
@@ -1403,6 +1431,7 @@ class TestPushWriterNotifs:
         assert w._evict_finished_inbox.empty()
 
     @pytest.mark.parametrize("first_state", ["ERR", "DONE"])
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_push_completion_after_expiry_is_not_reported_twice(self, first_state):
         """An expired lease waits for in-flight WRITEs, then completes once.
 
@@ -1702,6 +1731,7 @@ class TestPushWriterNegative:
         # Wake set so the writer drains NIXL notifs even when idle.
         assert w._push_writer_wake.is_set()
 
+    @pytest.mark.usefixtures("k31_recover_off")
     def test_failed_push_transfer_does_not_evict_writer_state(
         self, monkeypatch: pytest.MonkeyPatch
     ):

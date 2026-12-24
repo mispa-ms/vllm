@@ -17,8 +17,12 @@ lazy module load while
 The deployment glue (QueryStage.run_front / IndexerStage.merge_rows hooks) is
 `glue.py`."""
 
+import os  # noqa: E402
+
 import cutlass  # noqa: E402
 import torch  # noqa: E402
+
+import vllm.envs as envs  # noqa: E402
 
 from . import front as F  # noqa: E402
 from . import handoff as HO  # noqa: E402
@@ -57,9 +61,26 @@ def _shared(dev, name, shape, dtype):
 
 
 _FRONTS = {}
+# FASTLOAD-3: the local selects compiled once per argument key and device (every DSA layer's is the same; layer data are
+# launch-time args). Before, they re-ran cute.compile for each of the 24 layers (~1.35 s/layer at served start-up).
+_LOCALS = {}
 
 
-LOGITS_LAYERS = 64  # the most DSA layers per device sharing one logits scratch
+def _memo(key, build):
+    k = _LOCALS.get(key)
+    if k is None:
+        k = _LOCALS[key] = build()
+    return k
+
+
+# The most DSA layer handles per device sharing one logits scratch: 64 by default (unchanged). K31_TP32_TOPK16 prepares
+# 3 handles per DSA layer (front + wide 16 + wide 32 rows) at one n -> 24 x 3 = 72 > 64 (boot assert, 12-14 tk16x-s),
+# so 128 only when any K31_AB arm (or the process env) sets the switch: the default path's scratch and asserts are unchanged.
+from vllm.v1.worker.gpu import k31_ab as _k31_ab
+
+LOGITS_LAYERS = 64
+if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY or "1" in _k31_ab.values("K31_TP32_TOPK16", "0"):
+    LOGITS_LAYERS = 128
 
 
 def _logits_view(dev, n):
@@ -81,6 +102,20 @@ def _logits_view(dev, n):
 
 
 _LOGITS_NEXT = {}
+
+
+def scorer_grid(sms, rows):
+    """K31_DSA_SCORE_CTAS (k31-gb300 DSA-IDXL-6 landing, default 128; "0"/"off" = all SMs): cap the
+    persistent scorer's grid. At grid = SMS the PDL-early scorer has CTAs that cannot go resident beside
+    the CTAs already on the SMs (MlaQuery, PDL-early select/merge/core) and run their whole lifetime late;
+    128 CTAs read -0.013 ms/step cap2, -0.016 cap3, ~0 at 78K (r1ab, TP32+DCP32). Scheduling only: every
+    tile is scored as before (bitwise)."""
+    raw = os.environ.get("K31_DSA_SCORE_CTAS", "128")
+    ctas = 0 if raw in ("", "off") else int(raw)
+    ctas = min(sms, ctas) if ctas > 0 else sms
+    if ctas != sms:
+        print(f"K31_DSA_SCORE_CTAS engaged: IndexerScore grid {ctas} of {sms} SMs (rows {rows})", flush=True)
+    return ctas
 
 
 def _views(cache):
@@ -126,6 +161,9 @@ def _prepare(layer, ctx):
         wq = F.relayout_wq(wq)
     _, key = QS.gate_columns(ctx.heads)
     assert key == ctx.key_col
+    # K31_TP32_TOPK16: a handle without the IndexFront (rows > 8: front.py serves B == 8
+    # only); the default front writes the same query rows (QueryStage scratch) and index keys.
+    with_front = getattr(ctx, "front", True)
     mx = mqa_logits_use_mx_scales()
     specs = layout(wq), layout(ctx.index_cache_spec)
     from cutlass.cute.runtime import make_fake_stream
@@ -143,7 +181,7 @@ def _prepare(layer, ctx):
     w_out = fake((IX.Q_REPL * B, I.HEADS), None, torch.bfloat16, 4)
     eps = cutlass.Float32(1e-6)
     fkey = (B, key, mx, specs, ctx.pitch, dev.index, IX.Q_REPL)
-    if fkey not in _FRONTS:
+    if with_front and fkey not in _FRONTS:
         front = F.IndexFront(B, key, key + I.DIM, mx=mx)
         from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
             dynamic_fake,
@@ -172,7 +210,7 @@ def _prepare(layer, ctx):
         with torch.accelerator.device_index(dev.index):
             k = cutlass.cute.compile(front, *args, make_fake_stream())
             _FRONTS[fkey] = prepare_shared_carveout(k, dev.index, 100)
-    h.front = _FRONTS[fkey]
+    h.front = _FRONTS[fkey] if with_front else None
     h.wq_t = wq  # (keeps the relayout alive)
     h.wq = to_cute(wq)
     h.qnorm = to_cute(layer["q_a_norm"])
@@ -217,11 +255,12 @@ def _prepare(layer, ctx):
     h.out = _shared(dev, "out", (ctx.max_rows, width), torch.int32)
     h.valid = _shared(dev, "valid", (ctx.max_rows,), torch.int32)
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    score_ctas = scorer_grid(sms, B)
     cargs = (
         B,
         Q,
         ctx.local_topk,
-        sms,
+        score_ctas,
         (tuple(keys.shape), tuple(keys.stride())),
         (tuple(scales.shape), tuple(scales.stride())),
         tuple(h.logits.shape),
@@ -248,7 +287,8 @@ def _prepare(layer, ctx):
         h.score_plain, _ = I.compile_indexer(
             *cargs, page=ctx.page, fp4=True, trigger="end"
         )
-        h.local_short = cutlass.cute.compile(
+        lkey = ("short", B, ctx.local_topk, h.pitch, ctx.world, SELECT_SHORT_KEYS, tuple(h.logits.shape), width, dev.index)
+        h.local_short = _memo(lkey, lambda: cutlass.cute.compile(
             S2.LocalSelect(
                 B, ctx.local_topk, h.pitch, ctx.world, max_keys=SELECT_SHORT_KEYS
             ),
@@ -262,10 +302,11 @@ def _prepare(layer, ctx):
             cutlass.Int32(1),
             fake((HO.FLAGS,), (1,), torch.int32, 4),
             make_fake_stream(),
-        )
+        ))
         # (the scorer's group maxima)
         h.gmax = h.logits[B * h.pitch : B * h.pitch + B * h.pitch // 32]
-        h.select4 = cutlass.cute.compile(
+        skey = ("s7", B, ctx.local_topk, h.pitch, ctx.world, tuple(h.logits.shape), tuple(h.gmax.shape), dev.index, S7.knob_key())
+        h.select4 = _memo(skey, lambda: cutlass.cute.compile(
             S7.LocalSelect7(B, ctx.local_topk, h.pitch, ctx.world),
             fake(tuple(h.logits.shape), (1,), cutlass.Int16),
             fake(tuple(h.gmax.shape), (1,), cutlass.Int16),
@@ -275,7 +316,7 @@ def _prepare(layer, ctx):
             cutlass.Int32(0),
             cutlass.Int32(1),
             make_fake_stream(),
-        )
+        ))
         # Resolve every module during prepare: a later shape must not lazily load one
         # while the partner runs.
         h.executors = [
@@ -284,7 +325,12 @@ def _prepare(layer, ctx):
             if k is not None
         ]
         h.merge = X.ExchangeMerge(
-            ctx.exchange, ctx.rescue, B, ctx.topk, ctx.page, False
+            ctx.exchange,
+            ctx.rescue,
+            B,
+            ctx.topk,
+            ctx.page,
+            ordered_rescue=B > 8 and ctx.world == 16,
         )
     assert h.merge.select == "digits", h.merge.select
     return h
@@ -366,6 +412,17 @@ def index_phase_local(h, call):
     )
     xargs = _exchange_args(ctx.exchange)
     if width > SELECT4_FROM:
+        from . import select7 as _S7
+
+        if _S7.S7_FORM == 2:  # DSA-IDXL-3 engagement proof for the hot-server arm (marker S7FORM2 at every launch)
+            try:
+                import builtins
+
+                fn = getattr(builtins, "hb_engaged", None)
+                if fn is not None:
+                    fn("S7FORM2")
+            except Exception:  # noqa: BLE001
+                pass
         h.select4(to_cute(h.logits), to_cute(h.gmax), to_cute(ends, 4), *xargs, s)
     else:
         h.local_short(

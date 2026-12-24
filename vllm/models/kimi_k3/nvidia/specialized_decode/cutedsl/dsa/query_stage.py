@@ -24,12 +24,13 @@ from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from ..common.host import fake, prepare_shared_carveout, stream, to_cute
 from ..common.policy import tp16_low_latency
 from ..gemm.projection import PreparedProjection, weight_map
-from ..mla.query import MlaQuery
+from ..mla.query import MlaQuery, bf16_dsa_exchange
 from ..mla.query_wide import MlaAbsorb, MlaQuant, absorb_bmm, fi_heads, split_query
 from .front import IndexFront
 from .front_mma import IndexFrontMma
 from .index import DIM, HEADS, DsaIndex
 from .overlap import QueryNorm, QueryWait
+from .wire_wait import MAX_CAP as WIRE_MAX_CAP
 
 QUERY_HEADS = 64  # FlashMLA sparse FP8 decode reads 64 or 128 query heads
 # VLLM_KIMI_K3_HYBRID_WIDE_DECODE: the split query's Q_B and the indexer's wq_b read
@@ -42,12 +43,37 @@ QB_MERGED = envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE
 
 def merged_query(heads, batch, dcp, fp8):
     """Whether `batch` rows run QB_MERGED's packed [Q_B; wq_b] GEMM."""
-    return QB_MERGED and runs_split(heads, batch, dcp, fp8)
+    return QB_MERGED and dcp > 1 and runs_split(heads, batch, dcp, fp8)
 
 
 def merged_pitch(heads):
     """The row pitch of QB_MERGED's rows: H * 192 Q_B columns, then wq_b's."""
     return heads * 192 + HEADS * DIM
+
+
+# k31-gb300 hybrid DSA: MlaQuery of the 8-row verify step also inserts every row into
+# the replicated latent pool (sparse_dcp_tp16.HybPool): K31DSA_HYB_POOL_TOK rows of
+# 576 B per DSA layer. TP16 DCP16 (6 heads) under K31DSA_HYB=2 (DSA-6); TP32 DCP32 (3
+# heads) under K31DSA_HYB32=1 (DSACHAIN). Read when the decode is built (compile_core
+# keys on `rep`), so a resident server flips it per arm with a rebuild. Both off: the
+# stock query (no pool argument).
+import os as _os  # noqa: E402
+
+HYB_REP_SHAPES: set = set()  # (batch, heads, dcp) compiled with the pool insert
+
+
+def hyb_pool_rows():
+    return int(_os.environ.get("K31DSA_HYB_POOL_TOK", str(3 * 1024 * 1024)))
+
+
+def hyb_rep_shape(batch, heads, dcp, fp8, nvfp4):
+    if not fp8 or nvfp4 or batch != 8:
+        return False
+    if (heads, dcp) == (6, 16):
+        return _os.environ.get("K31DSA_HYB", "0") == "2"
+    if (heads, dcp) == (3, 32):
+        return _os.environ.get("K31DSA_HYB32", "0") == "1"
+    return False
 
 
 def gate_columns(heads):
@@ -127,6 +153,10 @@ def compile_query(
     cap=64,
     release=True,
     pdl=True,
+    rep=False,
+    early_rope_q=0,
+    strip_uk=False,
+    verify_pair=False,
 ):
     """MlaQuery (dsa) of one batch of rows. `fakes`: the fake weight and cache
     tensors (q_a norm, kv_a norm, Q_B, W_UK, the MLA cache). Under DCP the query
@@ -139,6 +169,9 @@ def compile_query(
     launches with PDL (else it starts once the kernel it follows completes)."""
     qnorm, kvnorm, qb, uk, kv = fakes
     scalar = fake((1,), (1,), torch.float32, 4)
+    wire = bf16_dsa_exchange(heads, dcp, fp8, nvfp4_kv=nvfp4)
+    if wire:
+        assert q_heads == 128 and 1 <= batch <= cap and 64 <= cap <= WIRE_MAX_CAP
     if runs_split(heads, batch, dcp, fp8):
         # Under DCP QueryWait polls the q mailbox (MlaAbsorb only publishes).
         assert not dcp or overlap != "serial", "the split query does not poll"
@@ -151,19 +184,40 @@ def compile_query(
         box = (dcp, q_heads, cap) if dcp else None
         q_pitch = merged_pitch(heads) if merged_query(heads, batch, dcp, fp8) else 0
         absorb = compile_absorb(
-            batch, heads, pitch, fakes, fp8, nvfp4, release, box, q_pitch
+            batch,
+            heads,
+            pitch,
+            fakes,
+            fp8,
+            nvfp4,
+            release,
+            box,
+            q_pitch=q_pitch,
+            early_rope_q=early_rope_q,
+            strip_uk=strip_uk,
         )
         return WideQuery(norm, absorb, absorb_bmm(heads, batch))
     if fp8:
-        query = fake((batch, heads, 576), (heads * 576, 576, 1), torch.uint8)
+        dtype = torch.bfloat16 if wire else torch.uint8
+        query = fake((batch, heads, 576), (heads * 576, 576, 1), dtype)
     else:
         query = fake((batch, QUERY_HEADS, 576), (QUERY_HEADS * 576, 576, 1))
     qc = fake((batch, 1536), (1536, 1))
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
-    mla_query = MlaQuery(
+    query_class = MlaQuery
+    if verify_pair:
+        from ..mla.query import VerifyPairQuery
+
+        assert (batch, heads, pitch, dcp, q_heads) == (12, 12, 3808, 8, 128)
+        assert 64 <= cap <= WIRE_MAX_CAP
+        assert fp8 and release and overlap == "front"
+        assert not (nvfp4 or pdl or rep or early_rope_q or strip_uk)
+        query_class = VerifyPairQuery
+    mla_query = query_class(
         heads,
         batch,
+        rep=rep,
         q_b_cp_async=heads == 12 and batch == 1,
         dsa=True,
         fp8=fp8,
@@ -180,8 +234,15 @@ def compile_query(
     q_args = (projected, qnorm, kvnorm, qb, uk, kv, slots, scalar, scalar, eps)
     publish: tuple = ()
     if dcp:  # this parity's q mailbox (bytes), its multicast address, rank
-        mailbox = fake((cap, q_heads, 576 if fp8 else 1152), None, torch.uint8)
+        row_bytes = 576 if fp8 and not wire else 1152
+        mailbox = fake((cap, q_heads, row_bytes), None, torch.uint8)
         publish = (mailbox, cutlass.Int64(0), cutlass.Int32(0))
+    if rep:
+        publish += (
+            fake((hyb_pool_rows(), 576), (576, 1), torch.uint8),
+            fake((batch,), (1,), torch.int64, 8),
+        )
+        HYB_REP_SHAPES.add((batch, heads, dcp))
     s = make_fake_stream()
     kernel = cute.compile(mla_query, *q_args, query, qc, *publish, s)
     if batch > 1:
@@ -190,22 +251,38 @@ def compile_query(
 
 
 def compile_absorb(
-    batch, heads, pitch, fakes, fp8, nvfp4, release, box=None, q_pitch=0
+    batch,
+    heads,
+    pitch,
+    fakes,
+    fp8,
+    nvfp4,
+    release,
+    box=None,
+    *,
+    q_pitch=0,
+    early_rope_q=0,
+    strip_uk=False,
 ):
     """MlaAbsorb of one batch of rows (query_wide); `box`: (DCP size, the q
     mailbox's padded heads, its rows) to publish into under DCP; `q_pitch`: the
     Q_B rows' pitch (QB_MERGED's packed rows)."""
     qnorm, kvnorm, _, uk, kv = fakes
     scalar = fake((1,), (1,), torch.float32, 4)
+    dcp, q_heads, cap = box or (0, 0, 0)
+    wire = bf16_dsa_exchange(heads, dcp, fp8, nvfp4_kv=nvfp4)
+    if wire:
+        assert q_heads == 128 and 1 <= batch <= cap and 64 <= cap <= WIRE_MAX_CAP
+        assert not absorb_bmm(heads, batch)
     if fp8:  # the first ``heads`` of the head-padded FlashInfer query rows
         padded = fi_heads(heads) * 576
-        query = fake((batch, heads, 576), (padded, 576, 1), torch.uint8)
+        dtype = torch.bfloat16 if wire else torch.uint8
+        query = fake((batch, heads, 576), (padded, 576, 1), dtype)
     else:
         query = fake((batch, QUERY_HEADS, 576), (QUERY_HEADS * 576, 576, 1))
     projected = fake((batch, pitch), (pitch, 1))
     q_rows = fake((batch, heads * 192), (q_pitch or heads * 192, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
-    dcp, q_heads, cap = box or (0, 0, 0)
     kind = MlaAbsorb
     if fp8 and absorb_bmm(heads, batch):  # the W_UK bmm's latent in W_UK's place
         kind, uk = MlaQuant, fake((heads, batch, 512), (batch * 512, 512, 1))
@@ -220,10 +297,20 @@ def compile_absorb(
         q_heads=q_heads,
     )
     eps = cutlass.Float32(1e-6)
+    if early_rope_q:
+        assert (heads, dcp, q_heads) == (12, 8, 128) and batch <= cap
+        assert fp8 and not wire and not nvfp4 and release and kind is MlaAbsorb
+        assert early_rope_q in (6, 8) and batch % early_rope_q == 0
+        assert absorb.tokens == 32
+        assert absorb.splits == absorb.tiles == (batch + 31) // 32
+        absorb.early_rope = True
+        absorb.rope_q6 = early_rope_q == 6
+        absorb.strip_uk = strip_uk and early_rope_q == 8
     args = (projected, qnorm, kvnorm, q_rows, uk, kv, slots, scalar, scalar, eps)
     publish: tuple = ()
     if dcp:  # this parity's q mailbox (bytes), its multicast address, rank
-        mailbox = fake((cap, q_heads, 576 if fp8 else 1152), None, torch.uint8)
+        row_bytes = 576 if fp8 and not wire else 1152
+        mailbox = fake((cap, q_heads, row_bytes), None, torch.uint8)
         publish = (mailbox, cutlass.Int64(0), cutlass.Int32(0))
     return cute.compile(absorb, *args, query, *publish, make_fake_stream())
 
@@ -293,6 +380,8 @@ def compile_front(
     device,
     normalized=False,
     w_dtype=torch.bfloat16,
+    *,
+    dcp_verify=False,
 ):
     """The fused index front of one batch of rows (`wq`, `index_kv`: the
     layouts of the wq_b weight and the indexer cache): from the packed rows (q_a
@@ -302,14 +391,37 @@ def compile_front(
     logits)."""
     kind, mx = front_kernel(batch), mqa_logits_use_mx_scales()
     args = batch, heads, pitch, wq, index_kv, device, normalized
-    return _compile_front(*args, kind, mx, w_dtype)
+    verify_index = (
+        dcp_verify and heads == 12 and pitch == 3808 and index_kv[0][-1] == 132
+    )
+    warp_norm = (
+        verify_index
+        and batch in (12, 18)
+        and kind == "cluster"
+        and not normalized
+        and mx
+        and w_dtype == torch.bfloat16
+    )
+    early_key = (verify_index and batch == 12) or warp_norm
+    return _compile_front(*args, kind, mx, w_dtype, early_key, warp_norm)
 
 
 @cache
 def _compile_front(
-    batch, heads, pitch, wq, index_kv, device, normalized, kind, mx, w_dtype
+    batch,
+    heads,
+    pitch,
+    wq,
+    index_kv,
+    device,
+    normalized,
+    kind,
+    mx,
+    w_dtype,
+    early_key,
+    warp_norm,
 ):
-    _, key = gate_columns(heads)
+    key = pitch - DIM - HEADS
     wq, index_kv = fake(*wq), fake(*index_kv)
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
@@ -319,7 +431,9 @@ def _compile_front(
     eps = cutlass.Float32(1e-6)
     tail = (norm, norm, index_kv, slots, q_out, w_out, eps, eps)
     if kind == "cluster" and not normalized:
-        front: IndexFront | IndexFrontMma = IndexFront(batch, key, key + DIM, mx=mx)
+        front: IndexFront | IndexFrontMma = IndexFront(
+            batch, key, key + DIM, mx=mx, early_key=early_key, warp_norm=warp_norm
+        )
         args: tuple = (projected, fake((1536,), (1,)), wq, *tail)
     else:
         front = IndexFrontMma(
@@ -336,12 +450,22 @@ def _compile_front(
     return prepare_shared_carveout(kernel, device, 100)
 
 
-def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16, iq_pitch=0):
+def compile_index(
+    batch,
+    heads,
+    pitch,
+    index_kv,
+    w_dtype=torch.bfloat16,
+    *,
+    iq_pitch=0,
+    parallel=False,
+):
     """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake);
     `w_dtype`: the head weights' (FP32 for FP32 indexer logits); `iq_pitch`: the
     wq_b rows' pitch (QB_MERGED's packed rows)."""
-    _, key = gate_columns(heads)
-    index = DsaIndex(key, key + DIM, mx=mqa_logits_use_mx_scales())
+    key = pitch - DIM - HEADS
+    mx = mqa_logits_use_mx_scales()
+    index = DsaIndex(key, key + DIM, mx=mx, parallel=parallel and mx)
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
     iq = fake((batch, HEADS * DIM), (iq_pitch or HEADS * DIM, 1))
@@ -409,7 +533,9 @@ class QueryStage:
             self.scales = q_scale_inv, self.unit if nvfp4 else k_scale
             # FlashInfer's query heads (fi_heads): the pad heads stay zero.
             shape = (max(pitches), fi_heads(self.heads), 576)
-            self.query = torch.zeros(shape, dtype=torch.uint8, device=device)
+            native = bf16_dsa_exchange(self.heads, dcp, fp8, nvfp4_kv=nvfp4)
+            dtype = torch.bfloat16 if native else torch.uint8
+            self.query = torch.zeros(shape, dtype=dtype, device=device)
         policies = index_policies(sorted(pitches))
         wq = self.indexer.wq_index.weight
         self.index_projection = PreparedProjection(wq, policies).prepare()
@@ -474,6 +600,13 @@ class QueryStage:
             return
         q_args = (x, qnorm, kvnorm, qb, uk, kv, q_slots, *scales)
         query, qc = to_cute(self.query[:batch]), to_cute(self.qc[:batch])
+        hyb = getattr(self, "hyb_rep", None)
+        if (
+            hyb is not None
+            and publish
+            and (batch, self.heads, hyb[2]) in HYB_REP_SHAPES
+        ):
+            publish = (*publish, hyb[0], to_cute(hyb[1][:batch], 8))
         kernel(*q_args, query, qc, *publish, s)
 
     def run_norm(self, kernel, projected):
@@ -492,6 +625,10 @@ class QueryStage:
             and _tp16_glue.try_front(self, projected, index_slots)
         ):
             return
+        if _TP16_INDEXER and normalized:
+            _tp16_glue.mark_wide(
+                self, projected.shape[0]
+            )  # K31_TP32_TOPK16 (tk16c)
         batch, s = projected.shape[0], stream(self.device)
         rows = to_cute(self.q_fp8[:batch]), to_cute(self.head_w[:batch], 4)
         key = to_cute(self.indexer.k_cache.kv_cache), to_cute(index_slots[:batch], 8)
@@ -507,6 +644,10 @@ class QueryStage:
         """wq_b, then the FP8 indexer query and head weights and the key into the
         indexer cache."""
         batch = projected.shape[0]
+        if _TP16_INDEXER:
+            _tp16_glue.mark_wide(
+                self, batch
+            )  # K31_TP32_TOPK16 (tk16c): 32-row split-query fork
         if batch in self.merged:  # QB_MERGED: the packed GEMM's wq_b columns
             iq = self.merged_rows[:batch, self.n_q :]
         else:
@@ -516,3 +657,15 @@ class QueryStage:
         s = stream(self.device)
         x = to_cute(projected)
         kernel(x, to_cute(iq), *self.key_norm, *key, *rows, self.key_eps, s)
+
+
+@cache
+def compile_tile_wait(batch, cap, *, full_row=False):
+    from .overlap import TileQueryWait
+
+    assert batch <= cap
+    mailbox = fake((cap, 128, 576), None, torch.uint8)
+    if full_row:
+        assert (batch, cap) in ((80, 96), (88, 96), (80, 128), (88, 128), (120, 128))
+        return cute.compile(TileQueryWait(batch, 128, 27), mailbox, make_fake_stream())
+    return cute.compile(TileQueryWait(batch, 288, 6), mailbox, make_fake_stream())

@@ -3,8 +3,7 @@
 """K31_SCO: the DCP scorer's tile residency schedule (IndexerScore.kernel_sco) on
 MXFP4 keys writes the stock scorer's logits scratch byte for byte, at DCP16 x 8
 rows and DCP8 x 5 / 6 rows, from no tile to more tiles than CTAs (the stock
-ranges again), with partial last tiles and two requests, with and without the
-scorer's key prefetch (K31_S22SP)."""
+ranges again), with partial last tiles and two requests."""
 
 from types import SimpleNamespace
 
@@ -116,10 +115,9 @@ def indexer_module():
     indexer.compile_indexer.cache_clear()  # no kernel of a patched switch stays
 
 
-def scorer(module, monkeypatch, kv, world, rows, q, sco, prefetch):
-    """A DCP FusedIndexer whose scorer is compiled with the given switches."""
+def scorer(module, monkeypatch, kv, world, rows, q, sco):
+    """A DCP FusedIndexer whose scorer is compiled with the given K31_SCO."""
     monkeypatch.setattr(module, "SCO", sco)
-    monkeypatch.setattr(module, "S22_SCORE_PREFETCH", prefetch)
     module.compile_indexer.cache_clear()
     stub = SimpleNamespace(
         k_cache=SimpleNamespace(kv_cache=kv),
@@ -144,9 +142,8 @@ def scratch_after_score(fused, x, q):
     return fused.logits[: x.rows * fused.pitch].clone()
 
 
-@pytest.mark.parametrize("prefetch", [True, False])
 @pytest.mark.parametrize("case", list(CASES))
-def test_score_residency_matches_stock(case, prefetch, indexer_module, monkeypatch):
+def test_score_residency_matches_stock(case, indexer_module, monkeypatch):
     world, q, contexts, rank = CASES[case]
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     if isinstance(contexts, tuple):
@@ -159,12 +156,12 @@ def test_score_residency_matches_stock(case, prefetch, indexer_module, monkeypat
     if case.endswith("plus_one"):
         assert tiles == sms + 1, (case, tiles)
 
-    stock = scorer(indexer_module, monkeypatch, x.kv, world, x.rows, q, False, prefetch)
+    stock = scorer(indexer_module, monkeypatch, x.kv, world, x.rows, q, False)
     want = scratch_after_score(stock, x, q)
     # Every key before its row's end is written, nothing else.
     assert int((want != SENTINEL).sum()) == int(x.ends.sum()), case
 
-    sco = scorer(indexer_module, monkeypatch, x.kv, world, x.rows, q, True, prefetch)
+    sco = scorer(indexer_module, monkeypatch, x.kv, world, x.rows, q, True)
     for _ in range(2):
         got = scratch_after_score(sco, x, q)
         assert torch.equal(got, want), (case, int((got != want).sum()))

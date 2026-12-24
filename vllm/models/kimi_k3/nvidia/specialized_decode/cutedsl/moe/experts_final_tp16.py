@@ -21,6 +21,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.policy import STEP_CAP
+import vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.watchdog as wd
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives import (
     asm,
     bf16,
@@ -130,6 +131,7 @@ class ExpertsFinal:
             words = cute.make_rmem_tensor(16, Uint32)
             words.fill(Uint32(0))
             done = Uint32(0)
+            wd_t14 = wd.start()
             while done != Uint32(65535):
                 for slot in cutlass.range_constexpr(16):
                     words[slot] = _poll_word(
@@ -142,6 +144,8 @@ class ExpertsFinal:
                 if cutlass.const_expr(self.sleep > 0):
                     if done != Uint32(65535):
                         _sleep(self.sleep)
+                wd.check(wd_t14, "moe.experts_final.finalize_a", want=done, seen=words[0], address=wd.addr(source))
+            wd.passed("moe.experts_final.finalize_a")
             low, high = Float32(0), Float32(0)
             for slot in cutlass.range_constexpr(16):
                 low = fma(bf16(words[slot]), gains[slot], low)
@@ -278,6 +282,7 @@ class ExpertsEnd:
         words = cute.make_rmem_tensor(16, Uint32)
         words.fill(Uint32(0))
         done = Uint32(0)
+        wd_t15 = wd.start()
         while done != Uint32(65535):
             for slot in cutlass.range_constexpr(16):
                 words[slot] = _poll_word(
@@ -290,6 +295,8 @@ class ExpertsEnd:
             if cutlass.const_expr(self.sleep > 0):
                 if done != Uint32(65535):
                     _sleep(self.sleep)
+            wd.check(wd_t15, "moe.experts_final.finalize_b", want=done, seen=words[0], address=wd.addr(source))
+        wd.passed("moe.experts_final.finalize_b")
         low, high = Float32(0), Float32(0)
         for slot in cutlass.range_constexpr(16):
             low = fma(bf16(words[slot]), gains[slot], low)
@@ -315,9 +322,12 @@ class ExpertsEnd:
         # [go flag, done count, share count, line count], -1 between calls
         flag = workspace.iterator + self.ws_end
         seen = Uint32(load_words(flag, count=1, volatile=True, word_type="u32")[0])
+        wd_t16 = wd.start()
         while seen != Uint32(1):  # the experts' list is exhausted
             _sleep(500)
             seen = Uint32(load_words(flag, count=1, volatile=True, word_type="u32")[0])
+            wd.check(wd_t16, "moe.experts_final.end_flag", seen=seen, address=wd.addr(flag))
+        wd.passed("moe.experts_final.end_flag")
         lines = Int32(self.lines)
         if cutlass.const_expr(self.split):
             # SPLIT: CTAs on stay SMs (outside the MoE tail's cluster slots) issue the

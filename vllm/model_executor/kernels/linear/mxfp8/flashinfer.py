@@ -257,6 +257,16 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
             output = k7.mx_linear(
                 input_mxfp8, weight, input_scale, weight_scale, out_dtype
             )
+        if (
+            output is None
+            and _K31_PF_K3
+            and _k31_k3.enabled(input_mxfp8.shape[0], N, K, out_dtype)
+        ):
+            # opt-in K31_PF_K3=1 (PF-CUTE): prefill rows on the
+            # mixed-cluster / M-group-raster CuTe GEMM (bitwise)
+            output = _k31_k3.mm(
+                input_mxfp8, weight, input_scale, weight_scale, out_dtype
+            )
         if output is None:
             output = _k31_tactic_mm(
                 input_mxfp8,
@@ -304,6 +314,12 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 # by k31_mxfp8q (the CuTe-DSL quantizer's arithmetic, laid out over the real rows);
 # checked bitwise against mxfp8_e4m3_quantize on the first eager call per width, which
 # falls back to the stock quantizer on any difference.
+# [Kimi K3] Opt-in (K31_PF_K3=1, rows >= K31_PF_K3_MIN, default 6656):
+# PF-CUTE's CuTe GEMM for the TP1 prefill shapes KDA in_proj and shared gate_up
+# (k31_k3.py: mixed (4,2)/(2,1) clusters + M-group raster; bitwise to cute-dsl/cuDNN).
+_K31_PF_K3 = __import__("os").environ.get("K31_PF_K3") == "1"
+if _K31_PF_K3:
+    from . import k31_k3 as _k31_k3
 _K31_HYB_DEFAULT = (
     "1" if __import__("vllm.envs").envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
 )
@@ -358,15 +374,12 @@ _K31_TACTICS_HYB = {
     # TP8 shared gate_up slice
     (1536, 7168): [(33, 288, ((256, 64), (2, 1), True, False, 1))],
     # KDA in_proj TP8 (6144 + f_a 128 + beta 12, padded by the model to 6288).
-    # The (1, 4) cluster tactic is valid only up to 126 rows; every group row
-    # count (multiples of 6, 18-288) swept with cold weights, each pick bitwise
-    # equal to the default tactic. Up to 32 rows the narrow swapped tiles apply.
     (6288, 7168): [
         (18, 32, ((128, 16), (1, 1), True, False, 1)),
         (33, 126, ((128, 64), (1, 4), False, True, 1)),
         (127, 192, ((256, 64), (2, 1), True, False, 1)),
         (193, 252, ((256, 128), (2, 4), False, True, 1)),
-        (253, 288, ((256, 128), (2, 1), True, False, 1)),
+        (253, 288, ((256, 192), (4, 1), False, True, 1)),
     ],
     (7168, 1536): [
         (33, 60, ((128, 64), (1, 1), True, False, 1)),  # KDA o_proj TP8
@@ -423,6 +436,12 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype, dep=False):
             else None
         )
         tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
+        # At exactly 128 rows both TP8 KDA projections still fit one M tile.
+        if hyb and m == 128 and out_dtype == torch.bfloat16:
+            if (N, K) == (6288, 7168):
+                tactic = ((128, 64), (1, 4), False, True, 1)
+            elif (N, K) == (7168, 1536):
+                tactic = ((128, 64), (1, 1), False, False, 1)
         if tactic is None and dep:
             plan_dep = _K31_TACTICS_DEP.get((N, K))
             tactic = (

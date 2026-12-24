@@ -158,3 +158,24 @@ Current push PP + HMA limitations:
 - **Static quantization** (scales loaded from checkpoint): ✅ Supported. Scales are loaded independently by each instance from the model checkpoint.
 - **Dynamic quantization** (scales computed at runtime): ❌ Not supported. Per-block scales are not transferred alongside KV cache data.
 - **Packed-layout scales** (scales stored inline with weights): ✅ Supported. Scales are transferred together with the KV cache blocks.
+
+## Kimi K3.1 DCP8 pair exchange on GB300
+
+A decode with `dcp_pair_exchange` may pull from a prefill with
+`pipeline_parallel_size` > 1. Set `"producer_pipeline_parallel": true` in the
+decode's NIXL `kv_connector_extra_config` in that case, so that it groups the
+draft's KV cache layers the way the prefill stages do. Otherwise requests fail
+with a KV cache group count mismatch.
+
+With `dcp_pair_exchange` enabled and `dcp_pair_exchange_transport` omitted,
+the decode workers can gather rows directly from peers across two four-GPU
+hosts. This requires CUDA IMEX, four units per chunk, and a packed layout
+with 24 index and 24 latent pages. The 1,280-row and 1,408-row layouts need
+about 166 MiB and 183 MiB of scratch space per GPU, respectively. Each GPU
+also needs 1 GiB of free headroom.
+
+All eight ranks verify the mappings at registration. Look for
+`DCP FABRIC gather ready` in the worker logs. Unsupported groups use NCCL,
+as do mixed transfers and transfers from prefill groups with DCP greater
+than one. Set `dcp_pair_exchange_transport` to `nccl` to pin the existing
+path. Explicit transport settings take precedence.

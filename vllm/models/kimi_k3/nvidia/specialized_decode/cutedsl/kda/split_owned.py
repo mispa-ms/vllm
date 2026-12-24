@@ -27,6 +27,7 @@ q = 6 or 8 tokens per request (an even count: each q / k barrier holds half). Us
 where KdaSplitB (with its lean prologue) would run with that geometry; equality and timing
 are checked against KdaSplitB with the KDA layer microbenchmark."""
 
+import os
 from functools import partial
 
 import cutlass
@@ -68,6 +69,7 @@ from .kernel import (
     triton_exp,
     triton_sigmoid,
 )
+from .outquant import emit_mx
 
 load_bf16x4 = partial(load_words, count=2, cache_policy="nc", word_type="u32")
 load_weight_bf16x8 = partial(load_words, count=4, cache_policy="nc", word_type="u32")
@@ -127,6 +129,10 @@ class _KdaSplitTokens:
     (x / (1 + exp(-x)), q / sqrt(|q|^2 + eps) * scale, 1 / sqrt(var + eps)) and
     instructions."""
 
+    PACK_SMALL = False
+    tap_window = False
+    value_warp = False
+
     def __init__(
         self,
         heads,
@@ -144,12 +150,26 @@ class _KdaSplitTokens:
         if not 1 <= tokens <= 8:
             raise ValueError(f"KdaSplit supports 1-8 tokens per request; got {tokens}")
         self.heads, self.gate_mode, self.has_bias = heads, gate_mode, has_bias
+        # Measurement arm (default 0 = served): K31_KDA_ABL=1 drops the recurrence (state update, key and
+        # query dots, correction records); the operands, barriers and the q-partial pushes stay.
+        self.abl = int(os.environ.get("K31_KDA_ABL", "0"))
+        # ROLE-KDA-2 D1 (served default since 12-12 is 2 = D1e; 0 = two-warp): K31_KDA_REC4=1 runs the recurrence on all four main warps (one per
+        # SMSP), one state row per lane, instead of two warps with two rows per lane. Per element the same
+        # mul.rn / fma.rn in the same order (chunk pairs (0, 1), (2, 3) in FP32x2 instead of row pairs), the same
+        # chunk trees and butterfly: bitwise.
+        self.rec4 = int(os.environ.get("K31_KDA_REC4", "2"))  # default 2 = D1e (LANDER-12 12-12); 0 = two-warp recurrence
         assert tokens > 1 or not record
         self.record = record
         early, lanes, self.occupancy, cluster, evict, lean = (*schedule, 0, 0, 0)[:6]
         self.lean = bool(lean) and tokens > 1
         assert not self.lean or 2 * tokens <= 32  # one lane per token's q and k norm
         self.early, self.staged = bool(early), early >= 2
+        # KDA-SOL-9 FLUSHWAIT (DETDIV-1 12-12): a core launched right after the deferred RecoverSSM flush
+        # (KdaFlushF32 writes this step's state/conv) must not read state or conv before its grid
+        # dependency wait (a PDL trigger orders launch, not memory). Compile-time, set by PreparedKda.run
+        # for flush keys only; scheduling only, bitwise.
+        self.entry_wait = os.environ.get("K31_KDA_ENTRY_WAIT", "0") == "1"
+        self.fast_scale = heads == 12 and tokens == 8 and batch in (1, 2)
         self.gate_staged, self.tokens = early == 3, tokens
         assert gate_mode != 2 or not (early or cluster)
         assert tokens == 1 or not (self.staged or gate_mode == 2 or cluster == 16)
@@ -194,7 +214,7 @@ class _KdaSplitTokens:
             9:17
         ]
         T: cutlass.Constexpr = self.tokens
-        if cutlass.const_expr(not self.early):
+        if cutlass.const_expr((not self.early) or self.entry_wait):
             cute.arch.griddepcontrol_wait()
         physical, _, _ = cute.arch.thread_idx()
         # the gate warp (logical 128..159) is physical warp 0
@@ -209,21 +229,35 @@ class _KdaSplitTokens:
             conv_slot, offset = slot, 0
         else:
             request, token = token, token * T
-            offset = args[17][request] - 1
-            slot, conv_slot = slots[request, offset], slots[request, 0]
+            if cutlass.const_expr(self.tap_window):
+                offset = args[17][request]
+                slot, conv_slot = slots[request, 0], slots[request, 0]
+            else:
+                offset = args[17][request] - 1
+                slot, conv_slot = slots[request, offset], slots[request, 0]
         if slot <= 0:
             cute.arch.griddepcontrol_wait()
             if (partition == 0) & (thread < 128):
                 for t in cutlass.range_constexpr(T):
-                    output[advance(token, t), head * 128 + thread] = BFloat16(0)
+                    if cutlass.const_expr(self.PACK_SMALL):
+                        emit_mx(
+                            args,
+                            advance(token, t),
+                            head * 128 + thread,
+                            Float32(0),
+                            self.fast_scale,
+                        )
+                    else:
+                        output[advance(token, t), head * 128 + thread] = BFloat16(Float32(0))
             cute.arch.griddepcontrol_launch_dependents()
         else:
             lane, warp = thread % 32, thread // 32
             dim: cutlass.Constexpr = self.heads * 128
             value_base, qk_channel = partition * self.rows, head * 128 + thread
-            # v: one (value row, token) per main thread
-            v_row, v_tok = thread % self.rows, thread // self.rows
-            value_channel = head * 128 + value_base + v_row
+            if cutlass.const_expr(not self.value_warp):
+                # v: one (value row, token) per main thread
+                v_row, v_tok = thread % self.rows, thread // self.rows
+                value_channel = head * 128 + value_base + v_row
 
             smem = cutlass.utils.SmemAllocator()
             shared_q, shared_k, shared_decay, shared_v, reductions = (
@@ -272,6 +306,19 @@ class _KdaSplitTokens:
 
             if output_role:
                 cute.arch.cluster_arrive_relaxed()
+                # Each half warp computes three consecutive V windows per channel.
+                if cutlass.const_expr(self.value_warp):
+                    vc_type: cutlass.Constexpr = conv_state.element_type
+                    vc = lane & 15
+                    vch = head * 128 + value_base + vc
+                    vslot = 2 * dim + vch
+                    vpage = conv_state[Int64(conv_slot), None, None]
+                    first = (lane >> 4) * 3
+                    vcoeff = [weights[2, j, vch] for j in range(4)]
+                    vtaps = zeros((3,), vc_type)
+                    if lane < 16:
+                        for j in cutlass.range_constexpr(3):
+                            vtaps[j] = vpage[vslot, offset + j]
                 ow_norm = [norm_weight[lane + 32 * g] for g in range(4)]
                 # Token `partition`'s output; a CTA past the request's tokens owns none (its gate
                 # row is clamped to the request's last token and its output barrier never armed).
@@ -280,10 +327,34 @@ class _KdaSplitTokens:
                     if own_tok >= Int32(T):
                         own_tok = Int32(T - 1)
                 cute.arch.griddepcontrol_wait()
+                if cutlass.const_expr(self.value_warp):
+                    vnew = [x[token + first + j, vslot] for j in range(3)]
+                    vhead = []
+                    for j in cutlass.range_constexpr(3):
+                        prev = cute.arch.shuffle_sync(Float32(vnew[j]), vc)
+                        if lane < 16:
+                            prev = Float32(vtaps[j])
+                        vhead.append(prev)
+                    window = vhead + [Float32(vnew[j]) for j in range(3)]
+                    for t in cutlass.range_constexpr(3):
+                        val = Float32(0)
+                        for j in cutlass.range_constexpr(4):
+                            val = fma(window[t + j], Float32(vcoeff[j]), val)
+                        shared_v[vc + self.rows * (first + t)] = self.silu(val)
+                    # Upper lanes may overwrite history read by lower lanes.
+                    cute.arch.sync_warp()
+                    for j in cutlass.range_constexpr(3):
+                        vpage[vslot, 2 + first + j] = vc_type(vnew[j])
+                    if lane < 16:
+                        vpage[vslot, 0] = vc_type(vtaps[1])
+                        vpage[vslot, 1] = vc_type(vtaps[2])
                 ow_gate = [
                     gate[token + own_tok, head * 128 + lane + 32 * g] for g in range(4)
                 ]
                 cute.arch.cluster_wait()  # output barrier is initialized before its first acquire
+                # Publish V to the four main warps after they issue their Q/K sends.
+                if cutlass.const_expr(self.value_warp):
+                    cute.arch.barrier(barrier_id=2, number_of_threads=160)
                 if partition < Int32(T):
                     wait(barrier)
                     ow_raw, ow_sums = [], []
@@ -310,9 +381,16 @@ class _KdaSplitTokens:
                             * ow_norm[g]
                             * self.sigmoid(Float32(ow_gate[g]))
                         )
-                        output[token + partition, head * 128 + lane + 32 * g] = (
-                            BFloat16(result)
-                        )
+                        if cutlass.const_expr(self.PACK_SMALL):
+                            emit_mx(
+                                args,
+                                token + partition,
+                                head * 128 + lane + 32 * g,
+                                result,
+                                self.fast_scale,
+                            )
+                        else:
+                            output[token + partition, head * 128 + lane + 32 * g] = BFloat16(result)
 
             if (not gate_role) and (not output_role):
                 if cutlass.const_expr(self.early):  # thread 0 arms; barrier 1 orders it
@@ -342,33 +420,55 @@ class _KdaSplitTokens:
                 # operand): KdaSplitB's per-lane state of both rows, so each row dot's chunk tree
                 # (c0 + c2) + (c1 + c3) stays in the lane and only the butterfly over gl (lane xor 16 / 8 / 4)
                 # crosses lanes. Main warps 2, 3 skip the loop.
-                rec_role = cute.arch.make_warp_uniform(physical // 32) <= 2
                 c4_gl = (thread % 32) >> 2
-                c4_row0 = 8 * ((thread // 32) & 1) + (thread & 3)
-                hist4 = cute.make_rmem_tensor((2, 4, 4), Float32)
-                if rec_role:
-                    for r in cutlass.range_constexpr(2):
-                        for c in cutlass.range_constexpr(4):
-                            values = load_f32x4(
-                                state_row(c4_row0 + 4 * r, 4 * (c4_gl + 8 * c))
-                            )
-                            for e in cutlass.range_constexpr(4):
-                                hist4[r, c, e] = values[e]
+                if cutlass.const_expr(self.rec4):
+                    # D1: all four main warps; lane l of main warp w holds row 4 w + (l & 3), key group l >> 2.
+                    rec_role = True
+                    c4_row0 = 4 * (thread // 32) + (thread & 3)
+                    hist4 = cute.make_rmem_tensor((1, 4, 4), Float32)
+                    for c in cutlass.range_constexpr(4):
+                        row4 = load_f32x4(state_row(c4_row0, 4 * (c4_gl + 8 * c)))
+                        for e in cutlass.range_constexpr(4):
+                            hist4[0, c, e] = row4[e]
+                else:
+                    rec_role = cute.arch.make_warp_uniform(physical // 32) <= 2
+                    c4_row0 = 8 * ((thread // 32) & 1) + (thread & 3)
+                    hist4 = cute.make_rmem_tensor((2, 4, 4), Float32)
+                if cutlass.const_expr(not self.rec4):
+                    if rec_role:
+                        for r in cutlass.range_constexpr(2):
+                            for c in cutlass.range_constexpr(4):
+                                pair4 = load_f32x4(
+                                    state_row(c4_row0 + 4 * r, 4 * (c4_gl + 8 * c))
+                                )
+                                for e in cutlass.range_constexpr(4):
+                                    hist4[r, c, e] = pair4[e]
                 # BF16 or FP32 conv state (every tap a BF16 input, exact in both).
                 conv_type: cutlass.Constexpr = conv_state.element_type
                 taps = zeros((3, 3), conv_type)
                 coeff = zeros((3, 4), weights.element_type if self.early else Float32)
-                for s in cutlass.range_constexpr(3):
-                    channel = value_channel if s == 2 else qk_channel
-                    if cutlass.const_expr(s == 2):
-                        for t in cutlass.range_constexpr(3):
-                            taps[s, t] = conv_page[s * dim + channel, offset + t]
-                    else:  # q / k taps: only tokens 0..2's windows read them
+                if cutlass.const_expr(self.value_warp):
+                    for s in cutlass.range_constexpr(2):
+                        channel = qk_channel
                         if partition < 3:
                             for t in cutlass.range_constexpr(3):
                                 taps[s, t] = conv_page[s * dim + channel, offset + t]
-                    for t in cutlass.range_constexpr(4):
-                        coeff[s, t] = weights[s, t, channel]
+                        for t in cutlass.range_constexpr(4):
+                            coeff[s, t] = weights[s, t, channel]
+                else:
+                    for s in cutlass.range_constexpr(3):
+                        channel = value_channel if s == 2 else qk_channel
+                        if cutlass.const_expr(s == 2):
+                            for t in cutlass.range_constexpr(3):
+                                taps[s, t] = conv_page[s * dim + channel, offset + t]
+                        else:  # q / k taps: only tokens 0..2's windows read them
+                            if partition < 3:
+                                for t in cutlass.range_constexpr(3):
+                                    taps[s, t] = conv_page[
+                                        s * dim + channel, offset + t
+                                    ]
+                        for t in cutlass.range_constexpr(4):
+                            coeff[s, t] = weights[s, t, channel]
 
                 cute.arch.griddepcontrol_wait()
                 # tuned: the record slot, read once
@@ -376,12 +476,18 @@ class _KdaSplitTokens:
                 # This CTA's token (partition): q / k window inputs x[partition - 3 + i] (clamped rows unused).
                 # Past the request's q tokens (q < 8) the CTA reads its last token's rows and sends nothing;
                 # likewise a main thread's v token past q.
-                qk_tok, v_src = partition, v_tok
-                if cutlass.const_expr(self.cluster > T):
-                    if qk_tok >= Int32(T):
-                        qk_tok = Int32(T - 1)
-                    if v_src >= Int32(T):
-                        v_src = Int32(T - 1)
+                if cutlass.const_expr(self.value_warp):
+                    qk_tok = partition
+                    if cutlass.const_expr(self.cluster > T):
+                        if qk_tok >= Int32(T):
+                            qk_tok = Int32(T - 1)
+                else:
+                    qk_tok, v_src = partition, v_tok
+                    if cutlass.const_expr(self.cluster > T):
+                        if qk_tok >= Int32(T):
+                            qk_tok = Int32(T - 1)
+                        if v_src >= Int32(T):
+                            v_src = Int32(T - 1)
                 qk_inputs = cute.make_rmem_tensor((2, 4), BFloat16)
                 for i in cutlass.range_constexpr(4):
                     qk_at = qk_tok - 3 + i
@@ -390,14 +496,15 @@ class _KdaSplitTokens:
                             qk_at = Int32(0)
                     qk_inputs[0, i] = x[token + qk_at, qk_channel]
                     qk_inputs[1, i] = x[token + qk_at, dim + qk_channel]
-                # v window inputs x[v_tok - 3 + i] (i = 3: x[v_tok]; clamped rows are never used)
-                v_inputs = cute.make_rmem_tensor(4, BFloat16)
-                for i in cutlass.range_constexpr(4):
-                    v_at = v_src - 3 + i
-                    if cutlass.const_expr(i < 3):
-                        if v_at < 0:
-                            v_at = Int32(0)
-                    v_inputs[i] = x[token + v_at, 2 * dim + value_channel]
+                if cutlass.const_expr(not self.value_warp):
+                    # Clamped V rows are never used.
+                    v_inputs = cute.make_rmem_tensor(4, BFloat16)
+                    for i in cutlass.range_constexpr(4):
+                        v_at = v_src - 3 + i
+                        if cutlass.const_expr(i < 3):
+                            if v_at < 0:
+                                v_at = Int32(0)
+                        v_inputs[i] = x[token + v_at, 2 * dim + value_channel]
                 beta_tok = lane & 7
                 if cutlass.const_expr(T < 8):
                     if beta_tok >= Int32(T):
@@ -425,17 +532,18 @@ class _KdaSplitTokens:
                 if lane == 0:
                     reductions[warp] = q_sq
                     reductions[warp + 4] = k_sq
-                # v: this thread's (row, token): KdaSplitB's window and fma chain from +0
-                v_acc = Float32(0)
-                for i in cutlass.range_constexpr(4):
-                    v_term = Float32(v_inputs[i])
-                    if cutlass.const_expr(i < 3):
-                        for w in cutlass.range_constexpr(i, 3):
-                            if v_src + i == w:
-                                v_term = Float32(taps[2, w])
-                    v_acc = fma(v_term, Float32(coeff[2, i]), v_acc)
-                if v_tok < Int32(T):
-                    shared_v[v_row + self.rows * v_tok] = self.silu(v_acc)
+                if cutlass.const_expr(not self.value_warp):
+                    # Match KdaSplitB's FMA order from +0.
+                    v_acc = Float32(0)
+                    for i in cutlass.range_constexpr(4):
+                        v_term = Float32(v_inputs[i])
+                        if cutlass.const_expr(i < 3):
+                            for w in cutlass.range_constexpr(i, 3):
+                                if v_src + i == w:
+                                    v_term = Float32(taps[2, w])
+                        v_acc = fma(v_term, Float32(coeff[2, i]), v_acc)
+                    if v_tok < Int32(T):
+                        shared_v[v_row + self.rows * v_tok] = self.silu(v_acc)
                 lane_beta = self.sigmoid(Float32(lane_beta))
                 betas = []
                 for t in cutlass.range_constexpr(T):
@@ -458,6 +566,8 @@ class _KdaSplitTokens:
                         push_float(shared_q.iterator + qk_at, q_n, qk_own, rank)
                         push_float(shared_k.iterator + qk_at, k_n, qk_own, rank)
                 # tokens 0 .. q / 2 - 1; the rest before token q / 2's operands
+                if cutlass.const_expr(self.value_warp):
+                    cute.arch.barrier(barrier_id=2, number_of_threads=160)
                 wait(qk_barrier)
 
                 if rec_role:
@@ -494,7 +604,10 @@ class _KdaSplitTokens:
                             result_type=Float32,
                             word_type="f32",
                         )
-                        values = (one(v_at)[0], one(v_at + 4)[0])
+                        if cutlass.const_expr(self.rec4):
+                            values = (one(v_at)[0],)
+                        else:
+                            values = (one(v_at)[0], one(v_at + 4)[0])
                         # Query chunks are loaded inside update_pair, after the state update.
                         return kr, shared_q.iterator + 128 * t, decays, values, betas[t]
 
@@ -506,10 +619,30 @@ class _KdaSplitTokens:
                             advance(barrier, t // self.cluster),
                         )
                         corrections = args[18][hoisted_row, head, t, None]
-                        q_partials = self.update_pair(
-                            hist4, current, (c4_gl, c4_row0), (corrections, value_base)
-                        )
-                        for r in cutlass.range_constexpr(2):
+                        if cutlass.const_expr(self.abl == 1):
+                            q_partials = list(current[3])
+                        elif cutlass.const_expr(self.rec4 == 2):
+                            q_partials = self.update_single_e(
+                                hist4,
+                                current,
+                                (c4_gl, c4_row0),
+                                (corrections, value_base),
+                            )
+                        elif cutlass.const_expr(self.rec4):
+                            q_partials = self.update_single(
+                                hist4,
+                                current,
+                                (c4_gl, c4_row0),
+                                (corrections, value_base),
+                            )
+                        else:
+                            q_partials = self.update_pair(
+                                hist4,
+                                current,
+                                (c4_gl, c4_row0),
+                                (corrections, value_base),
+                            )
+                        for r in cutlass.range_constexpr(1 if self.rec4 else 2):
                             # rows 4 r + (0..3) of the warp: each push one contiguous 128-byte span
                             head_row = value_base + c4_row0 + 4 * r
                             lane_slot = c4_gl ^ (head_row & 4)
@@ -522,12 +655,13 @@ class _KdaSplitTokens:
                             )
                 else:  # conv-window writes below follow every CTA's tap reads (both q / k barriers)
                     wait(qk_barrier_b)
-                v_window = 2 * dim + value_channel
-                if v_tok < Int32(T):
-                    conv_page[v_window, 2 + v_tok] = conv_type(v_inputs[3])
-                if v_tok == 0:
-                    conv_page[v_window, 0] = conv_type(taps[2, 1])
-                    conv_page[v_window, 1] = conv_type(taps[2, 2])
+                if cutlass.const_expr(not self.value_warp):
+                    v_window = 2 * dim + value_channel
+                    if v_tok < Int32(T):
+                        conv_page[v_window, 2 + v_tok] = conv_type(v_inputs[3])
+                    if v_tok == 0:
+                        conv_page[v_window, 0] = conv_type(taps[2, 1])
+                        conv_page[v_window, 1] = conv_type(taps[2, 2])
 
                 # q / k conv windows: slot 2 + p from CTA p < q, the carried taps from CTA 0 (the CTAs that
                 # read taps own tokens 0..2: their q / k arrived before this CTA's q / k barriers completed)
@@ -663,6 +797,104 @@ class _KdaSplitTokens:
             + (query_parts[1][r] + query_parts[3][r])
             for r in range(2)
         ]
+
+    @cute.jit
+    def update_single(self, hist, operands, lanes, record):
+        """D1: one token of the recurrence for ONE state row (row0) over all four key chunks of key group gl,
+        on four warps. update_pair's per-row instruction sequence with chunks (0, 1) and (2, 3) paired in FP32x2
+        instead of rows: decay mul.rn per element; each chunk's key chain mul then three fma in element order;
+        tree (c0 + c2) + (c1 + c3); butterfly xor 16 / 8 / 24 gathered, then xor 4; u = (v - dot) * beta;
+        update fma(k, u, S) per element; query chains as the key chains. Bitwise to update_pair's row r.
+        Returns [query lane partial]."""
+        kr, qr, decays, v_one, beta = operands
+        gl, row0 = lanes
+        corrections, value_base = record
+        for c in cutlass.range_constexpr(4):
+            for e in cutlass.range_constexpr(0, 4, 2):
+                lo, hi = mul2(
+                    (hist[0, c, e], hist[0, c, e + 1]),
+                    (decays[c][e], decays[c][e + 1]),
+                )
+                hist[0, c, e], hist[0, c, e + 1] = lo, hi
+        key_parts = [None, None, None, None]
+        for c in cutlass.range_constexpr(0, 4, 2):
+            acc = mul2((hist[0, c, 0], hist[0, c + 1, 0]), (kr[c, 0], kr[c + 1, 0]))
+            for e in cutlass.range_constexpr(1, 4):
+                acc = fma2(
+                    (hist[0, c, e], hist[0, c + 1, e]), (kr[c, e], kr[c + 1, e]), acc
+                )
+            key_parts[c], key_parts[c + 1] = acc[0], acc[1]
+        dot = (key_parts[0] + key_parts[2]) + (key_parts[1] + key_parts[3])
+        g4 = cute.arch.shuffle_sync_bfly(dot, 16)
+        g2 = cute.arch.shuffle_sync_bfly(dot, 8)
+        g6 = cute.arch.shuffle_sync_bfly(dot, 24)
+        dot = (dot + g4) + (g2 + g6)
+        dot = dot + cute.arch.shuffle_sync_bfly(dot, 4)
+        u = (v_one[0] - dot) * beta
+        if gl == 0:
+            corrections[value_base + row0] = u
+        for c in cutlass.range_constexpr(4):
+            for e in cutlass.range_constexpr(0, 4, 2):
+                lo, hi = fma2(
+                    (kr[c, e], kr[c, e + 1]), (u, u), (hist[0, c, e], hist[0, c, e + 1])
+                )
+                hist[0, c, e], hist[0, c, e + 1] = lo, hi
+        q4 = [load_f32x4(qr + 4 * (gl + 8 * c), shared=True) for c in range(4)]
+        query_parts = [None, None, None, None]
+        for c in cutlass.range_constexpr(0, 4, 2):
+            acc = mul2((hist[0, c, 0], hist[0, c + 1, 0]), (q4[c][0], q4[c + 1][0]))
+            for e in cutlass.range_constexpr(1, 4):
+                acc = fma2(
+                    (hist[0, c, e], hist[0, c + 1, e]), (q4[c][e], q4[c + 1][e]), acc
+                )
+            query_parts[c], query_parts[c + 1] = acc[0], acc[1]
+        return [(query_parts[0] + query_parts[2]) + (query_parts[1] + query_parts[3])]
+
+    @cute.jit
+    def update_single_e(self, hist, operands, lanes, record):
+        """KDA-SOL-2 D1e (K31_KDA_REC4=2): D1's four-warp, one-row-per-lane recurrence with FP32x2 pairs taken
+        along the element axis (e, e + 1), which are adjacent registers of every LDS.128 operand and of the
+        state: no pair-packing MOVs (D1's chunk pairs cost ~380 MOV + 86 IMAD in the token loop). Each chunk's
+        key and query dot becomes two interleaved chains (e 0, 2 and e 1, 3) summed once: a same-dtype FP32
+        reorder of D1's sequential chain (Q2), not bitwise. Decay, butterfly, u and the update are per element
+        as before. Returns [query lane partial]."""
+        kr, qr, decays, v_one, beta = operands
+        gl, row0 = lanes
+        corrections, value_base = record
+        for c in cutlass.range_constexpr(4):
+            for e in cutlass.range_constexpr(0, 4, 2):
+                lo, hi = mul2(
+                    (hist[0, c, e], hist[0, c, e + 1]),
+                    (decays[c][e], decays[c][e + 1]),
+                )
+                hist[0, c, e], hist[0, c, e + 1] = lo, hi
+        key_parts = []
+        for c in cutlass.range_constexpr(4):
+            acc = mul2((hist[0, c, 0], hist[0, c, 1]), (kr[c, 0], kr[c, 1]))
+            acc = fma2((hist[0, c, 2], hist[0, c, 3]), (kr[c, 2], kr[c, 3]), acc)
+            key_parts.append(acc[0] + acc[1])
+        dot = (key_parts[0] + key_parts[2]) + (key_parts[1] + key_parts[3])
+        g4 = cute.arch.shuffle_sync_bfly(dot, 16)
+        g2 = cute.arch.shuffle_sync_bfly(dot, 8)
+        g6 = cute.arch.shuffle_sync_bfly(dot, 24)
+        dot = (dot + g4) + (g2 + g6)
+        dot = dot + cute.arch.shuffle_sync_bfly(dot, 4)
+        u = (v_one[0] - dot) * beta
+        if gl == 0:
+            corrections[value_base + row0] = u
+        for c in cutlass.range_constexpr(4):
+            for e in cutlass.range_constexpr(0, 4, 2):
+                lo, hi = fma2(
+                    (kr[c, e], kr[c, e + 1]), (u, u), (hist[0, c, e], hist[0, c, e + 1])
+                )
+                hist[0, c, e], hist[0, c, e + 1] = lo, hi
+        query_parts = []
+        for c in cutlass.range_constexpr(4):
+            q4 = load_f32x4(qr + 4 * (gl + 8 * c), shared=True)
+            acc = mul2((hist[0, c, 0], hist[0, c, 1]), (q4[0], q4[1]))
+            acc = fma2((hist[0, c, 2], hist[0, c, 3]), (q4[2], q4[3]), acc)
+            query_parts.append(acc[0] + acc[1])
+        return [(query_parts[0] + query_parts[2]) + (query_parts[1] + query_parts[3])]
 
     @cute.jit
     def gate_warp(self, args, shared_decay, barrier, coords, staged_rows):
@@ -1003,3 +1235,9 @@ class KdaSplitOwned(_KdaSplitTokens):
         super().__init__(
             heads, batch, gate_mode, has_bias, schedule, tokens, True, tuned=True
         )
+        # KTL (k31-gb300 KDA-SOL-6): no PDL release at entry. The main warps' release after
+        # the grid dependency wait (before the q/k convolution) still launches FastFused32,
+        # which then no longer shares the SMs with the in-proj tail (-0.023 ms/step at d74,
+        # TP32 B1, D1e core). Scheduling only: bitwise. K31_KDA_TRIG_ENTRY=1 restores it.
+        if os.environ.get("K31_KDA_TRIG_ENTRY", "0") != "1":
+            self.trigger_at_entry = False

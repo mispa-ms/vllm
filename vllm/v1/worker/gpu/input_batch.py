@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -523,6 +524,7 @@ def combine_sampled_and_draft_tokens(
     cu_num_logits: torch.Tensor,
     num_logits: int,
     num_new_sampled_tokens: int = 1,  # excl accepted draft tokens, a.k.a bonus tokens
+    launch: Callable[[Callable[[], object]], object] = lambda kernel: kernel(),
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1), (
         f"num_new_sampled_tokens must be 0 or 1, got {num_new_sampled_tokens}"
@@ -532,7 +534,8 @@ def combine_sampled_and_draft_tokens(
     num_speculative_steps = draft_tokens.shape[-1]
 
     logits_indices = torch.empty(num_logits, dtype=torch.int64, device=input_ids.device)
-    _combine_sampled_and_draft_tokens_kernel[(num_reqs,)](
+    kernel = partial(
+        _combine_sampled_and_draft_tokens_kernel[(num_reqs,)],
         input_ids,
         idx_mapping,
         last_sampled_tokens,
@@ -550,6 +553,7 @@ def combine_sampled_and_draft_tokens(
             num_speculative_steps + num_new_sampled_tokens
         ),
     )
+    launch(kernel)
     return logits_indices
 
 
@@ -561,7 +565,9 @@ def _get_num_sampled_and_rejected_kernel(
     cu_num_logits_ptr,
     idx_mapping_ptr,
     prefill_len_ptr,
-    IS_SINGLE_TOKEN: tl.constexpr,
+    draft_bank_ptr=None,
+    counts_ptr=None,
+    IS_SINGLE_TOKEN: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
@@ -581,6 +587,21 @@ def _get_num_sampled_and_rejected_kernel(
     num_rejected = num_logits - num_sampled
     num_rejected = tl.where(is_chunked_prefilling, 0, num_rejected)
     tl.store(num_rejected_ptr + batch_idx, num_rejected)
+    if draft_bank_ptr is not None:
+        # Drafted width comes from the old token bank, even for an early
+        # rejection. Verification covers only the admitted prefix.
+        columns = tl.arange(0, 8)
+        tokens = tl.load(
+            draft_bank_ptr + req_state_idx * 5 + columns,
+            mask=columns < 5,
+            other=-1,
+        )
+        drafted = tl.sum((tokens != -1).to(tl.int32), 0)
+        tl.store(counts_ptr + batch_idx, drafted)
+        tl.store(
+            counts_ptr + tl.num_programs(0) + batch_idx,
+            tl.minimum(num_logits - 1, drafted),
+        )
 
 
 def get_num_sampled_and_rejected(
@@ -590,6 +611,8 @@ def get_num_sampled_and_rejected(
     idx_mapping: torch.Tensor,
     prefill_len: torch.Tensor,
     single_token: bool = False,
+    draft_bank: torch.Tensor | None = None,
+    counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # If single_token, num_sampled is output-only and need not be initialized.
     num_reqs = idx_mapping.shape[0]
@@ -601,7 +624,10 @@ def get_num_sampled_and_rejected(
         cu_num_logits,
         idx_mapping,
         prefill_len,
+        draft_bank,
+        counts,
         IS_SINGLE_TOKEN=single_token,
+        num_warps=1 if draft_bank is not None else 4,
     )
     return num_sampled, num_rejected
 

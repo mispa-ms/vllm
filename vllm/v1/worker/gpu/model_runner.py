@@ -16,8 +16,11 @@ hidden. Prefer utility functions defined elsewhere and call them from here,
 instead of embedding feature-specific logic directly.
 """
 
+import contextlib
 import functools
 import gc
+import os
+import sys
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -144,6 +147,10 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu import drs as _drs_mod
+from vllm.v1.worker.gpu.drs import DrsStep
+from vllm.v1.worker.gpu.drs import tail_flag as drs_tail_flag
+from vllm.v1.worker.gpu.drs import tail_engaged as drs_tail_engaged
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
@@ -227,7 +234,34 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+from vllm.v1.worker.gpu import k31_ab as _k31_ab
+
+_K31_R2D = "vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d"
 logger = init_logger(__name__)
+
+
+def _drf_ctx_early() -> bool:
+    """K31_DRF_CTX_EARLY (default 0), read per step through K31_AB."""
+    from vllm.v1.worker.gpu import k31_ab
+
+    return (k31_ab.env("K31_DRF_CTX_EARLY", "0") or "0").strip() not in ("", "0")
+
+
+def _overlap_step_prep(fn):
+    """K31_STEP_PREP_OVERLAP: `execute_model` from its start to `_join_step_prep`
+    launches on a side stream, from the point where the previous step's draft layers
+    are done with the buffers it writes."""
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if not self._fork_step_prep():
+            return fn(self, *args, **kwargs)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._join_step_prep()  # the paths that run no forward
+
+    return wrapper
 
 
 def _env_int(name: str, default: int) -> int:
@@ -247,6 +281,7 @@ _SKIP_DRAFT_REGATHER = _env_int("K31_HP_DG", 1) > 0
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
+        self._k31_ring = None  # VLLM_K31_SWA_RING (set by initialize_kv_cache)
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -376,6 +411,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        self._sg_flags: frozenset = frozenset()  # K31_SNAP flags (drs.sg_flags_for)
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -439,6 +475,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         set_offloader(create_offloader(self.vllm_config.offload_config))
         # K31_NP1 (default off): the next-step preparation in one launch.
         self._np1 = _Np1Runner() if _np1_env_mode() is not None else None
+        # K31_DRS (default off; opt-in K31_DRS=1; DP = 1 and PP = 1 only): the device-resident decode
+        # step (drs.py).
+        self._drs = DrsStep.create(self)
+        self._drs_pending: dict | None = None
+        self._drs_capturing = False
+        self._np1_last_tensors: dict | None = None
+        # K31_STEP_PREP_OVERLAP: the side stream, the main stream while the
+        # preparation is forked, and the last sampled batch (its tensors are used
+        # after the fork point: kept until the next preparation has allocated).
+        self._prep_overlap = envs.K31_STEP_PREP_OVERLAP and self.dp_size > 1
+        self._prep_stream: torch.cuda.Stream | None = None
+        self._prep_main: torch.cuda.Stream | None = None
+        self._prep_last_batch: InputBatch | None = None
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -511,6 +560,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            # K31_EMBED_HOST (opt-in): the input embedding to Grace host memory, inside
+            # this profiler window so model_memory_usage (and the KV budget) sees the
+            # freed HBM. See vllm/models/kimi_k3/nvidia/embed_host.py.
+            if os.environ.get("K31_EMBED_HOST", "0") not in ("", "0"):
+                from vllm.models.kimi_k3.nvidia.embed_host import (
+                    install as _k31_embed_host,
+                )
+
+                _k31_embed_host(self.model, getattr(self.speculator, "model", None))
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -714,6 +772,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_checkpoint_format: bool = True,
     ) -> None:
         """Reload weights in place."""
+        state = getattr(self, "model_state", None)
+        language = getattr(state, "language_model", None)
+        runtime = getattr(language, "specialized_decode", None)
+        hybrid = getattr(runtime, "hybrid", None)
+        modules = getattr(hybrid, "tpmoe", None)
+        if modules and getattr(modules.get(1), "owner_gp", None) is not None:
+            # GenPhase captures independently packed weights and routing tables.
+            raise RuntimeError("Restart the decode worker to replace GenPhase weights")
+        refresh = None
+        stem_cache = getattr(runtime, "stem_cache", None)
+        if stem_cache is not None:
+            prepare = getattr(
+                getattr(state, "recoverssm", None), "prepare_weight_reload", None
+            )
+            refresh = prepare(self, runtime) if prepare is not None else None
+            if self.execute_model_state is not None:
+                raise RuntimeError("Cannot reload weights between forward and sampling")
+            stem_cache.invalidate()
         vllm_config = self.vllm_config
         model = self.get_model()
         spec = vllm_config.speculative_config
@@ -746,6 +822,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.on_target_weights_replaced()
         self.reset_encoder_cache()
         self.reset_mm_cache()
+        if refresh is not None:
+            refresh()
+        # Nested model hooks can run more than once. Only restore the fast
+        # graph after the entire in-place update has completed successfully.
+        if stem_cache is not None:
+            stem_cache.refresh(runtime)
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:
@@ -863,8 +945,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
+        # VLLM_K31_SWA_RING (opt-in): the drafter's sliding-window
+        # groups address a decode-local ring (block size R, row = ring slot).
+        from vllm.v1.worker.gpu import k31_swa_ring
+
+        self._k31_ring = k31_swa_ring.setup(self, kv_cache_config)
+        block_sizes = [g.block_size for g in kv_cache_groups]
+        if self._k31_ring is not None:
+            k31_swa_ring.check_attn_groups(self._k31_ring, self.attn_groups)
+            for gid in self._k31_ring.groups:
+                block_sizes[gid] = self._k31_ring.R
+                max_num_blocks_per_group[gid] = k31_swa_ring.block_table_width(
+                    self._k31_ring,
+                    gid,
+                    block_table_max_model_len,
+                    kv_cache_groups[gid].manager_cls.block_table_token_alignment,
+                )
         self.block_tables = BlockTables(
-            block_sizes=[g.block_size for g in kv_cache_groups],
+            block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
@@ -935,6 +1033,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.attn_groups,
                 self.kernel_block_sizes,
             )
+        if self._k31_ring is not None:
+            # VLLM_K31_SWA_RING: the ring groups' metadata builders page by R.
+            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", []):
+                for group in groups:
+                    if group.kv_cache_group_id not in self._k31_ring.groups:
+                        continue
+                    for builder in group.metadata_builders:
+                        if hasattr(builder, "block_size"):
+                            builder.block_size = self._k31_ring.R
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
             # to its own attention support.
@@ -969,6 +1076,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        if self._k31_ring is not None:
+            # VLLM_K31_SWA_RING: kernel_block_stride is known only after the KV
+            # bind, and the speculator's groups only after set_attn.
+            from vllm.v1.worker.gpu import k31_swa_ring
+
+            k31_swa_ring.check_attn_groups(
+                self._k31_ring,
+                self.attn_groups + getattr(self.speculator, "attn_groups", []),
+            )
 
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -1226,6 +1342,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        # IDX-DX slabs are allocated here, inside the memory profile and before the
+        # KV cache / P GPUSEG segment take the free HBM (k31_idx_rs.prealloc; collective over
+        # the DP group, every rank of which runs profile_run).
+        if self.dp_size > 1:
+            from vllm.v1.attention.ops import k31_idx_rs as _k31_idx_rs
+
+            if _k31_idx_rs.ENV_SET:
+                _k31_idx_rs.prealloc(self.max_model_len, self.max_num_tokens)
+
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
             skip_attn=True,
@@ -1334,9 +1459,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.kv_cache_config,
                         self.cudagraph_manager.capture_stream,
                     )
+                    if (
+                        not profile_only
+                        and self.dp_size in (4, 6, 8)
+                        and self.dcp_size == 8
+                        and getattr(self.speculator, "_markov_publisher", None)
+                        is not None
+                    ):
+                        from .spec_decode.k31_peer import adapter
+
+                        adapter.prepare(self)
                     if self.speculator is not None:
-                        with self.draft_context():
-                            self.speculator.capture()
+                        owner = getattr(self.speculator, "_k31_owners", None)
+                        if owner is not None:
+                            owner.capturing = not profile_only
+                        try:
+                            with self.draft_context():
+                                self.speculator.capture()
+                        finally:
+                            if owner is not None:
+                                owner.capturing = False
                     if self.adaptive_verification is not None and not profile_only:
                         self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
@@ -1468,9 +1610,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_connector.record_mrope_position_delta(
                     req_id, mrope_position_delta
                 )
-            self.block_tables.append_block_ids(
-                req_index, new_req_data.packed_block_ids, overwrite=True
-            )
+            block_ids = new_req_data.packed_block_ids
+            if self._k31_ring is not None:
+                # VLLM_K31_SWA_RING: the drafter groups' row is the ring slot.
+                block_ids = self._k31_ring.on_new_request(
+                    req_index, new_req_data.num_computed_tokens, block_ids
+                )
+            self.block_tables.append_block_ids(req_index, block_ids, overwrite=True)
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
@@ -1496,6 +1642,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if self._k31_ring is not None:
+                req_new_block_ids = self._k31_ring.filter_cached(req_new_block_ids)
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
@@ -1522,6 +1670,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+
+        # VLLM_K31_SWA_RING: drafter windows of requests entering the batch move
+        # from their staging blocks into their rings before this step's forward.
+        if self._k31_ring is not None:
+            if scheduler_output.has_sync_kv_loads and self._k31_ring.has_pending():
+                # A same-step (sync) KV load lands after these copies: the ring
+                # expects async loads (as the M3 R2 decode's store / NIXL).
+                logger.warning_once(
+                    "VLLM_K31_SWA_RING with sync KV loads: a drafter window copied "
+                    "before its load lands; use async KV loads on ring pools"
+                )
+            self._k31_ring.run_copies(self.kv_caches_by_layer)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -1738,6 +1898,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits,
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
+            launch=self.req_states.launch_after_drafts,
         )
 
         fast_prefill = None
@@ -1861,6 +2022,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if getattr(self, "_k31_peer_verifier", None) is not None:
+            from .spec_decode.k31_peer import adapter
+
+            result = adapter.sample(self, hidden_states, input_batch, grammar_output)
+            if result is not None:
+                return result
+        owner = getattr(self.speculator, "_k31_owners", None)
+        if owner is not None and owner.dirty:
+            owner.restore_fast(1)
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1913,6 +2083,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            direct_context = (
+                getattr(self.speculator, "_direct_context_batch", None) is input_batch
+            )
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
@@ -1922,6 +2095,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.draft_early_exit.num_drafted_per_req
                     if self.draft_early_exit is not None
                     else None
+                ),
+                **(
+                    {"count_bank": self.req_states.draft_tokens}
+                    if direct_context
+                    else {}
                 ),
             )
 
@@ -1944,14 +2122,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
-    def _early_ctx_fire(self) -> None:
+    def _sg_hfork_stream(self) -> torch.cuda.Stream:
+        s = getattr(self, "_sg_hfork", None)
+        if s is None:
+            s = self._sg_hfork = torch.cuda.Stream(self.device)
+        return s
+
+    def _early_ctx_fire(self, *, before_sampling: bool = False) -> None:
         """Start this step's early drafter context step (current stream: the end
         of the target's lm_head GEMM) on the speculator's side stream."""
         pending, self._early_ctx_pending = self._early_ctx_pending, None
         if pending is None or self.speculator is None:
             return
         with use_workspace_lane(self._draft_workspace_lane):
-            self.speculator.early_ctx_launch(*pending)  # type: ignore[attr-defined]
+            self.speculator.early_ctx_launch(  # type: ignore[attr-defined]
+                *pending,
+                allow_direct=before_sampling
+                and self._can_fuse_draft_counts(pending[0]),
+            )
 
     def _early_ctx_install_hook(self) -> None:
         """Wrap the target logits processor's gather (the step after its lm_head
@@ -1975,7 +2163,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         def gather(logits, *args, **kwargs):
             if runner._early_ctx_pending is not None:
-                runner._early_ctx_fire()
+                runner._early_ctx_fire(before_sampling=True)
             return stock(logits, *args, **kwargs)
 
         lp._gather_logits = gather
@@ -2025,7 +2213,44 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _fork_step_prep(self) -> bool:
+        if (
+            not self._prep_overlap
+            or self.speculator is None
+            # These read the batch's token ids or logits indices, the new drafts or
+            # their confidences while preparing.
+            or self.fast_prefill is not None
+            or self.pcp_manager is not None
+            or self.adaptive_verification is not None
+            or self._np1 is not None
+        ):
+            return False
+        take = getattr(self.speculator, "take_inputs_read", None)
+        inputs_read = take() if take is not None else None
+        if inputs_read is None:
+            return False
+        if self._prep_stream is None:
+            self._prep_stream = torch.cuda.Stream(self.device)
+            logger.info("K31_STEP_PREP_OVERLAP engaged")
+        self._prep_stream.wait_event(inputs_read)
+        self._prep_main = torch.cuda.current_stream()
+        self.req_states.after_drafts = []
+        torch.cuda.set_stream(self._prep_stream)
+        return True
+
+    def _join_step_prep(self) -> None:
+        main, self._prep_main = self._prep_main, None
+        if main is None:
+            return
+        torch.cuda.set_stream(main)
+        assert self._prep_stream is not None
+        main.wait_stream(self._prep_stream)
+        launches, self.req_states.after_drafts = self.req_states.after_drafts, None
+        for launch in launches or ():
+            launch()
+
     @torch.inference_mode()
+    @_overlap_step_prep
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -2039,13 +2264,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
+        if _k31_ab.ENABLED:
+            _k31_ab.step_start()  # P14 (b): this step's forward arm, from its own tick
         # Join the previous step's side-stream post-sample state update, if any
         # (a model state's join_post_sample) before this step's GPU work.
         join_post_sample = getattr(self.model_state, "join_post_sample", None)
         if join_post_sample is not None:
             join_post_sample()
+        if _drs_mod.DUMP is not None:
+            _drs_mod.DUMP.flush()
+        # K31_R2D_KFREE: dummy batches own no request (no
+        # scratch waves); the first SchedulerOutput carrying the scheduler's
+        # scratch reserve binds it.
+        k31_r2d = sys.modules.get(_K31_R2D)
+        if k31_r2d is not None and k31_r2d.KFREE:
+            k31_r2d.kf_dummy(dummy_run)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
+            k31_scratch = getattr(scheduler_output, "k31_kfree_scratch", None)
+            if (
+                k31_scratch is not None
+                and k31_r2d is not None
+                and k31_r2d.KFREE
+                and not k31_r2d.kfree_on()
+            ):
+                k31_r2d.kfree_bind(
+                    k31_scratch, getattr(self.model_state, "_mamba_ctx", None)
+                )
+            # Before update_requests zeroes new blocks and applies CoW copies.
+            self.kv_connector.finalize_loaded_kv(scheduler_output)
             # Update the request states.
             has_forward = scheduler_output.total_num_scheduled_tokens > 0
             self.update_pp_decode_requests(has_forward)
@@ -2103,6 +2350,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # IDX-RS (PF-IDX2): this rank's deepest prefill request
+        # rides the DP sync (vllm/v1/attention/ops/k31_idx_rs.py).
+        k31_rs_desc = None
+        if self.dp_size > 1:
+            from vllm.v1.attention.ops import k31_idx_rs as _k31_idx_rs
+
+            if _k31_idx_rs.ENV_SET:
+                if _k31_idx_rs.SIZES is None:  # IDX-DX slab sizes
+                    _k31_idx_rs.SIZES = (
+                        int(self.max_model_len),
+                        int(self.max_num_tokens),
+                    )
+                k31_rs_desc = _k31_idx_rs.descriptor(
+                    batch_req_state, dummy_run or is_profile
+                )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2110,6 +2372,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
+            k31_rs_desc=k31_rs_desc,
             max_query_len=max_query_len,
             need_eager=is_profile or skip_compiled,
             num_active_loras=num_active_loras,
@@ -2119,8 +2382,48 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            real_step=not dummy_run,
         )
 
+        tail_args = (
+            scheduler_output, intermediate_tensors, dummy_run,
+            skip_attn_for_dummy_run, is_profile, context_len,
+            valid_dummy_state_slots, randomize_inputs, batch_req_state, batch_desc,
+            dp_sync_state, num_toks, num_reqs, uniform_tok_count, num_active_loras,
+            skip_compiled,
+        )  # fmt: skip
+        if (
+            self._drs is not None
+            and not dummy_run
+            and batch_desc.num_tokens != 0
+            and self._drs.defer(
+                self, scheduler_output, batch_req_state, batch_desc, dp_sync_state,
+                tail_args,
+            )
+        ):
+            # K31_DRS: this step's GPU work runs (or replays) in sample_tokens.
+            return None
+        return self._execute_model_tail(*tail_args)
+
+    def _execute_model_tail(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None,
+        dummy_run: bool,
+        skip_attn_for_dummy_run: bool,
+        is_profile: bool,
+        context_len: int,
+        valid_dummy_state_slots: bool,
+        randomize_inputs: bool,
+        batch_req_state: "BatchReqState | None",
+        batch_desc: BatchExecutionDescriptor,
+        dp_sync_state: DPSyncState | None,
+        num_toks: int,
+        num_reqs: int,
+        uniform_tok_count: int | None,
+        num_active_loras: int,
+        skip_compiled: bool,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2129,6 +2432,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         cudagraph_stats = None
         np1_plan = None
+        hfork = None  # K31_SG_TAIL hfork branch (composite captures only)
         if not dummy_run:
             assert batch_req_state is not None
             if self.adaptive_verification is not None and self.pcp_manager is None:
@@ -2154,6 +2458,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch = np1_plan.input_batch
                 block_tables = np1_plan.block_tables
                 slot_mappings = np1_plan.slot_mappings
+                if drs_tail_flag("hfork"):
+                    # K31_SG_TAIL hfork: the attention-metadata launches below read
+                    # only what the K31_NP1 kernel wrote, not the Mamba pre-copy:
+                    # run them on a branch from here, joined before the forward.
+                    hfork = self._sg_hfork_stream()
+                    hfork.wait_stream(torch.cuda.current_stream())
+                    drs_tail_engaged("hfork", "metadata branch")
                 self.model_state.np1_precopy(input_batch)
             else:
                 input_batch = self.prepare_inputs(
@@ -2299,25 +2610,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ]
             if np1_plan is not None:
                 np1_set(np1_plan)
+            hctx = (
+                torch.cuda.stream(hfork) if hfork is not None else contextlib.nullcontext()
+            )
             try:
-                attn_metadata = self.model_state.prepare_attn(
-                    input_batch,
-                    batch_desc.cg_mode,
-                    block_tables,
-                    slot_mappings,
-                    attn_groups,
-                    self.kv_cache_config,
-                    # FULL replay reads capture-time metadata buffers. Re-stage
-                    # them from the zeroed dummy block tables instead of retaining
-                    # state indices from the previous real batch.
-                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
-                )
+                with hctx:
+                    attn_metadata = self.model_state.prepare_attn(
+                        input_batch,
+                        batch_desc.cg_mode,
+                        block_tables,
+                        slot_mappings,
+                        attn_groups,
+                        self.kv_cache_config,
+                        # FULL replay reads capture-time metadata buffers. Re-stage
+                        # them from the zeroed dummy block tables instead of retaining
+                        # state indices from the previous real batch.
+                        for_capture=dummy_run
+                        and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                    )
             finally:
                 if np1_plan is not None:
                     np1_set(None)
+                if hfork is not None:
+                    torch.cuda.current_stream().wait_stream(hfork)
             if np1_plan is not None:
                 self._np1.finish(self, np1_plan, input_batch)
 
+        self._join_step_prep()
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2381,9 +2700,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
+        num_eplb_tokens = input_batch.num_tokens
+        if (
+            os.environ.get("K31_EPLB_DECODE_ONLY") == "1"
+            and input_batch.num_tokens > input_batch.num_reqs * self.decode_query_len
+        ):
+            # Opt-in (K31_EPLB_DECODE_ONLY=1): steps that carry prefill rows record no
+            # expert load, so the EPLB window (and placement) follows decode / verify
+            # routing; prefill token counts would otherwise dominate it.
+            num_eplb_tokens = 0
         self.eplb.prepare_forward(
             self.model_config,
-            input_batch.num_tokens,
+            num_eplb_tokens,
             ubatch_slices,
             input_batch.has_prefill,
         )
@@ -2399,10 +2727,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
             assert self.cudagraph_manager is not None
-            self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
-            )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            if not self._drs_capturing:  # K31_DRS calls it around its launch
+                self.kv_connector.pre_forward(
+                    scheduler_output, input_batch, attn_metadata=attn_metadata
+                )
+            if getattr(self.cudagraph_manager, "_moon_graph", None) is not None:
+                model_output = self.cudagraph_manager.run_fullgraph(
+                    batch_desc, input_batch=input_batch
+                )
+            else:
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2443,7 +2777,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
 
-        self.kv_connector.finish_forward()
+        if not self._drs_capturing:
+            self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2489,6 +2824,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
         )
+        if _k31_ab.ENABLED:
+            # P14 (b): the arm of the forward this state carries (sample_tokens pins it)
+            self._k31_ab_pin = (self.execute_model_state, _k31_ab.step_arm())
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: return IntermediateTensors for sending. The first
@@ -2510,9 +2848,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
+        if self._drs_pending is not None:
+            assert self._drs is not None and grammar_output is None
+            return self._drs.run(self, grammar_output)
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
+        if _k31_ab.ENABLED:
+            # P14 (b): eager K31_AB reads of this step (HeadGather, drafter context
+            # fork) and the drafter replays follow the arm its forward ran.
+            st_arm = getattr(self, "_k31_ab_pin", (None, None))
+            if st_arm[0] is self.execute_model_state:
+                _k31_ab.pin(st_arm[1])
 
         input_batch = self.execute_model_state.input_batch
         attn_metadata = self.execute_model_state.attn_metadata
@@ -2525,6 +2872,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         self.execute_model_state = None
+        if self._prep_overlap:
+            self._prep_last_batch = input_batch
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: hidden_states is None because this rank produced
@@ -2559,6 +2908,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        # K31_DRF_CTX_EARLY (default 0; K31_AB-readable, decided per step
+        # on the host): 1 forks the drafter context step at the end of the target
+        # FULL graph (before the verify lm_head, so the lm_head is cover too) and
+        # also at DP > 1, where stock runs it eagerly on the main stream before the
+        # draft graph. Same side-stream graph, same inputs (aux states, slots), same
+        # join (propose); only the fork moves earlier by the lm_head.
+        ctx_early = _drf_ctx_early()
         if (
             getattr(self.speculator, "_early_ctx_mode", 0)
             and self._early_ctx_target_full
@@ -2566,14 +2922,52 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and input_batch.num_draft_tokens > 0
             and aux_hidden_states
             and self.pcp_manager is None
-            and self.dp_size == 1
+            and (self.dp_size == 1 or ctx_early)
         ):
-            # Started by the target logits gather hook (end of the lm_head GEMM).
-            self._early_ctx_install_hook()
             self._early_ctx_pending = (input_batch, aux_hidden_states)
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+            defer = getattr(self.model_state, "defer_to_logits_input", None)
+            if (
+                ctx_early
+                and defer is not None
+                and defer(
+                    dp_sync_state,
+                    functools.partial(self._early_ctx_fire, before_sampling=True),
+                )
+            ):
+                pass  # K31_DRF_CTX_LMHEAD_FIRST: the lm_head forks it
+            elif ctx_early:
+                # Fork now: the current stream is at the end of the target graph.
+                with use_workspace_lane(self._draft_workspace_lane):
+                    launched = self.speculator.early_ctx_launch(  # type: ignore[attr-defined]
+                        input_batch,
+                        aux_hidden_states,
+                        allow_direct=self._can_fuse_draft_counts(input_batch),
+                    )
+                self._early_ctx_pending = None
+                if launched:
+                    from vllm.v1.worker.gpu import k31_ab
+
+                    k31_ab.note("drf_ctx_early")
+                    if not getattr(self, "_drf_ctx_early_logged", False):
+                        self._drf_ctx_early_logged = True
+                        logger.info(
+                            "K31_DRF_CTX_EARLY engaged: drafter context step forked "
+                            "at the target end (dp_size %d, %d requests)",
+                            self.dp_size,
+                            input_batch.num_reqs,
+                        )
+            else:
+                # Started by the target logits gather hook (end of the lm_head GEMM).
+                self._early_ctx_install_hook()
+        # K31_LMHEAD_TP4: the model state reads this step's DP agreement while
+        # it computes the sample logits (cleared after, so no other logits call sees it).
+        self.model_state.sample_dp_sync_state = dp_sync_state
+        try:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
+        finally:
+            self.model_state.sample_dp_sync_state = None
         if self._early_ctx_pending is not None:  # the hook did not run: start it now
             self._early_ctx_fire()
 
@@ -2618,9 +3012,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, FieldCaptureContext(hidden_states=hidden_states)
             )
 
-        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
-        )
+        packed_counts = getattr(sampler_output, "draft_counts", None)
+        if packed_counts is None:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                self._get_num_drafted_and_verified(input_batch)
+            )
+        else:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                packed_counts.unbind(0)
+            )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2681,6 +3081,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            # K31_SG_TAIL pctx (STEPGLUE-4): per-request word, frozen at its first step.
+            self.speculator._pctx_on = "pctx" in self._sg_flags
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2737,15 +3139,54 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)
 
+        join_eager = getattr(self.model_state, "join_eager_commit", None)
+        if join_eager is not None:
+            join_eager()
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+        if _drs_mod.DUMP is not None and input_batch.num_draft_tokens > 0:
+            _drs_mod.DUMP.mark(self, input_batch, "stock")
 
         if self.speculator is not None and self.kv_connector.requires_step_completion:
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)
+
+    def _can_fuse_draft_counts(self, batch: InputBatch) -> bool:
+        # Normal, unsharded K=5 rejection only. DRS handles counters separately.
+        if (
+            batch.num_reqs != 2
+            or 2 not in getattr(self.speculator, "_direct_context_graphs", {})
+            or self._drs_capturing
+            or getattr(self, "_k31_peer_verifier", None) is not None
+            or self.batch_sharder is not None
+            or type(self.rejection_sampler) is not RejectionSampler
+            or self.rejection_sampler.sampler.req_states is not self.req_states
+            or self.pp_handler is not None
+            or not getattr(self.speculator, "_early_ctx_mode", 0)
+            or self.dcp_size != 8
+            or getattr(self.speculator, "dcp_size", 0) != 1
+            or self.model_state.num_new_sampled_tokens_per_step != 1
+            or batch.num_draft_tokens_per_req is None
+        ):
+            return False
+        ids, cu = batch.idx_mapping, batch.cu_num_logits
+        bank = self.req_states.draft_tokens
+        return (
+            ids.shape == (batch.num_reqs,)
+            and cu.shape == (batch.num_reqs + 1,)
+            and bank.ndim == 2
+            and bank.shape[1] == 5
+            and bank.is_cuda
+            and bank.device == ids.device == cu.device
+            and bank.dtype == ids.dtype == torch.int64
+            and cu.dtype == torch.int32
+            and bank.is_contiguous()
+            and ids.is_contiguous()
+            and cu.is_contiguous()
+        )
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
@@ -3586,6 +4027,8 @@ class _Np1Runner:
                 copies["positions"][0] += 1  # negative control: must be caught
             return plan
         bt._num_dirty_rows = nreq
+        if runner._drs is not None:  # K31_DRS keeps the captured arena
+            runner._np1_last_tensors = tensors
         plan = _Np1Plan(
             lay.claims(runner, nreq, tensors["idx"].data_ptr()), tensors, False
         )

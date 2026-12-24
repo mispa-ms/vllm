@@ -256,6 +256,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def __del__(self):
         self.shutdown()
 
+    def on_kv_cache_ready(self) -> None:
+        worker = getattr(self, "connector_worker", None)
+        if worker is not None:
+            worker.on_kv_cache_ready()
+
     # ============================================================
     # Scheduler-side methods
     # ============================================================

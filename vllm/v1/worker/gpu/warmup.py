@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+import math
 import sys
 from array import array
 from collections.abc import Callable, Generator, Sequence
@@ -27,7 +28,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
+    get_reusable_prefix_length,
+    is_mamba_prefill_checkpoint_valid,
+)
 from vllm.v1.request import Request
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
@@ -569,6 +574,152 @@ def run_context_prefill_warmup(
     return True
 
 
+# A checkpoint offset that is a multiple of this satisfies every KDA/Mamba
+# prefill backend's alignment (FlashKDA 16, FlashInfer 32/64/128, FLA chunk 64).
+_CHECKPOINT_WARMUP_OFFSET_MULTIPLE = 64
+
+
+def _mamba_checkpoint_groups(model_runner: GPUModelRunner) -> list[int]:
+    """KV cache groups whose prefill chunks can export a detached checkpoint."""
+    return [
+        group_id
+        for group_id, group in enumerate(model_runner.kv_cache_config.kv_cache_groups)
+        if isinstance(params := group.manager_config.params, MambaManager.Params)
+        and params.enable_prefix_caching
+        and params.num_prefill_checkpoint_blocks > 0
+        and params.prefill_checkpoint_alignment is not None
+    ]
+
+
+def _mamba_checkpoint_prefill_shape(
+    model_runner: GPUModelRunner, group_ids: list[int]
+) -> tuple[int, int, int] | None:
+    """`(context_len, query_len, checkpoint_offset)` of one prefill chunk that
+    exports a Mamba/KDA internal prefill checkpoint, or None when none can.
+
+    Prefill checkpoints are written only by chunks that resume from cached
+    context and cross a reusable-prefix boundary (`MambaPrefillCheckpointBuilder`),
+    a step no warmup starting from an empty prefix reaches. Their kernels (the
+    checkpoint variant of the KDA prefill and `store_cache_checkpoints_kernel`)
+    then JIT-compile on the first such chunk each rank serves; under DP/EP every
+    rank waits on the compiling one (k31mt run A2: 9 x ~20 s P-wide stalls).
+    The position follows `MambaManager._select_prefill_checkpoint`.
+    """
+    vllm_config = model_runner.vllm_config
+    cache_config = vllm_config.cache_config
+    hash_block_size = cache_config.hash_block_size
+    alignment_tokens = cache_config.cache_hit_alignment_tokens
+    if (
+        not cache_config.enable_prefix_caching
+        or hash_block_size is None
+        or alignment_tokens is None
+        or not group_ids
+    ):
+        return None
+    groups = model_runner.kv_cache_config.kv_cache_groups
+    checkpoint_alignment = _CHECKPOINT_WARMUP_OFFSET_MULTIPLE
+    for group_id in group_ids:
+        params = groups[group_id].manager_config.params
+        checkpoint_alignment = math.lcm(
+            checkpoint_alignment, params.prefill_checkpoint_alignment
+        )
+    max_query = min(
+        model_runner.scheduler_config.max_num_batched_tokens,
+        model_runner.max_model_len,
+    )
+    query_lens = [q for q in (256, 512, 1024, 2048, 4096, 8192) if q <= max_query]
+    # Contexts are hash-block aligned (a resumed chunk starts on a hash block).
+    max_context = 2 * max(groups[g].block_size for g in group_ids) + hash_block_size
+    for query_len in query_lens:
+        for context_len in range(hash_block_size, max_context, hash_block_size):
+            seq_len = context_len + query_len
+            if seq_len + 1 >= model_runner.max_model_len:
+                break
+            position = get_reusable_prefix_length(
+                seq_len, vllm_config.num_hash_lookahead_tokens, alignment_tokens
+            )
+            if is_mamba_prefill_checkpoint_valid(
+                context_len, seq_len, position, hash_block_size, checkpoint_alignment
+            ):
+                return context_len, query_len, position - context_len
+    return None
+
+
+def run_mamba_checkpoint_prefill_warmup(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+) -> bool:
+    """Run one prefill chunk that exports a Mamba/KDA prefill checkpoint, so its
+    kernels compile at startup instead of on the first served chunk.
+
+    Every rank derives the same shape from the shared config, so DP/PP ranks
+    run matching forwards. The step writes only warmup blocks.
+    """
+    if model_runner.is_pooling_model or model_runner.is_encoder_decoder:
+        return False
+    group_ids = _mamba_checkpoint_groups(model_runner)
+    shape = _mamba_checkpoint_prefill_shape(model_runner, group_ids)
+    if shape is None:
+        return False
+    context_len, query_len, checkpoint_offset = shape
+
+    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    block_count = _warmup_block_counter(model_runner)
+    block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
+    # One more block per checkpoint group: the detached checkpoint's.
+    for group_id in group_ids:
+        block_counts[group_id] += 1
+    blocks = _WarmupBlockIds(model_runner)
+    if blocks.num_reqs_fitting(block_counts) < 1:
+        return False
+    blocks.ensure(1, block_counts)
+    block_ids = blocks.alloc(block_counts)
+    checkpoint_block_ids = {g: block_ids[g].pop() for g in group_ids}
+
+    req_id = "_mamba_checkpoint_warmup_0_"
+    token_ids = _warmup_token_ids(model_runner, context_len + query_len)
+    prefill_output = SchedulerOutput.make_empty()
+    prefill_output.num_spec_tokens_to_schedule = (
+        model_runner.vllm_config.num_scheduled_spec_tokens
+    )
+    prefill_output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=token_ids,
+            mm_features=[],
+            sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            pooling_params=None,
+            packed_block_ids=block_ids,
+            num_computed_tokens=context_len,
+            lora_request=None,
+            prefill_token_ids=token_ids,
+        )
+    ]
+    prefill_output.num_scheduled_tokens = {req_id: query_len}
+    prefill_output.total_num_scheduled_tokens = query_len
+    prefill_output.mamba_prefill_checkpoints = {
+        g: {req_id: (checkpoint_offset, block_id)}
+        for g, block_id in checkpoint_block_ids.items()
+    }
+
+    cleanup_output = SchedulerOutput.make_empty()
+    cleanup_output.finished_req_ids = {req_id}
+
+    model_runner.kv_connector.set_disabled(True)
+    try:
+        _run_step(worker_execute_model, worker_sample_tokens, prefill_output)
+        _run_step(worker_execute_model, None, cleanup_output)
+    finally:
+        model_runner.kv_connector.set_disabled(False)
+    logger.info(
+        "Mamba prefill-checkpoint warmup: context %d + query %d tokens",
+        context_len,
+        query_len,
+    )
+    return True
+
+
 @contextmanager
 def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
     """Record how far a sizing step grows torch's reservation from an emptied
@@ -686,6 +837,10 @@ def warmup_kernels(
     """
     with _fixed_draft_counts(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+        # Compile the prefill-checkpoint kernels before serving.
+        run_mamba_checkpoint_prefill_warmup(
+            model_runner, worker_execute_model, worker_sample_tokens
+        )
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:
             # Greedy batches skip logits processing, so rejection kernels
@@ -922,3 +1077,77 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
+
+
+def run_captured_decode_steps(
+    worker: Any,
+    req_id: str,
+    sampling_params: SamplingParams,
+    prompt_len: int,
+    num_steps: int,
+) -> None:
+    """Prefill one request and run `num_steps` uniform speculative decode steps
+    through the captured graphs."""
+    model_runner = worker.model_runner
+    query_len = model_runner.decode_query_len
+    num_spec_steps = model_runner.num_speculative_steps
+    groups = model_runner.kv_cache_config.kv_cache_groups
+    block_count = _warmup_block_counter(model_runner)
+    blocks = _WarmupBlockIds(model_runner)
+    blocks.ensure(
+        1, [block_count(prompt_len + num_steps * query_len, g) for g in groups]
+    )
+    held = [block_count(prompt_len, g) for g in groups]
+    prompt = _warmup_token_ids(model_runner, prompt_len)
+
+    output = SchedulerOutput.make_empty()
+    output.num_spec_tokens_to_schedule = num_spec_steps
+    output.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            Request(req_id, prompt, sampling_params, None),
+            packed_block_ids=blocks.alloc(held),
+            prefill_token_ids=prompt,
+        )
+    ]
+    output.num_scheduled_tokens = {req_id: prompt_len}
+    output.total_num_scheduled_tokens = prompt_len
+    _run_step(worker.execute_model, worker.sample_tokens, output)
+
+    for num_computed in range(
+        prompt_len, prompt_len + num_steps * query_len, query_len
+    ):
+        needed = [block_count(num_computed + query_len, g) for g in groups]
+        added = [n - h for n, h in zip(needed, held)]
+        held = needed
+        cached = CachedRequestData.make_empty()
+        cached.req_ids = [req_id]
+        cached.num_computed_tokens = [num_computed]
+        cached.num_output_tokens = [1]
+        cached.new_block_ids = [blocks.alloc(added) if any(added) else None]
+        output = SchedulerOutput.make_empty()
+        output.num_spec_tokens_to_schedule = num_spec_steps
+        output.scheduled_cached_reqs = cached
+        output.num_scheduled_tokens = {req_id: query_len}
+        output.scheduled_spec_decode_tokens = {req_id: [0] * num_spec_steps}
+        output.total_num_scheduled_tokens = query_len
+        _run_step(worker.execute_model, worker.sample_tokens, output)
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {req_id}
+    worker.execute_model(output)
+
+
+def run_np1_warmup(worker: Any) -> None:
+    """Compile the K31_NP1 kernel: only decode steps in a captured graph run it."""
+    model_runner = worker.model_runner
+    if model_runner.num_speculative_steps <= 0 or model_runner.use_pp:
+        return
+    prompt_len = 8 * model_runner.decode_query_len
+    model_runner.kv_connector.set_disabled(True)
+    try:
+        run_captured_decode_steps(
+            worker, "_np1_warmup", SamplingParams(max_tokens=prompt_len), prompt_len, 2
+        )
+        model_runner.speculator.reset_state()
+    finally:
+        model_runner.kv_connector.set_disabled(False)

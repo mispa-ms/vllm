@@ -192,7 +192,7 @@ class GatherOwner:
         f = chunk * THREADS + tid
         if f < self.frags:
             base = box.iterator + i * OUT + f * 8
-            got = poll(base, 0, 1)
+            got = poll(base, 0, 1, site="node_x.gather")
             store_words(at(out, i, f * 8), tuple(got[0, k] for k in range(4)))
             rearm(base)
         # Lamport: the poll is the barrier; order the exit only
@@ -273,7 +273,7 @@ class GatherQuantRows:
         if f < self.frags:
             src = (j // rows) * self.cap + j % rows
             base = box.iterator + src * self.width + f * 8
-            got = poll(base, 0, 1)
+            got = poll(base, 0, 1, site="node_x.owner")
             w = tuple(got[0, k] for k in range(4))
             m = _mag8(w[0], w[1], w[2], w[3])
             m = _umax(m, cute.arch.shuffle_sync_bfly(m, 1))
@@ -420,7 +420,8 @@ class NodeShardedInProj:
         self.obox.view(torch.int32).fill_(-0x80000000)
         torch.accelerator.synchronize(device)
         torch.distributed.barrier(group=group)
-        index = torch.device(device).index
+        index = self.index = torch.device(device).index
+        self.c_g = None  # BF16 all_gather, compiled on first use
         self.c_pub = compile_publish(index, H, members)
         self.c_gq = compile_gather_quant(index, H, cap, members)
         self.c_sc = compile_scatter(index, members)
@@ -456,6 +457,17 @@ class NodeShardedInProj:
         )
         return codes, scales
 
+    def all_gather(self, parity, x, out):
+        """Rows x [S, 7168] -> out [P * S, 7168] BF16 of every member's rows (the
+        BF16 in_proj's GEMM operand)."""
+        if self.c_g is None:
+            self.c_g = compile_gather(self.index, H, self.cap, self.p)
+        v = self.views[parity]
+        s = self._s(x)
+        self.c_pub(_view(x), v["xpeers"], Int32(self.member * self.cap), s)
+        self.c_g(v["xbox"], _view(out), Int32(x.shape[0]), s)
+        return out
+
     def scatter(self, parity, y, rows, projected):
         """Rows y [P * S, shard] -> projected [S, 49376] (this member's rows, TP1
         layout)."""
@@ -464,3 +476,356 @@ class NodeShardedInProj:
         self.c_sc(_view(y), v["opeers"], Int32(rows), Int32(self.member), s)
         self.c_go(v["obox"], _view(projected), s)
         return projected
+
+
+# --- R2d o_proj node reduce-scatter ------------
+
+
+# ------------------------------------------------------------------------------ R2d: row-parallel reduce-scatter
+# A row-parallel GEMM over the node (each member: its K slice for all P * S node rows, e.g. the KDA o_proj over its 24
+# heads) leaves P partial rows per output row; each owner needs the sum of its S rows. Lamport: members peer-store
+# their partial rows into slot (member * cap + i) of the owner's mailbox; the owner polls the P fragments of each
+# 16-byte column group, sums them in FP32 in member order (one BF16 rounding, the same on every owner) and re-arms.
+from .primitives import add_rn, pack_pair, unpack_bf16  # noqa: E402
+
+
+class ScatterRowsToOwner:
+    """P [members * S, W] -> row (member * cap + j % S) of owner (j // S)'s reduce mailbox [members * cap, W]."""
+
+    def __init__(self, width, cap):
+        self.width, self.cap = width, cap
+        self.frags = width // 8
+        self.chunks = -(-self.frags // THREADS)
+
+    @cute.jit
+    def __call__(self, y: cute.Tensor, peers: cute.Tensor, rows: Int32, member: Int32, stream: _cuda.CUstream):
+        self.kernel(y, peers, rows, member).launch(grid=(y.shape[0], self.chunks, 1), block=(THREADS, 1, 1),
+                                                   stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, y: cute.Tensor, peers: cute.Tensor, rows: Int32, member: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        j, chunk, _ = cute.arch.block_idx()
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()  # readers poll while we store
+        f = chunk * THREADS + tid
+        if f < self.frags:
+            owner, i = j // rows, j % rows
+            got = load_vector(at(y, j, f * 8))
+            words = tuple(no_neg_zero(got[k]) for k in range(4))
+            dest = ((Int64(member) * self.cap + i) * self.width + f * 8) * 2
+            store_relaxed(Int64(peers[owner]) + dest, words)
+
+
+class GatherSum:
+    """Reduce mailbox [members * cap, W] -> out [S, W] = sum over members (in order) in FP32, one BF16 rounding."""
+
+    def __init__(self, width, cap, members):
+        self.width, self.cap, self.members = width, cap, members
+        self.frags = width // 8
+        self.chunks = -(-self.frags // THREADS)
+
+    @cute.jit
+    def __call__(self, box: cute.Tensor, out: cute.Tensor, stream: _cuda.CUstream):
+        self.kernel(box, out).launch(grid=(out.shape[0], self.chunks, 1), block=(THREADS, 1, 1),
+                                     stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, box: cute.Tensor, out: cute.Tensor):
+        tid, _, _ = cute.arch.thread_idx()
+        i, chunk, _ = cute.arch.block_idx()
+        f = chunk * THREADS + tid
+        if f < self.frags:
+            base = box.iterator + i * self.width + f * 8
+            got = poll(base, self.cap * self.width, self.members)
+            res = []
+            for k in cutlass.range_constexpr(4):
+                lo, hi = unpack_bf16(got[0, k])
+                for p in cutlass.range_constexpr(1, self.members):
+                    l2, h2 = unpack_bf16(got[p, k])
+                    lo = add_rn(lo, l2)
+                    hi = add_rn(hi, h2)
+                res.append(pack_pair(lo, hi, policy=None))
+            store_words(at(out, i, f * 8), tuple(res))
+            for p in cutlass.range_constexpr(self.members):
+                rearm(base + p * self.cap * self.width)
+        cute.arch.griddepcontrol_wait()       # Lamport: the poll is the barrier; order the exit only
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_scatter_rows(device_index, width, cap, members):
+    from .host import fake
+
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(ScatterRowsToOwner(width, cap), _rows(width), fake((members,), None, torch.int64),
+                            Int32(1), Int32(0), s, options=f"--gpu-arch={_arch(device_index)}")
+
+
+@functools.cache
+def compile_gather_sum(device_index, width, cap, members):
+    from .host import fake
+
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(GatherSum(width, cap, members), fake((members * cap, width)), _rows(width), s,
+                            options=f"--gpu-arch={_arch(device_index)}")
+
+
+class NodeReduceScatter:
+    """R2d's o_proj reduce-scatter over one node group (collective build, `slots` alternating parities)."""
+
+    def __init__(self, group, device, members, member, width=H, cap=128, slots=2):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from ...symm import peer_rendezvous
+        from .host import to_cute
+
+        self.p, self.member, self.cap, self.width = members, member, cap, width
+        self.box = symm_mem.empty((slots, members * cap, width), dtype=torch.bfloat16, device=device)
+        h = peer_rendezvous(self.box, group)
+        bs = self.box[0].numel() * 2
+        self.peers = torch.tensor([[int(b) + q * bs for b in h.buffer_ptrs] for q in range(slots)], dtype=torch.int64,
+                                  device=device)
+        self.box.view(torch.int32).fill_(-0x80000000)
+        torch.accelerator.synchronize(device)
+        torch.distributed.barrier(group=group)
+        index = torch.device(device).index
+        self.c_sc = compile_scatter_rows(index, width, cap, members)
+        self.c_gs = compile_gather_sum(index, width, cap, members)
+        self.views = {q: (to_cute(self.box[q]), to_cute(self.peers[q])) for q in range(slots)}
+
+    def reduce_scatter(self, parity, partial, rows, out):
+        """partial [P * S, W] (this member's) -> out [S, W] = sum of every member's partial rows for this owner."""
+        box, peers = self.views[parity]
+        s = _cuda.CUstream(torch.cuda.current_stream(partial.device).cuda_stream)
+        self.c_sc(_view(partial), peers, Int32(rows), Int32(self.member), s)
+        self.c_gs(box, _view(out), s)
+        return out
+
+
+# --- DEC-K2 counter wait (node_x WaitArrivals) --------------
+@asm(Uint32)
+def _acquire_sys(address):
+    return "ld.acquire.sys.global.u32 $0,[$1];", "=r,l,~{memory}", (address,)
+
+
+@asm(Uint32)
+def _load_u32(address):
+    return "ld.global.u32 $0,[$1];", "=r,l,~{memory}", (address,)
+
+
+@asm()
+def _store_u32(address, value):
+    return "st.global.u32 [$0],$1;", "l,r,~{memory}", (address, Uint32(value))
+
+
+class WaitArrivals:
+    """1 thread: expected[0] += arrivals; spin until (counter - expected) >= 0 (wrap-safe)."""
+
+    @cute.jit
+    def __call__(self, counter: Int64, expected: Int64, arrivals: Int32, stream: _cuda.CUstream):
+        self.kernel(counter, expected, arrivals).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream,
+                                                        use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, counter: Int64, expected: Int64, arrivals: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        cute.arch.griddepcontrol_wait()
+        if tid == 0:
+            target = _load_u32(expected) + Uint32(arrivals)
+            _store_u32(expected, target)
+            got = _acquire_sys(counter)
+            while Int32(got - target) < 0:
+                got = _acquire_sys(counter)
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_wait(device_index):
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(WaitArrivals(), Int64(0), Int64(0), Int32(1), s,
+                            options=f"--gpu-arch={_arch(device_index)}")
+
+
+# --- node row exchange for node-TP4 MLA / L0 (node_x R2c) -------
+class GatherRows:
+    """Mailbox slot [members * cap, W] -> X [members * S, W] (row j = member (j // S)'s row j % S), re-armed."""
+
+    def __init__(self, width, cap):
+        self.width, self.cap = width, cap
+        self.frags = width // 8
+        self.chunks = -(-self.frags // THREADS)
+
+    @cute.jit
+    def __call__(self, box: cute.Tensor, out: cute.Tensor, rows: Int32, stream: _cuda.CUstream):
+        self.kernel(box, out, rows).launch(grid=(out.shape[0], self.chunks, 1), block=(THREADS, 1, 1),
+                                           stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, box: cute.Tensor, out: cute.Tensor, rows: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        j, chunk, _ = cute.arch.block_idx()
+        f = chunk * THREADS + tid
+        if f < self.frags:
+            src = (j // rows) * self.cap + j % rows
+            base = box.iterator + src * self.width + f * 8
+            got = poll(base, 0, 1)
+            store_words(at(out, j, f * 8), tuple(got[0, k] for k in range(4)))
+            rearm(base)
+        cute.arch.griddepcontrol_wait()       # Lamport: the poll is the barrier; order the exit only
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_gather(device_index, width, cap, members):
+    from .host import fake
+
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(GatherRows(width, cap), fake((members * cap, width)), _rows(width), Int32(1), s,
+                            options=f"--gpu-arch={_arch(device_index)}")
+
+
+class ScatterCols:
+    """Y [members * S, Wc] (this member's column block of a column-parallel GEMM) -> row i of owner (j // S)'s mailbox
+    [cap, Wc * members] at columns [member * Wc, (member + 1) * Wc). One CTA per (row, 128-fragment chunk)."""
+
+    def __init__(self, width, members):
+        self.width, self.members = width, members
+        self.frags = width // 8
+        self.chunks = -(-self.frags // THREADS)
+
+    @cute.jit
+    def __call__(self, y: cute.Tensor, peers: cute.Tensor, rows: Int32, member: Int32, stream: _cuda.CUstream):
+        self.kernel(y, peers, rows, member).launch(grid=(y.shape[0], self.chunks, 1), block=(THREADS, 1, 1),
+                                                   stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, y: cute.Tensor, peers: cute.Tensor, rows: Int32, member: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        j, chunk, _ = cute.arch.block_idx()
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()  # readers poll while we store
+        f = chunk * THREADS + tid
+        if f < self.frags:
+            owner, i = j // rows, j % rows
+            got = load_vector(at(y, j, f * 8))
+            words = tuple(no_neg_zero(got[k]) for k in range(4))
+            dest = (Int64(i) * (self.width * self.members) + member * self.width + f * 8) * 2
+            store_relaxed(Int64(peers[owner]) + dest, words)
+
+
+class GatherBox:
+    """Mailbox slot [cap, W] -> out [S, W] (rows [0, S)), re-armed."""
+
+    def __init__(self, width):
+        self.width = width
+        self.frags = width // 8
+        self.chunks = -(-self.frags // THREADS)
+
+    @cute.jit
+    def __call__(self, box: cute.Tensor, out: cute.Tensor, stream: _cuda.CUstream):
+        self.kernel(box, out).launch(grid=(out.shape[0], self.chunks, 1), block=(THREADS, 1, 1), stream=stream,
+                                     use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, box: cute.Tensor, out: cute.Tensor):
+        tid, _, _ = cute.arch.thread_idx()
+        i, chunk, _ = cute.arch.block_idx()
+        f = chunk * THREADS + tid
+        if f < self.frags:
+            base = box.iterator + i * self.width + f * 8
+            got = poll(base, 0, 1)
+            store_words(at(out, i, f * 8), tuple(got[0, k] for k in range(4)))
+            rearm(base)
+        cute.arch.griddepcontrol_wait()       # Lamport: the poll is the barrier; order the exit only
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_scatter_cols(device_index, width, members):
+    from .host import fake
+
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(ScatterCols(width, members), _rows(width), fake((members,), None, torch.int64), Int32(1),
+                            Int32(0), s, options=f"--gpu-arch={_arch(device_index)}")
+
+
+@functools.cache
+def compile_gather_box(device_index, width, cap):
+    from .host import fake
+
+    with torch.cuda.device(device_index):
+        s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute.compile(GatherBox(width), fake((cap, width)), _rows(width), s,
+                            options=f"--gpu-arch={_arch(device_index)}")
+
+
+class NodeRowExchange:
+    """Generic node-group exchanges for a column-parallel pair of GEMMs (R2c, the shared expert):
+    all_gather(x [S, Wx]) -> [P*S, Wx] and all_gather_quant (MXFP8 codes + swizzled scales);
+    scatter_cols(y [P*S, Wc]) -> owner rows [S, P*Wc]. Collective at build (every member, same order)."""
+
+    def __init__(self, group, device, members, member, widths, out_width, cap=128):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from ...symm import peer_rendezvous
+        from .host import to_cute
+
+        self.p, self.member, self.cap, self.out_width = members, member, cap, out_width
+        index = torch.device(device).index
+        self.x = {}
+        for w in widths:
+            box = symm_mem.empty((2, members * cap, w), dtype=torch.bfloat16, device=device)
+            h = peer_rendezvous(box, group)
+            size = box[0].numel() * 2
+            peers = [torch.tensor([int(b) + q * size for b in h.buffer_ptrs], dtype=torch.int64, device=device)
+                     for q in range(2)]
+            box.view(torch.int32).fill_(-0x80000000)
+            self.x[w] = dict(box=box, peers=peers, views={q: (to_cute(box[q]), to_cute(peers[q])) for q in range(2)},
+                             pub=compile_publish(index, w, members), gq=compile_gather_quant(index, w, cap, members),
+                             g=compile_gather(index, w, cap, members))
+        self.obox = symm_mem.empty((2, cap, out_width), dtype=torch.bfloat16, device=device)
+        ho = peer_rendezvous(self.obox, group)
+        size = self.obox[0].numel() * 2
+        self.opeers = [torch.tensor([int(b) + q * size for b in ho.buffer_ptrs], dtype=torch.int64, device=device)
+                       for q in range(2)]
+        self.obox.view(torch.int32).fill_(-0x80000000)
+        self.oviews = {q: (to_cute(self.obox[q]), to_cute(self.opeers[q])) for q in range(2)}
+        self.c_sc = compile_scatter_cols(index, out_width // members, members)
+        self.c_go = compile_gather_box(index, out_width, cap)
+        torch.accelerator.synchronize(device)
+        torch.distributed.barrier(group=group)
+
+    def _s(self, t):
+        return _cuda.CUstream(torch.cuda.current_stream(t.device).cuda_stream)
+
+    def all_gather(self, parity, x, out):
+        e = self.x[x.shape[1]]
+        box, peers = e["views"][parity]
+        s = self._s(x)
+        e["pub"](_view(x), peers, Int32(self.member * self.cap), s)
+        e["g"](box, _view(out), Int32(x.shape[0]), s)
+        return out
+
+    def all_gather_quant(self, parity, x, codes, scales):
+        from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute_dynamic
+
+        e = self.x[x.shape[1]]
+        box, peers = e["views"][parity]
+        s = self._s(x)
+        e["pub"](_view(x), peers, Int32(self.member * self.cap), s)
+        e["gq"](box, _view(codes), to_cute_dynamic(scales, 16, divisibility=1), Int32(x.shape[0]), s)
+        return codes, scales
+
+    def scatter_cols(self, parity, y, rows, out):
+        box, peers = self.oviews[parity]
+        s = self._s(y)
+        self.c_sc(_view(y), peers, Int32(rows), Int32(self.member), s)
+        self.c_go(box, _view(out), s)
+        return out

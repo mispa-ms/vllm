@@ -20,6 +20,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
         KDARecoverSSMCommitContext,
     )
+
+logger = init_logger(__name__)
 
 
 @cache
@@ -368,6 +371,38 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             )
         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
         self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
+        # DUMMY-FIX (K31_KDA_SPEC_SLOT_PAD, default 1; the reference tree
+        # f696ff3aa6): with prefix caching the state indices are the precomputed
+        # aligned table, one row per request with 1 + num_speculative_blocks
+        # contiguous slots. With fewer slots than the spec-decode path addresses
+        # (VLLM_K31_P_SPEC0 drops the per-draft scratch blocks: 1 slot vs
+        # num_spec + 1), slot j of row r would alias row r + j: the staging kernel
+        # and fused_recurrent_kda address slot j at row * stride(0) + j. A
+        # spec-shaped step (on a P_SPEC0 pool only the DP-lockstep dummy, uniform
+        # 1 + num_spec rows) would then read and write the KDA state blocks of
+        # other requests. Pad the spec view to num_spec + 1 slots with the null
+        # block instead; real rows (one token) only address slot 0, so this is
+        # bitwise-neutral. Inert unless the pool has fewer slots.
+        self._k31_spec_pad_buf: torch.Tensor | None = None
+        if (
+            __import__("os").environ.get("K31_KDA_SPEC_SLOT_PAD", "1") != "0"
+            and self.use_spec_decode
+            and vllm_config.cache_config.enable_prefix_caching
+            and 1 + self.num_speculative_blocks < self.spec_state_slots
+        ):
+            self._k31_spec_pad_buf = torch.full(
+                (vllm_config.scheduler_config.max_num_seqs, self.spec_state_slots),
+                NULL_BLOCK_ID,
+                dtype=torch.int32,
+                device=device,
+            )
+            logger.info_once(
+                "K31_KDA_SPEC_SLOT_PAD: aligned KDA state rows carry %d slot(s), "
+                "the spec-decode path addresses %d: padding the spec view with "
+                "the null block",
+                1 + self.num_speculative_blocks,
+                self.spec_state_slots,
+            )
         self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
         self.recoverssm_context: KDARecoverSSMCommitContext | None = None
         if self.use_recoverssm:
@@ -501,45 +536,68 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             assert spec_sequence_masks_cpu is not None
             assert num_accepted_tokens is not None
-            query_lens_cpu = query_start_loc_cpu.diff()
+            if self._k31_spec_pad_buf is not None:
+                # DUMMY-FIX: no aliasing spec slots (see __init__).
+                # Only this branch reads slots past 0; its non-spec rows read
+                # column 0, which keeps the same values.
+                n_rows, n_slots = block_table_tensor.shape
+                pad = self._k31_spec_pad_buf
+                assert n_rows <= pad.shape[0] and n_slots < pad.shape[1]
+                pad[:n_rows, :n_slots].copy_(block_table_tensor, non_blocking=True)
+                block_table_tensor = pad[:n_rows]
+            num_query_tokens = query_start_loc_cpu[-1].item()
             if (
                 self.use_recoverssm
-                and torch.any(
-                    query_lens_cpu[spec_sequence_masks_cpu] > self.num_spec + 1
-                ).item()
+                and num_spec_decodes == m.num_reqs
+                and spec_sequence_masks_cpu.shape == (num_spec_decodes,)
+                and query_start_loc_cpu.shape == (num_spec_decodes + 1,)
             ):
-                raise ValueError(
-                    "KDA RecoverSSM speculative decode query length exceeds "
-                    f"its activation capacity ({self.num_spec + 1})"
-                )
-            num_query_tokens = query_start_loc_cpu[-1].item()
-
-            # Exclude zero-length cudagraph padding from request-indexed
-            # non-spec metadata.
-            active_non_spec_mask_cpu = (~spec_sequence_masks_cpu) & (query_lens_cpu > 0)
-            non_spec_query_lens_cpu = query_lens_cpu[active_non_spec_mask_cpu]
-            num_non_spec_requests = non_spec_query_lens_cpu.numel()
-            num_non_spec_tokens = non_spec_query_lens_cpu.sum().item()
-
-            # Query length alone cannot distinguish a true decode from a
-            # one-token prefill chunk. Packed decode is safe only when every
-            # active non-spec request is a true, one-token decode.
-            assert m.is_prefilling is not None
-            assert m.is_prefilling.device.type == "cpu"
-            non_spec_is_prefilling = m.is_prefilling[active_non_spec_mask_cpu]
-            use_prefill = torch.any(
-                non_spec_is_prefilling | (non_spec_query_lens_cpu != 1)
-            ).item()
-            if use_prefill:
-                num_prefills = num_non_spec_requests
-                num_prefill_tokens = num_non_spec_tokens
-                num_decodes = 0
-                num_decode_tokens = 0
+                # The RecoverSSM mask already excludes over-capacity rows.
+                # Every row passed, so there are no non-spec rows to gather.
+                num_prefills = num_prefill_tokens = 0
+                num_decodes = num_decode_tokens = 0
+                num_non_spec_tokens = 0
             else:
-                num_prefills = 0
-                num_prefill_tokens = 0
-                num_decodes = num_non_spec_requests
-                num_decode_tokens = num_non_spec_tokens
+                query_lens_cpu = query_start_loc_cpu.diff()
+                if (
+                    self.use_recoverssm
+                    and torch.any(
+                        query_lens_cpu[spec_sequence_masks_cpu] > self.num_spec + 1
+                    ).item()
+                ):
+                    raise ValueError(
+                        "KDA RecoverSSM speculative decode query length exceeds "
+                        f"its activation capacity ({self.num_spec + 1})"
+                    )
+
+                # Exclude zero-length cudagraph padding from request-indexed
+                # non-spec metadata.
+                active_non_spec_mask_cpu = (~spec_sequence_masks_cpu) & (
+                    query_lens_cpu > 0
+                )
+                non_spec_query_lens_cpu = query_lens_cpu[active_non_spec_mask_cpu]
+                num_non_spec_requests = non_spec_query_lens_cpu.numel()
+                num_non_spec_tokens = non_spec_query_lens_cpu.sum().item()
+
+                # Query length alone cannot distinguish a true decode from a
+                # one-token prefill chunk. Packed decode is safe only when every
+                # active non-spec request is a true, one-token decode.
+                assert m.is_prefilling is not None
+                assert m.is_prefilling.device.type == "cpu"
+                non_spec_is_prefilling = m.is_prefilling[active_non_spec_mask_cpu]
+                use_prefill = torch.any(
+                    non_spec_is_prefilling | (non_spec_query_lens_cpu != 1)
+                ).item()
+                if use_prefill:
+                    num_prefills = num_non_spec_requests
+                    num_prefill_tokens = num_non_spec_tokens
+                    num_decodes = 0
+                    num_decode_tokens = 0
+                else:
+                    num_prefills = 0
+                    num_prefill_tokens = 0
+                    num_decodes = num_non_spec_requests
+                    num_decode_tokens = num_non_spec_tokens
 
             num_spec_decode_tokens = num_query_tokens - num_non_spec_tokens
 
