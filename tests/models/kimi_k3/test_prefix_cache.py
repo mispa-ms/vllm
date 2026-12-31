@@ -13,6 +13,7 @@ import time
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from math import lcm
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -69,7 +70,7 @@ SPEC_CONFIG = {
 }
 
 NIXL = {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
-MOONCAKE = {
+MOONCAKE: dict[str, Any] = {
     "kv_connector": "MooncakeStoreConnector",
     "kv_role": "kv_both",
     "kv_load_failure_policy": "recompute",
@@ -472,6 +473,66 @@ def test_mooncake_resend_reuses_prompt_checkpoint() -> None:
     after a GPU cache reset."""
     _check_resend_reuses_prompt_checkpoint(
         Deployment(Instance(kv_config=MOONCAKE), offload=True), 7449
+    )
+
+
+@pytest.mark.usefixtures("mooncake_store")
+def test_mooncake_shared_prefix_checkpoints_resume_and_match_recompute() -> None:
+    """With --enable-mamba-shared-prefix-checkpoint, a request whose prefix the
+    store holds for Attention past its deepest Mamba state checkpoints there
+    (the junction). Later requests diverging past it resume there from the
+    store, after a GPU cache reset, with the logprobs of a recompute."""
+    args = Instance(kv_config=MOONCAKE).args(Mode(128, False))
+    env = {
+        "VLLM_SERVER_DEV_MODE": "1",
+        "VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS": "1",
+        "VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL": "1",
+    }
+    rng = random.Random(0)
+
+    def new_tokens(n: int) -> list[int]:
+        return [rng.randint(1000, 150000) for _ in range(n)]
+
+    with RemoteOpenAIServer(
+        MODEL,
+        args + ["--enable-mamba-shared-prefix-checkpoint"],
+        env_dict=env,
+        max_wait_seconds=STARTUP_TIMEOUT,
+    ) as server:
+        url = server.url_root
+        block = _block_size(url)
+        shared = new_tokens(2 * block + 3000)
+        # The store keys Attention per block.
+        junction = 2 * block
+        sibling = shared + new_tokens(1000)
+        # (prompt, expected cached tokens)
+        cases = [
+            (shared + new_tokens(1000), 0),
+            # No Mamba state is stored inside the shared prefix yet: checkpoints
+            # the junction.
+            (shared + new_tokens(1000), 0),
+            (sibling, junction),
+            # A next turn loads the sibling's prompt checkpoint.
+            (sibling + new_tokens(1000), (len(sibling) - 1) // 128 * 128),
+            (shared + new_tokens(1000), junction),
+        ]
+        cached, expected, outputs, recomputes = [], [], [], []
+        for i, (prompt, num_expected) in enumerate(cases):
+            _reset_gpu_prefix_cache(url)
+            output = _complete(url, prompt, "conv")
+            recompute = _complete(url, prompt, f"recompute-{i}")
+            assert _cached(recompute) == 0
+            cached.append(_cached(output))
+            expected.append(num_expected)
+            outputs.append(_tokens_text_logprobs(output))
+            recomputes.append(_tokens_text_logprobs(recompute))
+
+    assert cached == expected
+    check_logprobs_close(
+        outputs_0_lst=recomputes,
+        outputs_1_lst=outputs,
+        name_0="recompute",
+        name_1="checkpointed",
     )
 
 

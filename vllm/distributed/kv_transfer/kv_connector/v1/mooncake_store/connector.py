@@ -365,6 +365,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return self.connector_scheduler.reset_store()
         return None
 
+    def send_loads(self, fence_step_seq: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.send_loads(fence_step_seq)
+
+    def take_deferred_recving(self) -> set[str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_deferred_recving()
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)

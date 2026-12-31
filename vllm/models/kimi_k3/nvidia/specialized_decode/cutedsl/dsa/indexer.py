@@ -61,6 +61,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 import vllm.envs as envs
 from vllm.cute_utils import recast_val
+from vllm.logger import init_logger
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import index_planes, packed_row_words
 
 from ..common.host import (
@@ -71,7 +72,7 @@ from ..common.host import (
     stream,
     to_cute,
 )
-from ..common.policy import batch_table, low_latency
+from ..common.policy import STANDALONE_SMS, batch_table, low_latency
 from ..common.primitives import (
     asm,
     bits_float,
@@ -84,6 +85,8 @@ from ..common.primitives import (
 )
 from .index import FP4_ENTRY, fp4_query_views, is_fp4_cache
 from .topk_exchange import ll_push
+
+logger = init_logger(__name__)
 
 PAGE = 64  # keys per indexer cache block
 DIM = 128
@@ -5542,13 +5545,10 @@ def compile_indexer(
                     clusters, split = 2, 2048
             # Standalone DCP8 k5 B3. The longest row gates the merge.
             # Short rows still select on CTA 0 below 2048 eight-key vectors.
-            if standalone_c4 and (exchange, q, topk, rows, clusters, ctas) == (
-                8,
-                6,
-                384,
-                18,
-                1,
-                152,
+            if (
+                standalone_c4
+                and (exchange, q, topk, rows, clusters) == (8, 6, 384, 18, 1)
+                and ctas in STANDALONE_SMS
             ):
                 clusters, split = 4, 2048
             if rank_short:
@@ -5564,7 +5564,8 @@ def compile_indexer(
                 and dense_wire
                 and clusters == 4
                 and planes == 1
-                and (exchange, q, topk, ctas) == (8, 6, 384, 152)
+                and (exchange, q, topk) == (8, 6, 384)
+                and ctas in STANDALONE_SMS
                 and not rank_short
                 and not packed_bound
             )
@@ -5576,7 +5577,8 @@ def compile_indexer(
                 and dense_wire
                 and clusters == 4
                 and planes == 1
-                and (exchange, q, topk, ctas) == (8, 6, 384, 152)
+                and (exchange, q, topk) == (8, 6, 384)
+                and ctas in STANDALONE_SMS
                 and not rank_short
                 and not packed_bound
             )
@@ -5586,8 +5588,9 @@ def compile_indexer(
                 and dense_wire
                 and pooled
                 and clusters == 4
-                and (exchange, q, topk, rows, ctas, planes, local.split_from)
-                == (8, 6, 384, 18, 152, 1, 2048)
+                and (exchange, q, topk, rows, planes, local.split_from)
+                == (8, 6, 384, 18, 1, 2048)
+                and ctas in STANDALONE_SMS
                 and not packed_bound
                 and not rank_short
             )
@@ -5915,6 +5918,15 @@ class FusedIndexer:
         return True
 
     def compile(self, rows, q, *, verify_pair=False):
+        if self.f32 and envs.VLLM_K31_DSA_SPLIT_SELECT:
+            from .select2 import SPLIT_FROM, split_clusters
+
+            logger.info_once(
+                "VLLM_K31_DSA_SPLIT_SELECT: top-k of %d rows, %d CTAs a row from %d tokens",
+                rows,
+                split_clusters(rows, self.ctas),
+                SPLIT_FROM * 8,
+            )
         logits = tuple(self.logits.shape)
         keys = tuple(self.keys.shape), tuple(self.keys.stride())
         scales = tuple(self.scales.shape), tuple(self.scales.stride())
@@ -5967,13 +5979,14 @@ class FusedIndexer:
         args: tuple = rows, q, self.topk, self.ctas, keys, scales, logits, tops
         args += (self.device.index, False, self.pitch, True)
         world = self.exchange.world
-        # GB300 standalone k5 verification only. Keep q=1 and hybrid graphs separate.
+        # Standalone k5 verification only. Keep q=1 and hybrid graphs separate.
         pooled = (
             self.standalone_tp8
             and not emit_ids
             and q == 6
             and rows in (6, 12, 18, 30, 42)
-            and (world, self.topk, self.ctas, self.planes) == (8, 384, 152, 1)
+            and (world, self.topk, self.planes) == (8, 384, 1)
+            and self.ctas in STANDALONE_SMS
             and self.indexer.topk_tokens == 2048
         )
         # parallel_rows is the EP48 policy, except k5 B16 uses C2 and
@@ -6016,10 +6029,11 @@ class FusedIndexer:
             and LL64
             and TB == 512
             and q == 6
-            and rows in (6, 12, 18, 24, 30, 36, 42, 48, 54)
-            and (world, self.topk, self.ctas, self.planes) == (8, 384, 152, 1)
+            and rows in range(6, 97, 6)
+            and (world, self.topk, self.planes) == (8, 384, 1)
+            and self.ctas in STANDALONE_SMS
             and self.indexer.topk_tokens == 2048
-            and self.page == 1280
+            and self.page in (1280, 1408)
             and digits_half(world)
         )
         dense_wire = hybrid_dense or standalone_dense
@@ -6030,7 +6044,7 @@ class FusedIndexer:
             and rows in (6, 12)
             and LL64
             and TB == 512
-            and self.page == 1280
+            and self.page in (1280, 1408)
             and digits_half(world)
             and dense_wire
             and local_cluster(world, rows) == 4
@@ -6274,13 +6288,13 @@ class FusedIndexer:
             stage_pages=pooled and rows <= 48,
             early_attention=pooled and rows in (6, 18),
             score_windows=self.standalone_tp8
-            and self.ctas == 152
+            and self.ctas in STANDALONE_SMS
             and q == 6
             and rows == 12,
             parallel_init=self.standalone_tp8
-            and self.ctas == 152
+            and self.ctas in STANDALONE_SMS
             and q == 6
-            and rows in (6, 24, 36, 48, 54),
+            and (rows in (6, 24, 36, 48) or rows in range(54, 97, 6)),
             # The EP48 policy selects these DCP8 verification widths before capture.
             delayed=not self.standalone_tp8
             and self.ctas == 152

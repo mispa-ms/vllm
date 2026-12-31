@@ -4,6 +4,7 @@
 
 import torch.distributed._symmetric_memory as symm
 
+from vllm import envs
 from vllm.models.kimi_k3.nvidia.specialized_decode.symm import peer_rendezvous
 
 from .verifier_cuda import SHARD, TP8Verifier, tl, torch, triton
@@ -36,7 +37,7 @@ class PeerVerifier(TP8Verifier):
         self.remote = self.sync.get_buffer(self.rank ^ 1, shape, torch.int32)
         self.init_packets()
 
-    def localize(self, shard):
+    def pair(self, shard):
         if (
             shard.ndim != 2
             or shard.shape[1] != SHARD
@@ -46,10 +47,17 @@ class PeerVerifier(TP8Verifier):
             or shard.dtype != torch.bfloat16
         ):
             raise ValueError(f"Expected [1..{self.max_rows},20480] contiguous BF16")
-        self.sync.barrier(channel=0)
         _pair[(len(shard) * 40,)](
             shard.view(torch.int32), self.storage, self.remote, ODD=bool(self.rank % 2)
         )
+
+    def localize(self, shard):
+        # The previous call's last barrier follows every read of its slices. When
+        # `fused`, `VerifyGraph.run` has written them ahead of its graph.
+        if not self.fused:
+            if not envs.K31_HYB_SPEC_GLUE:
+                self.sync.barrier(channel=0)
+            self.pair(shard)
         self.sync.barrier(channel=0)
         return (
             self.storage[: len(shard) * self.width // 2]

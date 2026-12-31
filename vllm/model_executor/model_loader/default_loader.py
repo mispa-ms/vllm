@@ -564,8 +564,14 @@ class DefaultModelLoader(BaseModelLoader):
                 ep_rank,
             )
         else:
+            # A model may pad its last rank with empty slots so that every rank
+            # holds as many experts.
+            num_empty_experts = max(
+                (getattr(m, "num_empty_experts", 0) for m in model.modules()),
+                default=0,
+            )
             self.local_expert_ids = compute_local_expert_ids(
-                num_experts,
+                num_experts + num_empty_experts,
                 ep_size,
                 ep_rank,
                 placement=parallel_config.expert_placement_strategy,

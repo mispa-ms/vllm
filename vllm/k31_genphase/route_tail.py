@@ -688,6 +688,9 @@ class RouteTailKernel:
         weights: :data:`WEIGHTS_BF16`, :data:`WEIGHTS_BF16_F64_FAST`, :data:`WEIGHTS_RUNNER` or :data:`WEIGHTS_FP32`.
     """
 
+    #: Bytes from one token's logits to the next token's.
+    row_bytes = NUM_EXPERTS * 4
+
     def __init__(self, num_warps: int, use_pdl: bool, weights: str):
         if weights not in (WEIGHTS_BF16, WEIGHTS_BF16_F64_FAST, WEIGHTS_RUNNER, WEIGHTS_FP32):
             raise ValueError(f"weights={weights!r} is not a weights mode of this kernel")
@@ -730,7 +733,7 @@ class RouteTailKernel:
         """Top-16 of one token by one warp: returns ``(expert, weight)``, the ``lane``-th
         selection in lanes ``0..15``."""
         n_slots = self.slots
-        row = logits_addr + Int64(token) * Int64(NUM_EXPERTS * 4)
+        row = logits_addr + Int64(token) * Int64(self.row_bytes)
         logit = self.load_logits(row, lane, 32, n_slots)
         bias = [_lds_f32(bias_smem + (s * 32 + lane) * 4) for s in range(n_slots)]
         sig = [

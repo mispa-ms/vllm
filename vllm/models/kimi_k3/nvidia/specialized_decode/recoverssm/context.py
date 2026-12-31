@@ -73,6 +73,10 @@ class KDARecoverSSMDeferred:
     peers: list | None = field(default=None, repr=False, compare=False)
     tap_plan: torch.Tensor | None = field(default=None, repr=False, compare=False)
     tap_ready: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    # Batch rows [first, last) that hold every row near a block boundary (empty: no
+    # such row), None: not known on the host. The other rows cross no boundary in
+    # this step, so the align postprocess has nothing to copy for them.
+    boundary_rows: tuple[int, int] | None = None
 
     def flush(self) -> bool:
         """Fold the step's pending replays into the checkpoints (every KDA layer,

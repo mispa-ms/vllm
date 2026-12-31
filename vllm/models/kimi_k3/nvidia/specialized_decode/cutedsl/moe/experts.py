@@ -384,9 +384,12 @@ class ExpertsKernel(ExpertsGeometry):
         # each on its own accumulator, and sums them in that order, so every output
         # is bit-identical to the static engine's. CTA stream rates vary by a few us
         # per call; claims let faster CTAs take more work, and FC2(A) behind FC1(B)
-        # covers the last FC1 tiles. The grouped engine groups the routes itself.
+        # covers the last FC1 tiles. The grouped engine groups the routes itself, or
+        # (``listed``, capacity 128-256) numbers the units of the routing lists.
         self.claimed = (
-            claimed if (stream or capacity > 8) and 8 <= capacity <= 64 else 0
+            claimed
+            if (stream or capacity > 8) and 8 <= capacity <= (256 if listed else 64)
+            else 0
         )
         self.compact = compact
         self.direct = direct
@@ -397,7 +400,7 @@ class ExpertsKernel(ExpertsGeometry):
             direct
             and tp == 8
             and capacity == 16
-            and grid == 140
+            and grid in (136, 140)
             and experts == 896
             and self.claimed == 1
             and publish is True
@@ -407,9 +410,8 @@ class ExpertsKernel(ExpertsGeometry):
         # Group all 16 routes for a stripe together so the B2 finalizer
         # polls nearby lines. The staging footprint and reduction order stay fixed.
         self.stage_words = 128 if self.packed_b2 else 1792
-        # PreparedMoE.direct_verify fixes these grids for k5 B2, B4 and B5.
-        # B3 (144 CTAs) keeps the four-lane stores.
-        self.paired_stage = direct and publish is True and grid in (140, 146)
+        # Set for the direct k5 B2, B4 and B5 kernels. B3 keeps the four-lane stores.
+        self.paired_stage = False
         if direct:
             assert compact and capacity in (16, 32) and claimed
         self.cut_grid = cut_grid or grid
@@ -422,7 +424,18 @@ class ExpertsKernel(ExpertsGeometry):
         self.at_units = self.off_misc + self.CLAIM_UNITS
         self.at_ring = self.off_misc + self.CLAIM_RING
         self.at_ids = self.off_misc + self.CLAIM_IDS
-        if self.claim_wide:
+        self.expert_bits = 10 if self.wide else 12  # of a unit word
+        self.at_hidden = self.off_misc + 3200  # hidden rows staging [8, 128]
+        if self.claimed and self.wide:  # the unit map; the rows stay in the lists
+            self.claim_cap = experts + (16 * capacity - experts) // 8
+            # Inside the misc block, the staging after it: Finalize and the shared
+            # expert's SiTU still fit beside the experts on an SM.
+            self.at_ring = self.at_units + (2 * self.claim_cap + 15) // 16 * 16
+            assert self.at_ring + 256 <= self.off_misc + self.CLAIM_QUEUE
+            self.at_hidden = self.smem_bytes
+            self.smem_bytes += 1024
+            assert self.smem_bytes <= 227 * 1024
+        elif self.claim_wide:
             pairs = 16 * capacity
             distinct = min(experts, pairs)
             self.claim_cap = distinct + (pairs - distinct) // 8
@@ -440,13 +453,13 @@ class ExpertsKernel(ExpertsGeometry):
                 self.smem_bytes += 2 * self.claim_cap
                 assert self.smem_bytes <= 227 * 1024
         if self.claimed:
-            static, dynamic, steal, pregrouped, listed = (False,) * 5
+            static, dynamic, steal, pregrouped = (False,) * 4
         # ``prefetch``: a trailing [PREFETCH_ROWS, 2] (address, bytes) table of the
         # next weights; each CTA's producer pulls its share into L2 once its last
         # weight stage is issued (the experts' drain leaves HBM idle).
         self.prefetch = prefetch
         self.pregrouped = pregrouped and self.grouped
-        self.listed = listed and self.pregrouped and self.wide
+        self.listed = listed and self.wide and (self.pregrouped or bool(self.claimed))
         self.steal = steal and self.grouped
         self.streamed = stream or self.grouped
         self.paired = fc2_pairs(tp, capacity, self.streamed)
@@ -742,8 +755,9 @@ class ExpertsKernel(ExpertsGeometry):
         listed pairs 8v..8v+7 (-1 padded; any pair order: every token's FC1/FC2 column
         is computed alone, so outputs do not depend on it). Every CTA scans the 896
         counts into unit bases (SMEM scratch at 0, before the weight ring is used),
-        copies its four windows as `fetch_windows` does, and clears its share of the
-        other parity's counts for the next call."""
+        copies its four windows as `fetch_windows` does (`claimed`: writes the unit
+        map, expert | v << 10), and clears its share of the other parity's counts for
+        the next call."""
         tid, warp, lane, cta = thread()
         experts: cutlass.Constexpr = LIST_EXPERTS
         scalars = view(sm.iterator, self.off_misc + 1140, Int32, 3)
@@ -783,13 +797,17 @@ class ExpertsKernel(ExpertsGeometry):
             e = span * tid + j
             if e < experts:
                 base[e] = start
+                if cutlass.const_expr(self.claimed):
+                    units_map = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+                    for v in range(units[j]):
+                        units_map[start + v] = Int16(e | v << 10)
             start += units[j]
         lo = cta * experts // self.grid
         hi = (cta + 1) * experts // self.grid
         for e in range(lo + tid, hi, self.threads):
             lists[(parity ^ 1) * experts + e] = Int32(0)
         cute.arch.sync_threads()
-        if tid < 64:
+        if cutlass.const_expr(not self.claimed) and tid < 64:
             total_units, fc2, group = (scalars[0], tid >= 32, tid // 16 % 2 == 1)
             middle = total_units
             if total_units > 40:
@@ -853,6 +871,42 @@ class ExpertsKernel(ExpertsGeometry):
                             pair = lists[pairs + row]
                         word |= (Uint32(pair) & Uint32(65535)) << 16 * h
                     window_words[4 * tid + i] = word
+
+    @cute.jit
+    def static_position(self, index: Int32, count: Int32):
+        """The position `list_windows` gives the `index`-th unit (expert order) of a
+        `count`-unit group over `cut_grid` CTAs."""
+        spread = (2 * count + self.cut_grid) // (2 * self.cut_grid)
+        position = index
+        if spread > 1:
+            depth = (count + spread - 1) // spread
+            full_lanes = count - (depth - 1) * spread
+            first, rest = (Int32(0), index)
+            if index >= full_lanes * depth:
+                first, rest = (full_lanes, index - full_lanes * depth)
+                depth -= 1
+            position = rest % depth * spread + first + rest // depth
+        return position
+
+    @cute.jit
+    def listed_pair(self, sm, lists, word: Int32):
+        """Lanes 0-7: (row, tokens of the expert, pair) of row 8v + lane of unit
+        `word` (expert | v << 10) in this call's routing list; the pair is stale
+        unless row < tokens."""
+        parity = view(sm.iterator, self.off_misc + 1140, Int32, 3)[2] & 1
+        column = parity * LIST_EXPERTS + (word & 1023)
+        row = (word >> 10) * 8 + (thread()[2] & 7)
+        return row, lists[column], lists[LIST_PAIRS + column * WIDE_ROWS + row]
+
+    @cute.jit
+    def store_pair(self, rows, row, count, pair):
+        """Warp: `listed_pair`'s pairs into `rows` (8 x Int16, -1 padded)."""
+        lane = thread()[2]
+        if lane < 8:
+            if row >= count:
+                pair = Int32(-1)
+            rows[lane] = Int16(pair)
+        cute.arch.sync_warp()
 
     @cute.jit
     def gather_x(self, sm, plan, ranges, batch):
@@ -991,8 +1045,9 @@ class ExpertsKernel(ExpertsGeometry):
         return (kind, a, b, c), (row, chunk, scale_offset, scale_bytes)
 
     @cute.jit
-    def poll_hidden(self, sm, source, buffer: Int32):
-        """Poll real K data and scale bytes, preserving TP16 padding semantics."""
+    def poll_hidden(self, sm, source, buffer: Int32, lists=None, word=None):
+        """Poll real K data and scale bytes, preserving TP16 padding semantics.
+        `lists`: also returns the `listed_pair` of unit `word`, loaded beside them."""
         lane = thread()[2]
         chunks: cutlass.Constexpr = self.h_image_bytes // 512
         values, scale = (cute.make_rmem_tensor((chunks, 4), Uint32), Uint32(0))
@@ -1001,9 +1056,12 @@ class ExpertsKernel(ExpertsGeometry):
         if valid_bytes < 4:
             mask = (Uint32(1) << 8 * valid_bytes) - 1
         ready = False
+        listed = (Int32(0), Int32(0), Int32(0))
         wd_t11 = wd.start()
         while not ready:
             bad = False
+            if cutlass.const_expr(lists is not None):
+                listed = self.listed_pair(sm, lists, word)
             for v in cutlass.range_constexpr(chunks):
                 index = lane + 32 * v
                 words = load_volatile(source + index * 16, count=4)
@@ -1031,6 +1089,7 @@ class ExpertsKernel(ExpertsGeometry):
             store_shared_words(sf + (lane >> 3) * 128 + (lane & 7) * 16, (word,) * 4)
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
+        return listed
 
     @cute.jit
     def load_hidden(self, sm, workspace, ranges, parity, ids=None, batch=None):
@@ -1050,7 +1109,7 @@ class ExpertsKernel(ExpertsGeometry):
                 if ordinal >= 2:
                     self.sync(empty.iterator + buffer, (ordinal >> 1) - 1 & 1)
                     cute.arch.fence_proxy("async.shared", space="cta")  # MMA read it
-                if cutlass.const_expr(ids is not None):
+                if cutlass.const_expr(ids is not None and not self.listed):
                     units_map = view(
                         sm.iterator, self.at_units, self.unit_type, self.claim_cap
                     )
@@ -1061,7 +1120,15 @@ class ExpertsKernel(ExpertsGeometry):
                     else:
                         self.unit_rows(sm, batch, Int32(units_map[unit]), rows)
                 image = self.image(workspace, parity, unit)
-                self.poll_hidden(sm, image, buffer)
+                if cutlass.const_expr(ids is not None and self.listed):
+                    units_map = view(sm.iterator, self.at_units, Int16, self.claim_cap)
+                    entry = self.at_ring + (ordinal & 15) * 16
+                    rows = view(sm.iterator, entry, Int16, 8)
+                    word = Int32(units_map[unit])
+                    listed = self.poll_hidden(sm, image, buffer, ids, word)
+                    self.store_pair(rows, *listed)
+                else:
+                    self.poll_hidden(sm, image, buffer)
                 if lane == 0:
                     cute.arch.mbarrier_arrive(full.iterator + buffer)
                 unit = self.pop_unit(sm, ordinal + 1)
@@ -1404,7 +1471,23 @@ class ExpertsKernel(ExpertsGeometry):
             middle = (distinct * 50 + 99) // 100
         per = (self.jobs + self.claimed - 1) // self.claimed
         fc1 = self.tiles * distinct
-        return middle, self.tiles * middle, fc1, fc1 + per * distinct, per
+        total = fc1 + per * distinct
+        if cutlass.const_expr(self.wide):  # `wide_pairs`
+            total -= max(distinct - self.grid, 0) * (per - 1)
+        return middle, self.tiles * middle, fc1, total, per
+
+    @cute.jit
+    def wide_pairs(self, index: Int32, distinct: Int32, per: Int32):
+        """Wide: (unit, first, end) tile pairs of FC2 claim `index`: a whole unit (one
+        hidden load), but `claimed` pairs (`per` claims a unit) in the last `grid`
+        units, which even out the CTAs' ends."""
+        unit, first, end = (index, Int32(0), Int32(self.jobs))
+        rest = index - max(distinct - self.grid, 0)
+        if rest >= 0:
+            unit += rest // per - rest
+            first = rest % per * self.claimed
+            end = min(first + self.claimed, self.jobs)
+        return unit, first, end
 
     @cute.jit
     def claimed_units(self, sm, ids, workspace, batch: Int32):
@@ -1747,7 +1830,9 @@ class ExpertsKernel(ExpertsGeometry):
     CLAIM_QUEUE, CLAIM_BARS = 4224, 4288
 
     @cute.jit
-    def decode(self, sm, item, middle, t0, fc1, per, distinct, experts, batch, rows):
+    def decode(
+        self, sm, item, middle, t0, fc1, per, distinct, experts, batch, rows, lists=None
+    ):
         """(unit word, a, b) of claimed item `item`: FC1 tiles a = the 14-bit mask of
         stages that close a K segment (where the static split over `cut_grid` CTAs
         cuts the tile's group, `partition`) and grouped, the unit's rows into
@@ -1759,6 +1844,9 @@ class ExpertsKernel(ExpertsGeometry):
             local, count = (item, middle)
             if item >= t0:
                 local, count = (item - t0, distinct - middle)
+            if cutlass.const_expr(self.wide):
+                position = self.static_position(local // tiles, count)
+                local = tiles * position + local % tiles
             grid = self.cut_grid
             size = tiles * 14 * count
             first = 14 * local
@@ -1787,24 +1875,30 @@ class ExpertsKernel(ExpertsGeometry):
                                 cut = cut_index * size // grid
             a = mask
             if cutlass.const_expr(self.grouped):
-                if cutlass.const_expr(self.direct):
+                if cutlass.const_expr(self.listed):
+                    self.store_pair(rows, *self.listed_pair(sm, lists, word))
+                elif cutlass.const_expr(self.direct):
                     self.direct_rows(sm, batch, item // tiles, rows, word)
                 else:
                     self.unit_rows(sm, batch, word, rows)
         else:
             q = item - fc1
-            unit = q // per
-            word = Int32(experts[unit])
-            a = (q - unit * per) * self.claimed
-            b = a + self.claimed
-            if b > self.jobs:
-                b = Int32(self.jobs)
+            if cutlass.const_expr(self.wide):
+                unit, a, b = self.wide_pairs(q, distinct, per)
+                word = Int32(experts[unit])
+            else:
+                unit = q // per
+                word = Int32(experts[unit])
+                a = (q - unit * per) * self.claimed
+                b = a + self.claimed
+                if b > self.jobs:
+                    b = Int32(self.jobs)
         if cutlass.const_expr(self.packed_b2):
             word &= 65535
         return word, a, b
 
     @cute.jit
-    def claim_items(self, sm, experts, workspace, batch: Int32, distinct: Int32):
+    def claim_items(self, sm, experts, workspace, batch: Int32, distinct: Int32, lists):
         """Scheduler warp of the claimed list: once the producer starts item j it
         claims item j + 1 (lookahead one, as a claim in flight), decodes it into
         queue entry j & 1 and signals full[j & 1]; an item past the list ends the
@@ -1833,8 +1927,9 @@ class ExpertsKernel(ExpertsGeometry):
             word, a, b = (Int32(0), Int32(0), Int32(0))
             if item < total:
                 word, a, b = self.decode(
-                    sm, item, middle, t0, fc1, per, distinct, experts, batch, rows
-                )
+                    sm, item, middle, t0, fc1, per, distinct, experts, batch, rows,
+                    lists,
+                )  # fmt: skip
             if lane == 0:
                 queue[entry], queue[entry + 1] = (item, word)
                 queue[entry + 2], queue[entry + 3] = (a, b)
@@ -1869,7 +1964,7 @@ class ExpertsKernel(ExpertsGeometry):
         if item < fc1:
             first = Int32(experts[item // self.tiles])
             if cutlass.const_expr(grouped):
-                first = first & 4095
+                first = first & ((1 << self.expert_bits) - 1)
             r = item % self.tiles
             row = first * self.w13_rows + r * 128
             base = Int64(first) * self.w13_scale_bytes + r * 14336
@@ -1883,7 +1978,7 @@ class ExpertsKernel(ExpertsGeometry):
         word, a, b = (Int32(0), Int32(0), Int32(0))
         if item < total:
             word, a, b = self.decode(
-                sm, item, middle, t0, fc1, per, distinct, experts, batch, own
+                sm, item, middle, t0, fc1, per, distinct, experts, batch, own, ids
             )
         slot, phase, issued = (Int32(0), Int32(0), Int32(0))
         pushed, current, j = (Int32(0), Int32(-1), Int32(0))
@@ -1908,13 +2003,17 @@ class ExpertsKernel(ExpertsGeometry):
             if cutlass.const_expr(self.packed_b2) or item < fc1:
                 slot, phase, issued = self.fc1_tile(
                     ring, (slot, phase, issued), maps, w13_scales, plan, item,
-                    word & 4095 if grouped else word, a, sources, early,
+                    word & ((1 << self.expert_bits) - 1) if grouped else word,
+                    a, sources, early,
                 )  # fmt: skip
                 early = Int32(0)
             else:
+                unit = (item - fc1) // per
+                if cutlass.const_expr(self.wide):
+                    unit = self.wide_pairs(item - fc1, distinct, per)[0]
                 slot, phase, issued, pushed, current = self.claimed_fc2(
                     ring, (slot, phase, issued, pushed, current), maps, w2_scales,
-                    word, (item - fc1) // per, a, b,
+                    word, unit, a, b,
                 )  # fmt: skip
             if lane == 0:
                 self.sync(bars.iterator + (j & 1), j >> 1 & 1)  # item j + 1, decoded
@@ -1953,7 +2052,7 @@ class ExpertsKernel(ExpertsGeometry):
         slot, phase, issued, pushed, current = state
         expert = word
         if cutlass.const_expr(self.grouped):
-            expert = word & 4095
+            expert = word & ((1 << self.expert_bits) - 1)
         if lane == 0:
             if unit != current:
                 pushed = self.push_unit(sm, pushed, unit)
@@ -1965,7 +2064,8 @@ class ExpertsKernel(ExpertsGeometry):
             else:
                 for j in cutlass.range(lo, hi, unroll=1):
                     if cutlass.const_expr(self.paired):
-                        job = (maps.iterator, expert, unit, 2 * j)
+                        pair = (2 * j, hi if self.wide else 0)
+                        job = (maps.iterator, expert, unit, *pair)
                         slot, phase, issued = self.fc2_pair(
                             ring, slot, phase, issued, *job
                         )
@@ -2072,15 +2172,16 @@ class ExpertsKernel(ExpertsGeometry):
         return slot, phase, issued + 1
 
     @cute.jit
-    def fc2_pair(self, ring, slot, phase, issued, maps, expert, unit, tile):
+    def fc2_pair(self, ring, slot, phase, issued, maps, expert, unit, tile, end=0):
         """The three 16 KB stages of FC2 tiles `tile` and `tile + 1`: chunks 0-1 of
-        each (1 KB scales), then chunk 2 of both (map 5, two 512 B scale runs)."""
+        each (1 KB scales), then chunk 2 of both (map 5, two 512 B scale runs). `end`:
+        the claimed item's last pair + 1, for `consume_claimed`."""
         w2, scales, step = (maps + 128, ring[3], self.w2_tile_scale_bytes)
         row = expert * 3584 + tile * 128
         offset = Int64(expert) * self.w2_scale_bytes + tile * step
         for t in cutlass.range_constexpr(2):
             tma = (w2, scales, row + 128 * t, Int32(0), offset + t * step, Int32(1024))
-            meta = (Int32(1), unit, tile + t, Int32(0))
+            meta = (Int32(1), unit, tile + t, Int32(end))
             slot, phase, issued = self.issue(ring, slot, phase, issued, meta, tma, True)
         tma = (maps + 640, scales, row, Int32(2), offset + 1024, Int32(512))
         meta = (Int32(3), unit, tile, Int32(0))
@@ -2451,9 +2552,11 @@ class ExpertsKernel(ExpertsGeometry):
                 state = (slot, phase, uses, xmask)
                 slot, phase, uses, xmask = self.walk_tile(*walk, tmem, state, a, c)
             elif kind == 1:
-                hi = (b >> 1) + self.claimed
-                if hi > self.jobs:
-                    hi = Int32(self.jobs)
+                hi = c
+                if cutlass.const_expr(not self.wide):
+                    hi = (b >> 1) + self.claimed
+                    if hi > self.jobs:
+                        hi = Int32(self.jobs)
                 for job in cutlass.range(b >> 1, hi, unroll=1):
                     pair_state = (slot, phase, uses, current, ordinal, hbuffer)
                     pair_state = self.pair_job(ctx, pair_state, a, job, self.grouped)
@@ -2648,7 +2751,7 @@ class ExpertsKernel(ExpertsGeometry):
             if lane == 0:
                 shared_max[(eg * 4 + ew) * 8 + t] = maxima[t]
         group_barrier(eg)
-        stage_base, scale_token = (self.off_misc + 3200 + (eg * 4 + ew) * 128, Int32(0))
+        stage_base, scale_token = (self.at_hidden + (eg * 4 + ew) * 128, Int32(0))
         for t in cutlass.range_constexpr(self.width):
             peer = shared_max[(eg * 4 + (ew ^ 1)) * 8 + t]
             scale = mx_exponent(cute.arch.fmax(maxima[t], peer))
@@ -2909,7 +3012,7 @@ class ExpertsKernel(ExpertsGeometry):
         other = self.image(workspace, call_count & 1 ^ 1, 0)
         for i in range(lo + lane, hi, 32):
             store_words(other + i * 16, (Uint32(4294967295),) * 4)
-        if cutlass.const_expr(self.steal):
+        if cutlass.const_expr(self.steal or (self.claimed and self.wide)):
             # Every one of the 160 counters: grids change with the batch.
             base = self.ws_steal + 640 * (call_count & 1 ^ 1)
             counters = view(workspace.iterator, base, Int32, 160)
@@ -2935,7 +3038,7 @@ class ExpertsKernel(ExpertsGeometry):
                 one, tiles = (Int32(1), Int32(self.tiles))
                 work = (one, tiles, tiles, one, one, distinct_table, one, None)
                 self.decode(sm, Int32(0), *work)
-        if cutlass.const_expr(self.claimed and self.grouped):
+        if cutlass.const_expr(self.claimed and self.grouped and not self.listed):
             zero = (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
             compact: cutlass.Constexpr = self.compact
             width: cutlass.Constexpr = (
@@ -2973,10 +3076,10 @@ class ExpertsKernel(ExpertsGeometry):
         if cutlass.const_expr(self.grouped):
             # Images and rearm alternate over grouped calls; ``x`` is the plan.
             routed = view(sm.iterator, self.off_misc + 1140, Int32, 3)
-            if cutlass.const_expr(self.claimed):
-                self.claimed_units(sm, ids, workspace, batch)
-            elif cutlass.const_expr(self.listed):
+            if cutlass.const_expr(self.listed):
                 self.list_windows(sm, workspace, ids)
+            elif cutlass.const_expr(self.claimed):
+                self.claimed_units(sm, ids, workspace, batch)
             elif cutlass.const_expr(self.pregrouped):
                 self.fetch_windows(sm, workspace)
             else:
@@ -3036,7 +3139,7 @@ class ExpertsKernel(ExpertsGeometry):
                     self.gather_x(sm, x, ranges, batch)
                 self.rearm(workspace, generation)
                 if cutlass.const_expr(self.claimed):
-                    self.claim_items(sm, experts, workspace, batch, distinct)
+                    self.claim_items(sm, experts, workspace, batch, distinct, ids)
             else:
                 self.epilogue(
                     sm, workspace, output, tmem, ranges, batch, generation & 1, scalars

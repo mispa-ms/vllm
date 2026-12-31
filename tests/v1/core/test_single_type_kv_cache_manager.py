@@ -323,10 +323,12 @@ def get_sliding_window_manager(
     )
 
 
-def new_dflash_window_layer(num_speculative_tokens=2, **params):
+def new_dflash_window_layer(num_speculative_tokens=2, block_size=4, **params):
     # A 10-token tail by default: the 8-token window plus 2 drafts.
     return DFlashSlidingWindowManager.layer_config(
-        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
         sliding_window=8,
         num_speculative_tokens=num_speculative_tokens,
         **params,
@@ -871,6 +873,43 @@ def test_dflash_window_caches_no_block_a_load_allocated():
         for i, block_hash in enumerate(request.block_hashes)
         if block_pool.get_cached_block(block_hash, [0])
     ] == [10, 11]
+
+
+@pytest.mark.parametrize(("num_hit_tokens", "cached"), [(33, [2]), (42, [])])
+def test_dflash_window_caches_the_hit_block_a_later_hit_reads_past_the_hit(
+    num_hit_tokens, cached
+):
+    """The block a sub-block hit ends in is cached when every later hit
+    reading it whole, which ends at its end (48) or later, reads only past the
+    hit: from 48 - 7 = 41 on."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=16)
+    manager = get_sliding_window_manager(
+        new_dflash_window_layer(block_size=16), block_pool
+    )
+    init_none_hash(sha256)
+    request = Request(
+        request_id="r",
+        prompt_token_ids=list(range(50)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    manager.add_local_computed_blocks("r", [], 0, num_hit_tokens)
+    manager.allocate_external_computed_blocks(
+        "r", 0, num_hit_tokens, num_tokens_main_model=50
+    )
+    manager.allocate_new_blocks("r", 50, 50)
+    assert [i for i, b in enumerate(manager.req_to_blocks["r"]) if not b.is_null] == [
+        2,
+        3,
+    ]
+
+    manager.cache_blocks(request, 50, replay_boundaries=[])
+    assert [
+        i
+        for i, block_hash in enumerate(request.block_hashes)
+        if block_pool.get_cached_block(block_hash, [0])
+    ] == cached
 
 
 @pytest.mark.parametrize(

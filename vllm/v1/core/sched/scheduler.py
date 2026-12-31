@@ -945,8 +945,28 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
+    def can_start_kv_loads(self) -> bool:
+        return (
+            self.connector is not None
+            and self._pause_state == PauseState.UNPAUSED
+            and self._admits_inflight_kv_load()
+            and any(
+                map(self.connector.peek_num_external_hit_tokens, self.async_kv_waiting)
+            )
+        )
+
+    def start_kv_loads(self) -> None:
+        self._schedule(kv_loads_only=True)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        scheduler_output = self._schedule(throttle_prefills)
+        assert scheduler_output is not None
+        return scheduler_output
+
+    def _schedule(
+        self, throttle_prefills: bool = False, kv_loads_only: bool = False
+    ) -> SchedulerOutput | None:
         if self.connector is not None and (
             deferred := self.connector.take_deferred_recving()
         ):
@@ -983,7 +1003,7 @@ class Scheduler(SchedulerInterface):
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
-        if self._pause_state == PauseState.PAUSED_ALL:
+        if self._pause_state == PauseState.PAUSED_ALL or kv_loads_only:
             # Do not schedule any requests when paused.
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
@@ -1637,13 +1657,18 @@ class Scheduler(SchedulerInterface):
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external tokens back the deeper local hit, so its
                             # resume boundary would have no valid Mamba state.
-                            # Reconcile to the boundary every group agrees on.
+                            # Reconcile to the boundary every group agrees on,
+                            # keeping a junction the connector found in its store.
+                            connector_junction = request.shared_prefix_boundary
                             (
                                 new_computed_blocks,
                                 num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
+                                local_junction,
                             ) = self.kv_cache_manager.get_computed_blocks(
                                 request, max_cache_hit_length
+                            )
+                            request.shared_prefix_boundary = max(
+                                local_junction, connector_junction
                             )
 
                         connector_prefix_cache_queries = (
@@ -2220,6 +2245,11 @@ class Scheduler(SchedulerInterface):
                 )
             }
         )
+
+        if kv_loads_only:
+            assert self.connector is not None
+            self.connector.send_loads(self.processed_step_seq + 1)
+            return None
 
         # Leftover budget fill (VLLM_LONG_PREFILL_FILL_BUDGET): the adaptive
         # long-prefill threshold also counts waiting requests whose KV is still

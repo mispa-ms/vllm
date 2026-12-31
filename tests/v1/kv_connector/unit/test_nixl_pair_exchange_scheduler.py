@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
 )
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -85,6 +86,7 @@ def _make_scheduler(
     max_num_seqs: int = 16,
     kv_load_failure_policy: Literal["recompute", "fail"] = "fail",
     num_blocks: int = 128,
+    transport: str | None = None,
 ) -> Scheduler:
     """The scheduler of a TP16/DCP16 decoder, sized as the engine sizes it.
 
@@ -96,6 +98,7 @@ def _make_scheduler(
         max_num_seqs: The running request limit.
         kv_load_failure_policy: The decoder's KV load failure policy.
         num_blocks: The KV cache pool size.
+        transport: The ``dcp_pair_exchange_transport`` extra config value.
 
     """
     vllm_config = create_vllm_config(
@@ -103,7 +106,10 @@ def _make_scheduler(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=4 * D_BLOCK,
         kv_connector_extra_config=(
-            None if opt_in is None else {"dcp_pair_exchange": opt_in}
+            None
+            if opt_in is None
+            else {"dcp_pair_exchange": opt_in}
+            | ({"dcp_pair_exchange_transport": transport} if transport else {})
         ),
         kv_load_failure_policy=kv_load_failure_policy,
     )
@@ -602,6 +608,13 @@ def test_random_lifecycles(seed: int, async_scheduling: bool, defer: bool):
             else:
                 assert engine.emissions(req_id)[0] <= promoted_at, req_id
     engine.assert_idle()
+
+
+@pytest.mark.parametrize("transport", [None, "nccl", "sm_gather", "peer_copy"])
+def test_sm_gather_exchange_does_not_defer_admission(transport, monkeypatch):
+    monkeypatch.setattr(type(current_platform), "device_count", lambda *_: D_DCP)
+    connector = _make_scheduler(transport=transport).connector
+    assert connector.connector_scheduler._pair_defer == (transport != "sm_gather")
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])

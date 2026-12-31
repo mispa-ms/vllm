@@ -199,12 +199,18 @@ class MooncakeLookupResult:
         older_tail_boundaries: Stored partial tails of the prompt that end
             before the loaded tail of their group. Filled only when superseded
             tails are removed with the loaded tail kept.
+        junction_length: With `--enable-mamba-shared-prefix-checkpoint`, the
+            longest prefix a single non-Mamba group has stored when it runs
+            past `hit_length` (a shared prefix whose Mamba state the store
+            lacks), else 0. The scheduler ends a prefill chunk there so the
+            state gets cached and stored for later requests sharing it.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
     older_tail_boundaries: tuple[TailKeyBoundary, ...] = ()
+    junction_length: int = 0
 
 
 @dataclass(slots=True)

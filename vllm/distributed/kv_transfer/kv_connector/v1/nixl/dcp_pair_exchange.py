@@ -2832,6 +2832,13 @@ def build_sm_peer_gather(
         ok, reason = False, repr(e)
     views: list[Any] = [None] * size
     dist.all_gather_object(views, (socket.gethostname(), ok, reason), group=cpu_group)
+    geometries: list[Any] = [None] * size
+    dist.all_gather_object(geometries, first.signature, group=cpu_group)
+    if any(geometry != geometries[0] for geometry in geometries):
+        # Every rank raises: a peer's rows would land in other rows here.
+        raise NixlPairModeError(
+            "DCP peer gather: the ranks' row tables or chunking differ"
+        )
     if len({h for h, _, _ in views}) != 1 or not all(o for _, o, _ in views):
         logger.info(
             "NIXL DCP pair exchange: SM peer gather off (DCP group on hosts %s, "
@@ -2925,6 +2932,39 @@ def resolve_transport(transport: Any) -> str:
             f"{', '.join(DCP_PAIR_EXCHANGE_TRANSPORTS)}; got {transport!r}"
         )
     return "nccl" if transport == "triton_pack" else transport
+
+
+def warm_up_transport(
+    exchanger: DcpStagedExchanger,
+    transport: str,
+    cpu_group: Any | None,
+    *,
+    automatic: bool | None = None,
+) -> bool:
+    """Warm `exchanger` up and switch it to `transport`. On every rank of the
+    DCP group at once.
+
+    The NCCL warm-up opens a P2P connection to the partner of every stage,
+    and each keeps device memory for good (1.15 GiB at DCP 8), after the KV
+    cache has been sized. An SM peer gather runs every exchange itself and
+    checks its own round trip, so `sm_gather` is built first and NCCL is warmed
+    up only when the gather cannot run.
+
+    Returns:
+        As `install_transport`.
+
+    """
+    transport = resolve_transport(transport)
+    if transport == "sm_gather" and not automatic and cpu_group is not None:
+        if build_sm_peer_gather(exchanger, cpu_group) is not None:
+            return False
+        logger.info(
+            "NIXL DCP pair exchange: SM peer gather unavailable; trying the "
+            "staged SM peer swaps."
+        )
+        transport = "sm_swap"
+    exchanger.warm_up()
+    return install_transport(exchanger, transport, cpu_group, automatic=automatic)
 
 
 def install_transport(

@@ -159,25 +159,19 @@ def test_owned_gate_uses_all_four_k_partitions(requests, q, monkeypatch):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("requests,q", [(3, 6), (3, 8), (4, 6), (4, 8)])
-@torch.inference_mode()
-def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
-    """The new schedule must retain SplitB's recovery records, including padding."""
-    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.kda import prepared
-
-    if torch.cuda.get_device_properties(DEVICE).multi_processor_count != 152:
-        pytest.skip("This TP8 schedule requires 152 SMs")
-
+def _tp8_verify(monkeypatch, requests, q, conv_dtype=torch.bfloat16):
+    """`run()` of one standalone TP8 verify step with a padding slot ->
+    (its kernel, every output)."""
     monkeypatch.setattr("vllm.envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE", True)
     monkeypatch.setattr(
         "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
         lambda: "DS",
     )
     torch.manual_seed(41 + requests + q)
-    pitch = 4 * DIM + D + HEADS
+    pitch = -(-(4 * DIM + D + HEADS) // 16) * 16  # as served: 32-byte rows
     projected = torch.randn(requests * q, pitch, device=DEVICE).bfloat16()
     state = torch.randn(requests + 1, HEADS, D, D, device=DEVICE) * 0.03
-    conv = torch.randn(requests + 1, 3 * DIM, q + 2, device=DEVICE).bfloat16()
+    conv = torch.randn(requests + 1, 3 * DIM, q + 2, device=DEVICE).to(conv_dtype)
     slots = torch.arange(1, requests + 1, dtype=torch.int32, device=DEVICE)[:, None]
     slots[-1] = 0
     records = KDARecoverSSMRecords.allocate(
@@ -185,7 +179,7 @@ def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
     )
     attention = _attention(records)
 
-    def run(owned):
+    def run():
         records.key_gate.zero_()
         records.correction.zero_()
         cache = (conv.clone(), state.clone())
@@ -199,8 +193,27 @@ def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
             accepted=torch.ones(requests, dtype=torch.int32, device=DEVICE),
             q=q,
         )
-        assert bool(getattr(core.kernels[requests, q], "fbowned", False)) == owned
-        return (out, *cache, records.key_gate.clone(), records.correction.clone())
+        outputs = out, *cache, records.key_gate.clone(), records.correction.clone()
+        return core.kernels[requests, q], outputs
+
+    return run
+
+
+@pytest.mark.parametrize("requests,q", [(3, 6), (3, 8), (4, 6), (4, 8)])
+@torch.inference_mode()
+def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
+    """The new schedule must retain SplitB's recovery records, including padding."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.kda import prepared
+
+    sms = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+    if sms not in prepared.STANDALONE_SMS:
+        pytest.skip(f"This TP8 schedule requires {prepared.STANDALONE_SMS} SMs")
+    step = _tp8_verify(monkeypatch, requests, q)
+
+    def run(owned):
+        kernel, outputs = step()
+        assert bool(getattr(kernel, "fbowned", False)) == owned
+        return outputs
 
     prepared.executable.cache_clear()
     try:
@@ -211,6 +224,35 @@ def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
         monkeypatch.setattr(prepared, "owned_schedule", lambda *args: alternate)
         prepared.executable.cache_clear()
         expected = run(not use_owned)
+        for value, ref in zip(actual, expected):
+            torch.testing.assert_close(value, ref, atol=0, rtol=0)
+    finally:
+        prepared.executable.cache_clear()
+
+
+@pytest.mark.parametrize("requests", [9, 12, 15])
+@torch.inference_mode()
+def test_k5_split_b_matches_split(requests, monkeypatch):
+    """KdaSplitB past eight requests returns KdaSplit's bits."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.kda import prepared
+
+    if torch.cuda.get_device_properties(DEVICE).multi_processor_count != 148:
+        pytest.skip("This schedule requires 148 SMs")
+    picked, core = [], prepared.core
+
+    def record(*args, **kwargs):
+        picked.append(core(*args, **kwargs))
+        return picked[-1]
+
+    monkeypatch.setattr(prepared, "core", record)
+    step = _tp8_verify(monkeypatch, requests, 6, torch.float32)
+    prepared.executable.cache_clear()
+    try:
+        actual = step()[1]
+        monkeypatch.setattr(prepared, "kda_split_b_k5", lambda *args: False)
+        prepared.executable.cache_clear()
+        expected = step()[1]
+        assert [type(kernel).__name__ for kernel in picked] == ["KdaSplitB", "KdaSplit"]
         for value, ref in zip(actual, expected):
             torch.testing.assert_close(value, ref, atol=0, rtol=0)
     finally:

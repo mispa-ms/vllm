@@ -19,7 +19,7 @@ def check_dispatch(indexer, ex, patch):
 
     def new_view(pg, dev, world, rank, rows, n, *, dense):
         assert pg is group and dev is device
-        assert (world, rank, n, dense) == (8, 1, 384, True) and rows in (24, 54)
+        assert (world, rank, n, dense) == (8, 1, 384, True) and rows in (24, 96)
         return NS(**common, rows=rows, dense=True)
 
     sig = signature(ex.compile_merge)
@@ -38,6 +38,7 @@ def check_dispatch(indexer, ex, patch):
         paired_wait_rows=(),
         quad_rows=(),
         score_rows=(),
+        warp_max_scores={},
         standalone_tp8=True,
         packed=True,
         f32=False,
@@ -63,22 +64,30 @@ def check_dispatch(indexer, ex, patch):
         view = base._dense_view if b <= 4 else base._wide_dense_view
         assert merge.exchange is (view if want else base)
         if want:
-            for field in ("digits", "settle_all", "stage_pages", "score_windows"):
+            for field in ("digits", "settle_all", "stage_pages"):
                 assert merge.kernel[field]
-            assert not merge.kernel["parallel_init"]
+            assert merge.kernel["score_windows"] == (b <= 9)
+            assert merge.kernel["parallel_init"] == (b > 9)
             assert merge.kernel["early_attention"] == (b in (1, 3))
 
-    for b in (4, 2, 5, 3, 1, 4, 6, 7, 8, 9):
+    for b in (4, 2, 5, 3, 1, 4, *range(6, 17)):
         for q in (1, 6, 8):
             for ids in (False, True):
                 check(b, q, ids, q == 6 and not ids)
     dense, wide = base._dense_view, base._wide_dense_view
-    assert (dense.rows, wide.rows) == (24, 54)
+    assert (dense.rows, wide.rows) == (24, 96)
+    for ctas, page in ((148, 1280), (152, 1408), (148, 1408)):
+        patch(op, "ctas", ctas)
+        patch(op, "page", page)
+        for b in range(1, 17):
+            check(b, 6, False, True)
+    patch(op, "ctas", 152)
+    patch(op, "page", 1280)
     for obj, key, value in (
         (op, "standalone_tp8", False),
         (op, "planes", 2),
         (op, "page", 64),
-        (op, "ctas", 148),
+        (op, "ctas", 144),
         (ex, "LL64", False),
         (ex, "DIGITS_HALF", False),
     ):

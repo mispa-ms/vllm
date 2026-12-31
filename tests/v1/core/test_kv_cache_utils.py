@@ -581,6 +581,35 @@ def test_kv_cache_config_selects_only_transferable_groups():
     )
 
 
+def test_kv_cache_config_transfers_a_group_per_layer():
+    """A `transfer_per_layer` group is one transfer group per layer, each with
+    the whole group's blocks, but still one group of a hash-addressed store."""
+    config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["layer.0"], new_kv_cache_spec()),
+            new_kv_cache_group(
+                ["draft.0", "draft.1"], new_kv_cache_spec(), transfer_per_layer=True
+            ),
+        ],
+    )
+
+    assert config.transfer_group_ids == (0, 1, 1)
+    assert [g.layer_names for g in config.transfer_groups] == [
+        ["layer.0"],
+        ["draft.0"],
+        ["draft.1"],
+    ]
+    assert config.transfer_group_index_by_layer == {
+        "layer.0": 0,
+        "draft.0": 1,
+        "draft.1": 2,
+    }
+    assert config.select_transfer_block_ids(([1], [2, 3])) == ([1], [2, 3], [2, 3])
+    assert config.prefix_cacheable_group_ids == (0, 1)
+
+
 def test_kv_cache_config_selects_prefix_cacheable_groups():
     """Prefix stores exclude scratch state without changing transfer groups."""
     full_group = new_kv_cache_group(["full"], new_kv_cache_spec())

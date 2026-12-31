@@ -432,6 +432,28 @@ def cp_reduce_async_bulk_add_bf16_s2g(
 
 
 @dsl_user_op
+def plus_zero_bf16x2(pair, *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None):
+    """The BF16 pair with -0.0 replaced by +0.0 in both halves."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(pair).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b32 l, h;\n.reg .f32 fl, fh;\n"
+            "shl.b32 l, $1, 16;\nand.b32 h, $1, 0xffff0000;\n"
+            "mov.b32 fl, l;\nmov.b32 fh, h;\n"
+            "add.rn.f32 fl, fl, 0f00000000;\nadd.rn.f32 fh, fh, 0f00000000;\n"
+            "cvt.rn.bf16x2.f32 $0, fh, fl;\n}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def cp_reduce_async_bulk_add_u32_s2g(
     destination_gmem,
     source_smem,
@@ -1091,6 +1113,7 @@ __all__ = [
     "TmaCacheHintEvictFirst",
     "cp_async_bulk_s2g",
     "cp_reduce_async_bulk_add_bf16_s2g",
+    "plus_zero_bf16x2",
     "cp_reduce_async_bulk_add_u32_s2g",
     "cvt_f32_to_fp8_to_f32",
     "cvt_f32x2_to_fp8x2_to_f32x2",

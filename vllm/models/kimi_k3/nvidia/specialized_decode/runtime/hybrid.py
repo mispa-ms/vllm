@@ -92,9 +92,24 @@ def _kda_quant_rows(runtime):
         return ()
     if torch.cuda.get_device_capability(runtime.device) != (10, 3):
         return ()
-    if ep != 48 and (seats := _gp_seats(runtime)):
-        return (runtime.q * seats,)
-    return tuple(range(runtime.q, 17 * runtime.q, runtime.q)) if ep == 48 else ()
+    rows = range(runtime.q, 17 * runtime.q, runtime.q) if ep == 48 else ()
+    return tuple(sorted({*rows, *_gp_rows(runtime)}))
+
+
+def _dsa_partials(runtime):
+    """DcpBox `partials` of the DSA layers (VLLM_K31_HYB_DSA_PROJ)."""
+    if not envs.VLLM_K31_HYB_DSA_PROJ:
+        return "default"
+    if (
+        (runtime.q, max(runtime.wide, default=0)) != (8, 128)
+        or 128 not in runtime.dsa_pair_rows
+        or envs.VLLM_K31_MLA_REQ_OWNER
+    ):
+        raise RuntimeError(
+            "VLLM_K31_HYB_DSA_PROJ needs the GenPhase TP8 DCP8 decode with 16 requests "
+            "of 8 rows and no VLLM_K31_MLA_REQ_OWNER"
+        )
+    return "1-127:bf16,128:proj"
 
 
 def _kda_input_rows(runtime, wide, block_write):
@@ -150,6 +165,7 @@ class HybridAttention(Attention):
                     heads,
                     dsa=True,
                     flashinfer=dsa_on_flashinfer(attention),
+                    partials=getattr(runtime, "dsa_partials", "default"),
                     kv_cache_dtype=attention.mla_attn.mla_attn.kv_cache_dtype,
                 )
                 policy.update(dcp=box, parity=runtime.dsa_layers % 2)
@@ -189,6 +205,7 @@ class HybridAttention(Attention):
 
         self.ax09 = {}
         self.paired_outputs = {}
+        self.gate_pairs: dict[int, Any] = {}
         self.paired_direct_rows: set[int] = set()
         self.early_output: Any = None
         self.panel: Any = None
@@ -291,9 +308,12 @@ class HybridAttention(Attention):
 
     def run_wide(
         self, x, caches, metadata, slot_mapping, q, quantized=None, *, partial=False,
-        columns=None,
+        columns=None, paired=None, gate=None,
     ):
-        """Return the TP partial only when the post kernel owns the reduction."""
+        """Return the TP partial only when the post kernel owns the reduction. With
+        `paired` (`_KdaPost`, prefix, blocks), return the updated prefix, the normalized
+        residual and its quantized form. `gate` (one of `gate_pairs`) projects the BF16
+        `x` and `quantized` together, and the scan reads its finished forget gate."""
         kernel = None
         if q == 6 and x.shape[0] in self.ax09:
             from vllm.v1.worker.gpu import k31_ab
@@ -313,7 +333,11 @@ class HybridAttention(Attention):
             return result if partial else all_reduce(result)
         panel = self.panel
         result = None
-        if panel is not None:
+        if gate is not None:
+            if kernel is None or mode != "1":
+                raise RuntimeError("Missing quantized KDA output")
+            result, kernel = gate(x, quantized)
+        elif panel is not None:
             result = panel.run(
                 quantized,
                 q,
@@ -323,9 +347,9 @@ class HybridAttention(Attention):
                     and mode == "1"
                     and (q == 6 or x.shape[0] < 96 or self.early_output is not None)
                 ),
-                partial=partial,
+                partial=partial or paired is not None,
             )
-        used_panel = result is not None
+        used_panel = gate is None and result is not None
         if result is None:
             result = self.projection.run(
                 x if quantized is None else quantized, projected
@@ -337,6 +361,10 @@ class HybridAttention(Attention):
             )
         else:
             self.run_core(projected, local, caches, metadata, slot_mapping, q)
+        if paired is not None:
+            if kernel is None or mode != "1":
+                raise RuntimeError("Missing quantized KDA output")
+            return paired[0].run(self, local, *paired[1:])
         out = x.new_empty((x.shape[0], self.output_rows))
         result = None
         # AX09 overrides can produce a plain tensor. Only quantized mode 1
@@ -957,27 +985,28 @@ class TpSharedMoe:
         moe = self.moe
         side = _side_stream() if _TPMOE_SIDE else None
         gp = getattr(self, "owner_gp", None)
+        lane = None if gp is None else gp.lanes.get(rows)
         # Graphs only: all DP ranks replay one common width. Eager steps may mix
         # widths over the EP group, and every rank must then run the stock kernel.
-        if (
-            gp is not None
-            and rows == gp.cap * 8
-            and torch.cuda.is_current_stream_capturing()
-        ):
+        if lane is not None and torch.cuda.is_current_stream_capturing():
             if partial or pad or side is None or not self.mx:
                 raise RuntimeError("expected full TP8 owner group")
             main = torch.cuda.current_stream()
-            side = gp.tail.columns.shared_stream
+            tail = lane.tail
+            if gp.shared is not None:
+                gp(x, after_gp=None, shared_input=shared_input)
+                return tail.finish(gp.slot, moe.routed_expert_up_proj.weight, mailbox)
+            side = tail.columns.shared_stream
             # Submit routed work first. The shared path waits only for x.
             gp.fork.record(main)
             gp(x, after_gp=None)
             with torch.cuda.stream(side):
                 gp.fork.wait(side)
-                gp.tail.columns.push(self,x,shared_input)
-                gp.tail.columns.reduce(gp.tail.shared)
+                tail.columns.push(self,x,shared_input)
+                tail.columns.reduce(tail.shared)
                 gp.join.record(side)
             gp.join.wait(main)
-            return gp.tail.finish(gp.slot, moe.routed_expert_up_proj.weight, mailbox)
+            return tail.finish(gp.slot, moe.routed_expert_up_proj.weight, mailbox)
 
         if side is None:
             _dly("K31_DLY_SH_CYC")
@@ -1638,8 +1667,8 @@ def _hybrid_c2_rows(runtime):
 
 # GenPhase owner path (VLLM_K31_HYB_GENPHASE): data-parallel size -> physical
 # experts per rank of the EP group of 8 ranks per data-parallel rank. DP 6 holds
-# 16 redundant experts, so 896 + 16 slots split evenly over 48 ranks.
-_GP_LAYOUTS = {4: 28, 6: 19, 8: 14}
+# 16 redundant or empty slots, so 896 + 16 split evenly over 48 ranks.
+_GP_LAYOUTS = {4: 28, 6: 19, 7: 16, 8: 14}
 # Rows per request -> validated max_num_seqs. Their product splits evenly over TP8.
 _GP_SEATS = {6: (24, 32, 40, 48, 64), 8: (8, 16, 24, 32)}
 
@@ -1650,16 +1679,23 @@ def _gp_enabled():
     return envs.VLLM_K31_HYB_GENPHASE
 
 
+def _gp_off(reason):
+    from vllm import envs
+
+    if envs.VLLM_K31_HYB_GP_FUSED:
+        raise RuntimeError(f"VLLM_K31_HYB_GP_FUSED: {reason}")
+    if _gp_enabled():
+        print(f"K31 GP off: {reason}, stock hybrid MoE path", flush=True)
+
+
 def _gp_static(pc):
     """Physical slots never move: linear placement and no rebalancing. The first
     896 physical experts are then the logical ones, in order."""
     slots = 8 * pc.data_parallel_size * _GP_LAYOUTS[pc.data_parallel_size]
     if pc.expert_placement_strategy != "linear":
         return False
-    if not pc.enable_eplb:
-        return slots == 896
     eplb = pc.eplb_config
-    return (
+    return not pc.enable_eplb or (
         896 + eplb.num_redundant_experts == slots and eplb.step_interval >= 10**9
     )
 
@@ -1730,7 +1766,7 @@ def _gp_preflight(rt):
     local = _GP_LAYOUTS[dp]
     layers = [layer.mlp for layer in rt.layers if layer.is_moe_layer]
     ok = (
-        _gp_seats(rt) > 0
+        bool(_gp_rows(rt))
         and _TPMOE
         and _TPMOE_SIDE
         and not _TPMOE_CHECK
@@ -1749,20 +1785,25 @@ def _gp_preflight(rt):
 def _gp_bind(rt, modules, pc):
     import torch
 
+    from vllm import envs
     from vllm.k31_genphase import configure
 
-    local, seats = _GP_LAYOUTS[pc.data_parallel_size], _gp_seats(rt)
+    local, widths = _GP_LAYOUTS[pc.data_parallel_size], _gp_rows(rt)
     ok = (
         tuple(modules) == tuple(range(1, 93))
         and all(
             m.mx and _gp_scales_ready(m.moe.experts, local) for m in modules.values()
         )
-        and configure(rt.q * seats // 8, pc.data_parallel_size)
+        and configure(
+            tuple(rows // 8 for rows in widths),
+            pc.data_parallel_size,
+            envs.VLLM_K31_HYB_GP_FUSED,
+        )
     )
     if not _gp_agree(rt, ok):
         return
-    ring = _DirectPost._allocate(rt, (rt.q * seats,))
-    if not _gp_agree(rt, ring is not None):
+    rings = {rows: _DirectPost._allocate(rt, (rows,)) for rows in widths}
+    if not _gp_agree(rt, None not in rings.values()):
         return
     made = [
         mod.moe.experts for mod in modules.values()
@@ -1783,21 +1824,24 @@ def _gp_bind(rt, modules, pc):
 
     from vllm.k31_genphase.hybrid_port import bind
 
-    bind(rt, modules, pc, ring)
+    bind(rt, modules, pc, rings)
 
 
-def _gp_seats(runtime):
-    """Seats of the full GenPhase graph (`_GP_SEATS`), else 0."""
+def _gp_rows(runtime):
+    """Rows of the full GenPhase graphs, ascending: `max_num_seqs` requests
+    (`_GP_SEATS`), after the narrower ones of VLLM_K31_HYB_GENPHASE_NARROW."""
     if not _gp_enabled() or not getattr(runtime, "_gp_ready", True):
-        return 0
+        return ()
+    from vllm import envs
     from vllm.config import get_current_vllm_config
 
-    seats = get_current_vllm_config().scheduler_config.max_num_seqs
+    cfg = get_current_vllm_config()
+    seats = cfg.scheduler_config.max_num_seqs
     small = seats not in _GP_SEATS.get(runtime.q, ())
     if (
         small and seats not in small_seats(runtime.q - 1)
     ) or max(runtime.wide, default=0) != runtime.q * seats:
-        return 0
+        return ()
     pc = _fold_parallel(runtime)
     ok = (
         pc is not None
@@ -1805,7 +1849,13 @@ def _gp_seats(runtime):
         and (_gp_static(pc) or _gp_dynamic(pc))
         and _gb300_hybrid(runtime, tuple(_GP_LAYOUTS))
     )
-    return seats if ok else 0
+    if not ok:
+        return ()
+    narrow = ()
+    if envs.VLLM_K31_HYB_GENPHASE_NARROW and pc.data_parallel_size in (4, 6):
+        sizes = cfg.compilation_config.decode_cudagraph_capture_request_sizes or ()
+        narrow = (b for b in sizes if b < seats and b in _GP_SEATS[runtime.q])
+    return tuple(runtime.q * b for b in (*narrow, seats))
 
 
 def _ep48_nvfp4_rows(runtime, rows):
@@ -1813,8 +1863,8 @@ def _ep48_nvfp4_rows(runtime, rows):
     if not any(row in runtime.wide for row in rows):
         return ()
     if _fold_parallel(runtime) is None or not _gb300_hybrid(runtime, (6,)):
-        seats = _gp_seats(runtime)
-        rows = tuple(row for row in rows if seats and row == runtime.q * seats)
+        full = _gp_rows(runtime)
+        rows = tuple(row for row in rows if row in full)
     moe = [layer.mlp for layer in runtime.layers if layer.is_moe_layer]
     if len(moe) != 92 or not all(
         m.use_mega_moe and m.experts.weight_format.name == "nvfp4" for m in moe
@@ -2044,17 +2094,23 @@ def _column_supported(rt, modules, rows):
 
 def _bind_columns(rt, modules, post):
     """Bind one immutable address table to the existing serial post ring.
-    Returns the bound width, its projection and the table."""
+    Returns the projection and the table of each bound width."""
+    from .qout import COLUMN_ROWS, small_rows
+
+    if post is None:
+        return {}
+    # Direct-post setup already agreed this predicate across TP8.
+    widths = [r for r in small_rows(rt.q) + COLUMN_ROWS[rt.q] if r in post.rows]
+    full = _gp_rows(rt)
+    widths = [r for r in widths if r in full] or widths[-1:]
+    pairs = {r: _column_pair(rt, modules, post, r) for r in widths}
+    return {r: pair for r, pair in pairs.items() if pair is not None}
+
+
+def _column_pair(rt, modules, post, rows):
     import torch
     import torch.distributed as dist
 
-    from .qout import COLUMN_ROWS, small_rows
-
-    # Direct-post setup already agreed this predicate across TP8.
-    rows = () if post is None else COLUMN_ROWS[rt.q] + small_rows(rt.q)
-    rows = max((r for r in rows if r in post.rows), default=0)
-    if not rows:
-        return None
     pair = None
     try:
         if _column_supported(rt, modules, rows) and _column_available():
@@ -2077,7 +2133,7 @@ def _bind_columns(rt, modules, post):
         init_logger(__name__).warning("Keeping regular KDA output projections", exc_info=True)
     vote = torch.tensor([int(pair is not None)], device=rt.device, dtype=torch.int32)
     dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=rt.group)
-    return (rows, pair) if vote.item() else None
+    return pair if vote.item() else None
 
 
 def _column_available():
@@ -2253,6 +2309,91 @@ class _DirectPost:
             orig_dtype=prefix.dtype,
             orig_shape=prefix.shape,
             quant_key=get_input_quant_key(layer.self_attn.in_proj_qkvgfab),
+        )
+
+
+class _KdaPost:
+    """VLLM_K31_HYB_KDA_POST: the KDA output projection pushes its TP8 partial into a
+    mailbox of its own, and one kernel reduces it, updates the residual and quantizes
+    the MoE input."""
+
+    def __init__(self, rt, rows):
+        from vllm.k31_opost.paired import Workspace
+
+        self.rows = rows
+        self.owner = Workspace(rt.group, rt.device)
+
+    @classmethod
+    def prepare(cls, rt, modules):
+        import torch
+
+        from vllm import envs
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+        )
+
+        owner = getattr(modules.get(1), "owner_gp", None) if modules else None
+        if not envs.VLLM_K31_HYB_KDA_POST or owner is None or rt.q != 8:
+            return None
+        kda = [a for a in rt.attention.values() if a.kind == "kda"]
+        rows = tuple(
+            r for r in owner.lanes
+            if r == 128
+            and all(a.paired_outputs.get(r, (None, None))[1] is not None for a in kda)
+        )
+        if not _gp_agree(rt, bool(rows)):
+            return None
+        self = cls(rt, rows)
+        kda = [a for a in kda if self.takes(a.layer, a, rows[0], modules)]
+        n = len(kda)
+        # Compile every kernel here: the first use is otherwise inside a graph capture.
+        by_blocks = {a.layer.prev_valid_blocks: a for a in kda}
+        for r in rows:
+            x = torch.zeros(r, 7168, dtype=torch.bfloat16, device=rt.device)
+            local = QuantizedActivation(
+                data=x.new_zeros((r, 1536), dtype=torch.uint8).view(torch.float8_e4m3fn),
+                scale=torch.full((6144,), 127, dtype=torch.uint8, device=rt.device),
+                orig_dtype=x.dtype, orig_shape=(r, 1536), quant_key=None,
+            )
+            blocks = x.new_zeros((r, 8, 7168))
+            for _, a in sorted(by_blocks.items()):
+                self.run(a, local, x, blocks, modules[a.layer.layer_idx])
+        print(f"K31 KDA post: rank {rt.rank}, rows {rows}, {n} layers", flush=True)
+        return self
+
+    def takes(self, layer, attention, rows, modules):
+        return (
+            rows in self.rows
+            and attention.kind == "kda"
+            and layer.layer_idx in modules
+            and layer.use_attn_res
+            and not layer.is_block_write_layer
+            and 1 <= layer.prev_valid_blocks <= 8
+        )
+
+    def run(self, attention, local, prefix, blocks, module):
+        import torch
+
+        from vllm.k31_opost.paired import apply
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+            get_input_quant_key,
+        )
+
+        layer, linear = attention.layer, attention.output.mx
+        rms, norm = layer.mlp_res_norm, layer.post_attention_layernorm
+        prefix, out, codes, sf = apply(
+            local.data, local.scale, linear.weight.t(), linear.weight_scale,
+            self.owner.ws, prefix, blocks, layer.prev_valid_blocks,
+            (layer.mlp_res_proj.weight.squeeze(0), rms.weight, norm.weight),
+            rms.variance_epsilon, norm.variance_epsilon,
+        )
+        return prefix, out, QuantizedActivation(
+            data=codes.view(torch.float8_e4m3fn),
+            scale=sf,
+            orig_dtype=out.dtype,
+            orig_shape=out.shape,
+            quant_key=get_input_quant_key(module.mx_gate_up.layer),
         )
 
 
@@ -2509,8 +2650,8 @@ class HybridStep:
             )
         )
         runtime._gp_ready = _gp_preflight(runtime)
-        if _gp_enabled() and not runtime._gp_ready:
-            print("K31 GP off: unsupported layout, stock hybrid MoE path", flush=True)
+        if not runtime._gp_ready:
+            _gp_off("unsupported layout")
         runtime.dsa_c2_rows = _hybrid_c2_rows(runtime)
         # Restrict the single-warp indexer scan to confirmed verify shapes.
         runtime.dsa_score_rows = _ep48_nvfp4_rows(
@@ -2527,6 +2668,7 @@ class HybridStep:
             if runtime.q == 6
             else (72, 80, 88, 96, 104, 112, 120, 128),
         )
+        runtime.dsa_partials = _dsa_partials(runtime)
         runtime.dsa_tile_rows = (
             _ep48_nvfp4_rows(runtime, (72, 96)) if runtime.q == 6 else ()
         )
@@ -2659,7 +2801,7 @@ class HybridStep:
         if runtime._gp_ready:
             _gp_bind(runtime, self.tpmoe, self.fold_parallel)
             if any(not hasattr(m, "owner_gp") for m in self.tpmoe.values()):
-                print("K31 GP off: not bound, stock hybrid MoE path", flush=True)
+                _gp_off("not bound")
         if runtime.kda_quant_rows:
             from .qin import bind_panels, panel_rows
 
@@ -2726,12 +2868,12 @@ class HybridStep:
                 elif sms == 152 and len(layers) == len(expected):
                     direct = self.wf_quant_requests
                     batches = tuple(sorted({8, *direct}))
-        full = _gp_seats(rt)
+        full = _gp_rows(rt)
         for requests in batches:
-            # The full graph takes the paired replay of `prepare_hybrid_scans`.
-            if requests == full and requests in b32_requests(6):
-                continue
             rows = 6 * requests
+            # The full graphs take the paired replay of `prepare_hybrid_scans`.
+            if rows in full and requests in b32_requests(6):
+                continue
             if rows not in rt.wide or not all(rows in a.wide for a in layers):
                 continue
             compatible = all(k is not None for k in keys) and all(
@@ -2799,6 +2941,7 @@ class HybridStep:
 
     def prepare_columns(self):
         self.columns = _bind_columns(self.runtime, self.tpmoe, self.direct_post)
+        self.kda_post = _KdaPost.prepare(self.runtime, self.tpmoe)
 
     def bind_fused_oproj(self):
         """K31_HYB_OPROJ_FUSED: when any variant runs it, the TP group's o-projection
@@ -2904,7 +3047,7 @@ class HybridStep:
         use_owner = (
             owner is not None
             and q == runtime.q
-            and b == owner.cap * 8
+            and b in owner.lanes
             and torch.cuda.is_current_stream_capturing()
         )
         if pre is not None and use_owner:
@@ -2922,18 +3065,18 @@ class HybridStep:
         mailbox_sites = {l.layer_idx for l in runtime.layers if l.use_attn_res
                          and not l.is_block_write_layer and 1 <= l.prev_valid_blocks <= 8
                          and l.layer_idx not in runtime.aux_layers and l.layer_idx not in delayed} if use_owner else ()
-        width, columns = getattr(self, "columns", None) or (0, None)
+        columns = getattr(self, "columns", {}).get(b)
         if not (
             columns is not None
             and direct is not None
             and q == runtime.q
-            and b == width
             and pbuf is None
             and kda_pf is None
             and len(step.metadata) == len(runtime.layers)
             and torch.cuda.is_current_stream_capturing()
         ):
             columns = None
+        kda_post = getattr(self, "kda_post", None) if use_owner and pbuf is None else None
         try:
             for layer, md in zip(runtime.layers, step.metadata):
                 index = layer.layer_idx
@@ -2956,10 +3099,13 @@ class HybridStep:
                                 index - 1, prefix_sum, hidden, residual
                             )
                         )
+                boxed = mailbox_for is not None
                 if mailbox_for is not None:
                     from vllm.k31_genphase.mailbox_consumer import consume
                     assert mailbox_for == index and pending is None and tapped is None
-                    hidden, prefix_sum, quantized = consume(layer,hidden,prefix_sum,residual,want_mx)
+                    # The fused KDA projection and gate waits for this kernel's end itself.
+                    release = attention is not None and attention.gate_pairs.get(b) is not None
+                    hidden, prefix_sum, quantized = consume(layer,hidden,prefix_sum,residual,want_mx,release)
                     mailbox_for = None
                 elif pending is not None:
                     if pending != index or tapped is not None or want_mx != (index % 4 != 3):
@@ -2984,6 +3130,14 @@ class HybridStep:
                 fused = False
                 send = columns if index in _COLUMN_SITES else None
                 partial = False
+                paired = None
+                # The gate also reads the normalized BF16 input, which the MXFP8
+                # attention residual outside the mailbox does not keep.
+                gate = (
+                    attention.gate_pairs.get(b)
+                    if use_owner and attention is not None and (boxed or quantized is None)
+                    else None
+                )
                 if attention is not None and b in attention.wide:
                     caches = _caches(layer)
                     fused = attention.fused_on(b, prefix_sum, residual)
@@ -3001,16 +3155,25 @@ class HybridStep:
                             and not layer.is_block_write_layer
                             and 1 <= layer.prev_valid_blocks <= 8
                         )
+                        if kda_post is not None and kda_post.takes(
+                            layer, attention, b, self.tpmoe
+                        ):
+                            partial, send = False, None
+                            paired = kda_post, prefix_sum, residual, self.tpmoe[index]
+                        elif gate is not None:
+                            send = None  # the column sender follows the panel projection
                         hidden = attention.run_wide(
                             hidden, caches, md, slots, q, quantized,
-                            partial=partial, columns=send,
+                            partial=partial, columns=send, paired=paired, gate=gate,
                         )
                 else:
                     hidden = all_reduce(layer._run_self_attn(positions, hidden))
                 post = None
                 if send is not None and not partial:
                     raise RuntimeError("Missing KDA column receiver")
-                if partial:
+                if paired is not None:
+                    prefix_sum, *post = hidden
+                elif partial:
                     assert direct is not None
                     post = direct.run(
                         layer, self.tpmoe[index], hidden, residual, prefix_sum,
@@ -3051,7 +3214,7 @@ class HybridStep:
                     elif (pbuf is None and q == runtime.q and index + 1 in mailbox_sites
                           and len(step.metadata) == len(runtime.layers)
                           and (gp_owner := getattr(self.tpmoe.get(index),"owner_gp",None)) is not None
-                          and b == gp_owner.cap * 8):
+                          and b in gp_owner.lanes):
                         mailbox_for = index + 1
                         hidden = self.tpmoe[index].run(hidden,shared_input=shared_input,mailbox=True)
                     else:

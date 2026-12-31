@@ -12,6 +12,8 @@ import torch.distributed as dist
 
 from vllm.logger import init_logger
 
+from ..cutedsl.common.policy import STANDALONE_SMS
+
 logger = init_logger(__name__)
 _H = 7168
 _SENT = -2147483648
@@ -125,7 +127,7 @@ def _build_receiver(rows):
     ).build_and_load()
 
 
-def _compile(model, comm, rows):
+def _compile(model, comm, rows, sms):
     from cuda.bindings.driver import CUstream
     from cutlass.cute import experimental as cute_ext
 
@@ -139,7 +141,7 @@ def _compile(model, comm, rows):
     for linear, _, k in _sites(model):
         if k in codes:
             continue
-        tactic = warp_tactic(rows, _H, k, 152)
+        tactic = warp_tactic(rows, _H, k, sms)
         if (
             tactic.output_tile,
             tactic.token_tile,
@@ -198,10 +200,9 @@ def prepare(model, comm, tp, rows=10):
     # rank-local recoverable operation between entry to a collective and its exit.
     compiled = None
     try:
-        if torch.cuda.get_device_properties(
-            comm.device
-        ).multi_processor_count == 152 and _plain(model, comm.device):
-            compiled = _compile(model, comm, rows)
+        sms = torch.cuda.get_device_properties(comm.device).multi_processor_count
+        if sms in STANDALONE_SMS and _plain(model, comm.device):
+            compiled = _compile(model, comm, rows, sms)
     except Exception as exc:
         logger.warning_once(
             "DSpark projection multicast disabled during prepare: %s", exc

@@ -319,14 +319,26 @@ def _split_windowed_draft(vllm_config: VllmConfig) -> bool:
     pipeline stages with packed caches) to a decode instance without stages,
     and push refuses a layer that is in different cache groups on the two
     ends. Push mode therefore splits on every instance, so both ends group
-    the draft's layers the same way. A DCP pair-exchange decode pulls from such
-    a prefill instead, and says so with `producer_pipeline_parallel`.
+    the draft's layers the same way. A DCP pair-exchange decode, which pulls
+    from such a prefill, keeps one group and only transfers its layers apart
+    (`_transfer_windowed_draft_per_layer`).
     """
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return True
     kv_transfer_config = vllm_config.kv_transfer_config
-    return kv_transfer_config is not None and (
-        kv_transfer_config.uses_nixl_push or kv_transfer_config.nixl_producer_has_stages
+    return kv_transfer_config is not None and kv_transfer_config.uses_nixl_push
+
+
+def _transfer_windowed_draft_per_layer(vllm_config: VllmConfig) -> bool:
+    """Whether KV transfer must see each sliding-window layer of a draft as a
+    group of its own although this instance may group them: it pulls from a
+    pipeline-parallel prefill, whose stages split them
+    (`_split_windowed_draft`), and says so with `producer_pipeline_parallel`."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.nixl_producer_has_stages
+        and not _split_windowed_draft(vllm_config)
     )
 
 
@@ -819,9 +831,17 @@ def _get_packed_kv_cache_groups(
         balanced = len(set(map(len, page_size_layers.values()))) == 1
         windowed_draft = _is_windowed_draft(bucket.values())
         bucketed.append((bucket_group, page_size_layers, balanced, windowed_draft))
+    draft_layers: frozenset[str] = frozenset()
     if any(windowed for *_, windowed in bucketed) and not _split_windowed_draft(
         vllm_config
     ):
+        if _transfer_windowed_draft_per_layer(vllm_config):
+            draft_layers = frozenset(
+                name
+                for group, *_, windowed in bucketed
+                if windowed
+                for name in group.layer_names
+            )
         bucketed = [(*bucket[:3], False) for bucket in bucketed]
 
     def repeats_in(page_size_layers: dict[int, list[str]]) -> int:
@@ -919,6 +939,13 @@ def _get_packed_kv_cache_groups(
                 )
             )
 
+    if draft_layers:
+        groups = [
+            replace(group, transfer_per_layer=True)
+            if draft_layers.issuperset(group.layer_names)
+            else group
+            for group in groups
+        ]
     return groups
 
 

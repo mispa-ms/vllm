@@ -3,7 +3,7 @@ import torch
 from . import ROWS
 from .attn_res_1cta_v2 import run_attn_res_1cta_mailbox
 
-def consume(layer, mailbox, prefix, blocks, quant):
+def consume(layer, mailbox, prefix, blocks, quant, release=False):
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, get_input_quant_key
     n=layer.prev_valid_blocks
     m=prefix.shape[0]
@@ -23,7 +23,7 @@ def consume(layer, mailbox, prefix, blocks, quant):
         mx=(q,sf,sfb)
     updated,out=run_attn_res_1cta_mailbox(prefix,mailbox,snapshots,*w,
         float(layer.self_attention_res_norm.variance_epsilon),float(layer.input_layernorm.variance_epsilon),
-        mx_out=mx,use_pdl=False)
+        mx_out=mx,use_pdl=False,release=release)
     if not quant:return out,updated,None
-    return updated,updated,QuantizedActivation(data=q,scale=sf,orig_dtype=prefix.dtype,
+    return out,updated,QuantizedActivation(data=q,scale=sf,orig_dtype=prefix.dtype,
         orig_shape=prefix.shape,quant_key=get_input_quant_key(layer.self_attn.in_proj_qkvgfab))

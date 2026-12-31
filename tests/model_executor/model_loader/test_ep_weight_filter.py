@@ -4,11 +4,13 @@
 
 import glob
 import tempfile
+from types import SimpleNamespace
 
 import huggingface_hub.constants
 import pytest
 import torch
 
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
@@ -305,9 +307,16 @@ class TestShouldSkipWeight:
             "model.layers.0.mlp.experts.200.gate_proj.weight_packed", self.local_ids
         )
 
-    def test_remote_expert_scale_not_skipped(self):
+    def test_remote_expert_block_scale_skipped(self):
+        # Per-block scales only feed their own expert's GEMM.
+        name = "model.layers.0.mlp.experts.{}.gate_proj.weight_scale"
+        assert should_skip_weight(name.format(200), self.local_ids)
+        assert not should_skip_weight(name.format(10), self.local_ids)
+
+    @pytest.mark.parametrize("scale", ["input_scale", "weight_scale_2"])
+    def test_remote_expert_global_scale_not_skipped(self, scale):
         assert not should_skip_weight(
-            "model.layers.0.mlp.experts.200.gate_proj.weight_scale", self.local_ids
+            f"model.layers.0.mlp.experts.200.gate_proj.{scale}", self.local_ids
         )
 
     def test_boundary_expert(self):
@@ -506,3 +515,43 @@ class TestEpFilterOnSyntheticMoeWeights:
         # Experts 2, 3, 4 are on rank 0's plain partition and stay filtered.
         expert_names = {n for n in loaded if parse_expert_id(n) is not None}
         assert len(expert_names) == 5 * 3
+
+
+# ---------------------------------------------------------------------------
+# Unit test for the filter's expert layout without EPLB
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("num_empty_experts", "expected"),
+    [(None, range(878, 896)), (0, range(878, 896)), (16, range(893, 912))],
+)
+def test_filter_follows_the_empty_slots_of_the_model(
+    monkeypatch, num_empty_experts, expected
+):
+    """896 experts over 48 ranks, seen from the last rank."""
+    parallel_config = SimpleNamespace(
+        enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
+        enable_elastic_ep=False,
+        enable_eplb=False,
+        data_parallel_size=6,
+        tensor_parallel_size=8,
+        prefill_context_parallel_size=1,
+        expert_placement_strategy="linear",
+    )
+    config = SimpleNamespace(parallel_config=parallel_config)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(
+        "vllm.distributed.get_dp_group", lambda: SimpleNamespace(rank_in_group=5)
+    )
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 7)
+    model = torch.nn.Sequential(torch.nn.Identity())
+    if num_empty_experts is not None:
+        model[0].num_empty_experts = num_empty_experts
+    loader = DefaultModelLoader.__new__(DefaultModelLoader)
+    loader.local_expert_ids = None
+    loader._init_ep_weight_filter(
+        model, SimpleNamespace(is_moe=True, get_num_experts=lambda: 896)
+    )
+    assert loader.local_expert_ids == set(expected)

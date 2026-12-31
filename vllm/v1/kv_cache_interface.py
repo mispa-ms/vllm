@@ -818,6 +818,9 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Whether KV transfer sees each layer of the group as a group of its own,
+    # all holding this group's blocks: the peer gives each layer its own group.
+    transfer_per_layer: bool = False
 
     @classmethod
     def from_layers(
@@ -1012,11 +1015,13 @@ class KVCacheConfig:
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
-        """IDs of cache groups that participate in external KV transfer."""
+        """The cache group ID behind each of `transfer_groups`: a
+        `transfer_per_layer` group's ID repeats once per layer."""
         return tuple(
             group_id
             for group_id, group in enumerate(self.kv_cache_groups)
             if group.enable_kv_transfer
+            for _ in range(len(group.layer_names) if group.transfer_per_layer else 1)
         )
 
     @cached_property
@@ -1024,7 +1029,7 @@ class KVCacheConfig:
         """IDs of transferable groups eligible for hash-addressed stores."""
         return tuple(
             group_id
-            for group_id in self.transfer_group_ids
+            for group_id in dict.fromkeys(self.transfer_group_ids)
             if self.kv_cache_groups[group_id].prefix_cacheable
         )
 
@@ -1038,10 +1043,17 @@ class KVCacheConfig:
 
     @cached_property
     def transfer_groups(self) -> tuple[KVCacheGroup, ...]:
-        """Cache groups that participate in external KV transfer."""
-        return tuple(
-            self.kv_cache_groups[group_id] for group_id in self.transfer_group_ids
-        )
+        """Cache groups that participate in external KV transfer; a
+        `transfer_per_layer` group counts as one single-layer group per layer."""
+        groups: list[KVCacheGroup] = []
+        for group in self.kv_cache_groups:
+            if not group.enable_kv_transfer:
+                continue
+            if group.transfer_per_layer:
+                groups.extend(group.for_layers((name,)) for name in group.layer_names)
+            else:
+                groups.append(group)
+        return tuple(groups)
 
     @cached_property
     def transfer_group_index_by_layer(self) -> dict[str, int]:
@@ -1055,7 +1067,7 @@ class KVCacheConfig:
     def select_transfer_block_ids(
         self, block_ids: Sequence[list[int]]
     ) -> tuple[list[int], ...]:
-        """Select block IDs for externally transferable cache groups."""
+        """Select each transfer group's block IDs (see `transfer_groups`)."""
         if len(block_ids) != len(self.kv_cache_groups):
             raise ValueError(
                 f"Expected {len(self.kv_cache_groups)} KV cache groups, "

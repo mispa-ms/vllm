@@ -163,9 +163,15 @@ Current push PP + HMA limitations:
 
 A decode with `dcp_pair_exchange` may pull from a prefill with
 `pipeline_parallel_size` > 1. Set `"producer_pipeline_parallel": true` in the
-decode's NIXL `kv_connector_extra_config` in that case, so that it groups the
-draft's KV cache layers the way the prefill stages do. Otherwise requests fail
-with a KV cache group count mismatch.
+decode's NIXL `kv_connector_extra_config` in that case, so that it transfers the
+draft's KV cache layers one by one, the way the prefill stages group them.
+Otherwise requests fail with a KV cache group count mismatch. The decode still
+keeps those layers in one KV cache group, so the flag does not change its KV
+cache capacity.
+
+With `"dcp_pair_exchange_transport": "sm_gather"` and the whole DCP group on one
+host, the decode exchanges rows through shared device buffers and does not open
+NCCL peer connections for the exchange, which leaves more free device memory.
 
 With `dcp_pair_exchange` enabled and `dcp_pair_exchange_transport` omitted,
 the decode workers can gather rows directly from peers across two four-GPU

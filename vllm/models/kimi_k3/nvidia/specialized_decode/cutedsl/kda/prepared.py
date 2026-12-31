@@ -14,7 +14,7 @@ from cutlass.cute.runtime import make_fake_stream
 import vllm.envs as envs
 
 from ..common.host import fake, layout, stream, to_cute
-from ..common.policy import batch_table
+from ..common.policy import STANDALONE_SMS, batch_table, on_b300
 from . import fused_ws, specialized
 from .fused import KdaFused
 from .fused_ws import KdaFusedWS
@@ -201,7 +201,7 @@ def owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias, sms):
     # CTAs per SM. Keep SplitB for k5 B4, where it wins in the full step.
     if (
         envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
-        and sms == 152
+        and sms in STANDALONE_SMS
         and heads == 12
         and gate_mode == 1
         and (requests == 3 or (requests == 4 and tokens == 8))
@@ -319,6 +319,17 @@ def kda_split_b(heads, requests, tokens, record):
     if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
         return kda_split_b_listed(KDA_SPLIT_B_TABLE, heads, requests)
     return hyb_dispatch() and kda_split_b_listed(HYB_KDA_SPLIT_B, heads, requests)
+
+
+def kda_split_b_k5(heads, requests, tokens, record, sms):
+    """B300 standalone TP8 k = 5: nine to fifteen requests on the lean KdaSplitB."""
+    return (
+        envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+        and record
+        and sms == 148
+        and (heads, tokens) == (12, 6)
+        and 9 <= requests <= 15
+    )
 
 
 def kda_split_b_lean(heads, requests):
@@ -495,8 +506,9 @@ def core(
     schedule = schedule.get(requests, (0, 0, 0)) if gate_mode != 2 else (0,) * 3
     if schedule[0] >= 2 and specs[9][1][-2:] != (128, 1):  # staging needs whole rows
         schedule = (1, *schedule[1:4])  # no evict hint without staging
-    if kda_split_b(heads, requests, tokens, record) and schedule[0] < 2:
-        if kda_split_b_lean(heads, requests):
+    split_k5 = kda_split_b_k5(heads, requests, tokens, record, sms)
+    if (split_k5 or kda_split_b(heads, requests, tokens, record)) and schedule[0] < 2:
+        if split_k5 or kda_split_b_lean(heads, requests):
             schedule = (*schedule, 0, 0, 0)[:5] + (1,)
         owned = owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias, sms)
         if owned is not None:
@@ -534,6 +546,7 @@ def executable(
     gate_output=False,
     value_warp=False,
     tap_window=False,
+    precomputed_gate=False,
 ):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
@@ -753,6 +766,38 @@ def executable(
             # Retained EP48 B13–16 scans load their upper rows directly.
             if kernel.RETAIN_REPLAY and kernel.items in RETAIN_ITEMS:
                 kernel.ROW_GROUP = 16
+        standalone = (
+            type(kernel) is KdaSplitWF
+            and not (paired or ax09 or quant)
+            and heads == 12
+            and tokens == kernel.rq
+            and kernel.conv_dim_first
+            and specs[9][2] == torch.float32
+            and specs[9][1][-2:] == (128, 1)
+            and on_b300(device)
+        )
+        if standalone and (tokens, kernel.items) == (6, 192):
+            # The paired k5 replay options, with the BF16 output.
+            kernel.DOT_TILE, kernel.ROW_GROUP = 2, 16
+            kernel.PAIR_REDUX = kernel.PRIOR_WARPS = True
+            kernel.DIRECT_CHECKPOINT = kernel.RETAIN_REPLAY = True
+        elif standalone and tokens == 5 and 2 * 148 < kernel.items <= 4 * 148:
+            kernel = KdaSplitOneWave(
+                heads,
+                tokens,
+                kernel.gate_mode,
+                has_bias,
+                *stream_layout(specs, tokens),
+                kernel.items,
+                kernel.rq,
+            )
+            kernel.QUANT_OUT = False
+            # Three per SM leave each thread more registers than four.
+            kernel.SCAN_CTAS = 3 if kernel.items <= 3 * 148 else 4
+        if precomputed_gate:
+            assert paired and type(kernel) is KdaSplitWF and kernel.PREP_BULK
+            assert kernel.conv_dim_first and tokens == 8 and kernel.items in (96, 192)
+            kernel.PRECOMPUTED_GATE = True
         blocks = split_workspace(device, kernel.items, kernel.block_bytes)
         if quant:
             kernel.QUANT_OUT = True
@@ -847,6 +892,8 @@ class PreparedKda:
     KdaFusedWS run KdaSplitPS (set by the DEP build, which holds every head)."""
 
     standalone_gb300 = False
+    precomputed_gate = False  # `projected` is a gate.provider.Projections
+    refresh_gate = None
 
     def __init__(self, attention, policies, conv_dim_first, persistent_scan=False):
         bias, dt = attention.conv1d.bias, attention.dt_bias
@@ -886,6 +933,8 @@ class PreparedKda:
             self.fb_frag.copy_(fb_fragments(self.weights[2]))
         if self.fb_owned is not None:
             self.fb_owned.copy_(fb_owned_fragments(self.weights[2]))
+        if self.refresh_gate is not None:
+            self.refresh_gate()
 
     def _operands(self, caches, projected, slots, out, accepted=None, deferred=()):
         """Kernel tensors in launch order: 13 before the scalars, then F_B (and the
@@ -895,6 +944,12 @@ class PreparedKda:
         conv = conv if self.conv_dim_first else conv.transpose(-1, -2)
         w, bias, fb, a_log, dt, norm = self.weights
         d, h = self.dim, self.heads
+        if self.precomputed_gate:
+            x, beta, gate = projected
+            return (
+                x[:, :3 * d], w, bias, conv, gate, beta, a_log, dt, slots, state, out,
+                x[:, 3 * d:], norm, fb, accepted, *self.records, *deferred,
+            )
         p = lambda start, width: projected[:, start : start + width]
         ops = (p(0, 3 * d), w, bias, conv, p(4 * d, 128), p(4 * d + 128, h), a_log, dt)
         tail = (fb,) if accepted is None else (fb, accepted, *self.records, *deferred)
@@ -1346,20 +1401,21 @@ def _paired_outputs(rt, layers, owners, key, direct):
 
 def prepare_hybrid_scans(rt):
     """Specialize only fully prepared shapes, once before graph capture."""
-    from ...runtime.hybrid import MxProjection, _gb300_hybrid, _gp_seats, attention_kind
+    from ...runtime.hybrid import MxProjection, _gb300_hybrid, _gp_rows, attention_kind
     from ...runtime.qin import b32_requests
 
     for a in rt.attention.values():
         if a.kind == "kda":
             a.paired_outputs = {}
             a.paired_direct_rows = set()
+            a.gate_pairs = {}
     q = rt.q
-    # GenPhase deployments other than EP48 validated only the full graph.
+    # GenPhase deployments other than EP48 validated only the full graphs.
     ep48 = _gb300_hybrid(rt, (6,))
-    gp_seats = 0 if ep48 else _gp_seats(rt)
+    gp_rows = () if ep48 else _gp_rows(rt)
     if (
         not any(t == q for t, _ in _HYBRID_SCANS)
-        or not (ep48 or gp_seats)
+        or not (ep48 or gp_rows)
         or torch.cuda.get_device_properties(rt.device).multi_processor_count != 152
         or len(_hyb_values()) != 1
         or _fuse_values() != {"1"}
@@ -1391,7 +1447,7 @@ def prepare_hybrid_scans(rt):
     ):
         scans.update(dict.fromkeys(sorted(_PACKED_VERIFY), (0, 0, False)))
     for (t, b), (tile, ctas, direct) in scans.items():
-        if gp_seats and b != gp_seats:
+        if gp_rows and b * q not in gp_rows:
             continue
         if t != q or b * q not in rt.wide:
             continue
@@ -1400,6 +1456,10 @@ def prepare_hybrid_scans(rt):
         if any(c is None for c in owners) or len({id(c) for c in owners}) != 69:
             continue
         if _paired_outputs(rt, layers, owners, key, direct):
+            if envs.VLLM_K31_HYB_KDA_GATE and b * q == 128 and 128 in _gp_rows(rt):
+                from .gate.provider import bind
+
+                bind(rt, layers, b * q)
             continue
         if not tile:
             continue

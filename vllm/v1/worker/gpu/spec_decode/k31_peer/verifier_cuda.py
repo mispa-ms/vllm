@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm
 
+from vllm import envs
 from vllm.models.kimi_k3.nvidia.specialized_decode.symm import peer_rendezvous
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as scan
@@ -35,7 +36,10 @@ def _proposals(
     BASE: tl.constexpr,
     WIDTH: tl.constexpr,
     ROWS: tl.constexpr,
+    epoch=None,
 ):
+    if epoch is not None:
+        tl.atomic_add(epoch, 1)
     r = tl.arange(0, ROWS)
     step = tl.load(steps + r, mask=r < R, other=0)
     # In a compacted sequence the next row is step zero at each boundary.
@@ -101,11 +105,73 @@ def _select(peers, ids, cols, R, ROWS: tl.constexpr):
         tl.store(cols + f * R + r, value, mask=r < R)
 
 
+@triton.jit
+def _meet(flags, boxes, epoch, rank):
+    # A TP8 barrier inside the launch that reads the peers' packets. Program 0 tells
+    # every rank that this rank's earlier launches are complete, and every program
+    # waits for all eight. It never waits before telling, so no rank holds back
+    # another, however few of its programs are resident.
+    now = tl.load(epoch)
+    lane = tl.arange(0, 128)
+    if tl.program_id(0) == 0:
+        tl.inline_asm_elementwise(
+            "{ .reg .pred p; setp.ne.s32 p, $3, 0; fence.acq_rel.sys; "
+            "@p st.relaxed.sys.global.b64 [$1], $2; mov.b64 $0, $2; }",
+            "=l,l,l,r",
+            [
+                tl.load(boxes + lane % 8) + rank * 8,
+                now + tl.zeros([128], tl.int64),
+                (lane < 8).to(tl.int32),
+            ],
+            dtype=tl.int64,
+            is_pure=False,
+            pack=1,
+        )
+    behind = 1
+    while behind > 0:
+        seen = tl.inline_asm_elementwise(
+            "ld.acquire.sys.global.b64 $0, [$1];",
+            "=l,l",
+            [flags + (lane % 8).to(tl.int64) * 8],
+            dtype=tl.int64,
+            is_pure=False,
+            pack=1,
+        )
+        behind = tl.max((seen < now).to(tl.int32), axis=0)
+
+
+@triton.jit
+def _meet_unpack(
+    flags,
+    boxes,
+    epoch,
+    rank,
+    peers,
+    output,
+    ids,
+    cols,
+    R,
+    FIELDS: tl.constexpr,
+    UNIT: tl.constexpr,
+    PITCH: tl.constexpr,
+    FIX_ARGMAX: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # `_unpack`, and `_select` in one more program, behind `_meet`.
+    _meet(flags, boxes, epoch, rank)
+    if ids is None:
+        _unpack(peers, output, R, FIELDS, UNIT, PITCH, FIX_ARGMAX)
+    elif tl.program_id(0) == tl.num_programs(0) - 1:
+        _select(peers, ids, cols, R, ROWS)
+    else:
+        _unpack(peers, output, R, FIELDS, UNIT, PITCH, FIX_ARGMAX)
+
+
 class TP8Verifier:
     def __init__(self, group, cache_size, k, device, full=None, max_reqs=16):
         if dist.get_world_size(group) != 8 or dist.get_backend(group) != "nccl":
             raise ValueError("Requires a dedicated eight-rank NCCL process group")
-        if k not in (5, 7) or not 1 <= cache_size <= 4096:
+        if k not in (4, 5, 7) or not 1 <= cache_size <= 4096:
             raise ValueError("Unsupported speculative depth or cache size")
         self.group = group
         self.rank = dist.get_rank(group)
@@ -130,16 +196,29 @@ class TP8Verifier:
             (self.max_rows, SHARD), dtype=torch.bfloat16, device=self.device
         )
         self.pool = torch.cuda.graph_pool_handle()
+        self.fused = envs.K31_HYB_SPEC_FUSED
 
     def init_packets(self):
         # Each stage has disjoint storage. The first TP8 barrier of localize
         # orders every read from the previous call before any new writes.
         shapes = (self.max_rows, 17), (self.max_rows, 3), (self.max_reqs, 48)
         sizes = [m * n for m, n in shapes]
+        sizes.append(3 * 8 * 2)  # int64 flags of `_meet`, by stage and rank
         self.mail = symm.empty((sum(sizes),), device=self.device, dtype=torch.float32)
+        # Only bonus rows are never written; every reader sees zeros there.
+        self.mail.zero_()
+        self.epoch = torch.zeros(1, dtype=torch.int64, device=self.device)
         self.link = peer_rendezvous(self.mail, self.group)
-        self.slots = tuple(
-            t.view(shape) for t, shape in zip(self.mail.split(sizes), shapes)
+        *slots, flags = self.mail.split(sizes)
+        self.slots = tuple(t.view(shape) for t, shape in zip(slots, shapes))
+        self.flags = flags.view(torch.int64).view(3, 8)
+        self.boxes = torch.tensor(
+            [
+                [int(p) + t.storage_offset() * 8 for p in self.link.buffer_ptrs]
+                for t in self.flags
+            ],
+            dtype=torch.int64,
+            device=self.device,
         )
         self.ptrs = torch.tensor(
             [
@@ -151,14 +230,39 @@ class TP8Verifier:
         )
         assert self.ptrs.shape == (3, 8)
 
-    def exchange(self, packet, fields, unit=1, fix=False):
+    def new_outputs(self, n):
+        return (
+            torch.empty((n, self.k + 1), dtype=torch.int64, device=self.device),
+            torch.empty((n,), dtype=torch.int32, device=self.device),
+        )
+
+    def exchange(self, packet, fields, unit=1, fix=False, ids=None, cols=None):
         r, pitch = packet.shape
         slot = {17: 0, 3: 1, 48: 2}[pitch]
         assert packet.data_ptr() == self.slots[slot].data_ptr()
-        self.link.barrier(channel=0)
         peers = self.ptrs[slot]
         out = packet.new_empty((fields, r, 20 * unit))
-        _unpack[(triton.cdiv(out.numel(), 256),)](
+        grid = triton.cdiv(out.numel(), 256)
+        if self.fused:
+            _meet_unpack[(grid + (ids is not None),)](
+                self.flags[slot].data_ptr(),
+                self.boxes[slot],
+                self.epoch,
+                self.rank,
+                peers,
+                out.view(torch.int32),
+                ids,
+                cols,
+                r,
+                FIELDS=fields,
+                UNIT=unit,
+                PITCH=pitch,
+                FIX_ARGMAX=fix,
+                ROWS=self.max_rows,
+            )
+            return out
+        self.link.barrier(channel=0)
+        _unpack[(grid,)](
             peers,
             out.view(torch.int32),
             r,
@@ -167,7 +271,9 @@ class TP8Verifier:
             PITCH=pitch,
             FIX_ARGMAX=fix,
         )
-        return peers, out
+        if ids is not None:
+            _select[(1,)](peers, ids, cols, r, ROWS=self.max_rows)
+        return out
 
     def verify(
         self,
@@ -184,6 +290,7 @@ class TP8Verifier:
         *,
         block=False,
         rates=None,
+        out=None,
     ):
         """Raw head BF16, global token IDs and positions, replicated request metadata.
 
@@ -226,7 +333,9 @@ class TP8Verifier:
         w = self.width
         db = self.cache
         m = w // 8192
-        packet = self.slots[0][:r].zero_()
+        packet = self.slots[0][:r]
+        if not self.fused:
+            packet.zero_()
         stock._compute_local_logits_stats_kernel[(r, m)](
             packet[:, :3].view(torch.int32),
             17,
@@ -268,10 +377,10 @@ class TP8Verifier:
             BASE=self.base,
             WIDTH=w,
             ROWS=self.max_rows,
+            epoch=self.epoch if self.fused else None,
         )
-        peers, stats = self.exchange(packet, 5, fix=True)
         cols = t.new_empty((2, r), dtype=torch.float32)
-        _select[(1,)](peers, ids, cols, r, ROWS=self.max_rows)
+        stats = self.exchange(packet, 5, fix=True, ids=ids, cols=cols)
         arg = stats[0].view(torch.int32)
         tm, ts, dm, ds = stats[1], stats[2], stats[3], stats[4]
         # The scan kernels read sampled-column vectors, never a full vocabulary.
@@ -337,9 +446,8 @@ class TP8Verifier:
                 PADDED_VOCAB_NUM_BLOCKS=32,
                 draft_temp_ptr=temp,
             )
-            mass = self.exchange(mp, 1)[1][0]
-        sampled = ids.new_empty((n, self.k + 1), dtype=torch.int64)
-        count = ids.new_empty((n,), dtype=torch.int32)
+            mass = self.exchange(mp, 1)[0]
+        sampled, count = out or self.new_outputs(n)
         tlse = t.new_empty((n,), dtype=torch.float32)
         dlse = t.new_empty((n,), dtype=torch.float32)
         scan._rejection_kernel[(n,)](
@@ -387,7 +495,9 @@ class TP8Verifier:
             draft_temp_ptr=temp,
             num_warps=1,
         )
-        rp = self.slots[2][:n].zero_()
+        rp = self.slots[2][:n]
+        if not self.fused:
+            rp.zero_()
         scan._resample_kernel[(n, w // 1024)](
             rp[:, :24].view(torch.int32),
             48,
@@ -428,7 +538,7 @@ class TP8Verifier:
             SKIP_MASKED_BLOCKS=False,
             draft_temp_ptr=temp,
         )
-        winners = self.exchange(rp, 2, unit=8)[1]
+        winners = self.exchange(rp, 2, unit=8)
         stock._insert_resampled_kernel[(n,)](
             sampled,
             self.k + 1,

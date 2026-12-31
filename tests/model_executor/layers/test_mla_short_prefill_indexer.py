@@ -20,6 +20,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
+    build_prefill_chunk_metadata,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
@@ -1172,6 +1173,86 @@ def _build_paged_cache(
         ).view(n, page_kv, 1, head_bytes)
         kv_cache[block_table[b, :n].long()] = split
     return kv_cache, block_table
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_dcp_prefill_logits_hold_the_local_shard(workspace_init, monkeypatch, rank):
+    """A DCP rank's dense prefill logits are as wide as its KV shard, not the
+    whole context, and hold the same scores as full-width logits."""
+    _skip_unless_sm100_sparse_kernels()
+    torch.manual_seed(0)
+    world, topk, rows, length = 8, 512, 40, 50_001
+    local = torch.tensor([(length + world - 1 - rank) // world], device="cuda")
+    cache, block_table = _build_paged_cache(local, 64, 128, "fp8")
+    query_start = torch.tensor([0, rows], dtype=torch.int32)
+    seq_lens = torch.tensor([length], dtype=torch.int32)
+    chunk = build_prefill_chunk_metadata(
+        0,
+        1,
+        query_start.cuda(),
+        query_start,
+        seq_lens.cuda(),
+        seq_lens.cuda(),
+        seq_lens,
+        block_table,
+        1,
+        dcp_rank=rank,
+        dcp_world_size=world,
+    )
+    metadata = make_indexer_metadata(num_prefill_tokens=rows)
+    metadata.prefill.chunks = [chunk]
+    context = SimpleNamespace(
+        attn_metadata={INDEXER_LAYER: metadata}, no_compile_layers={}
+    )
+    monkeypatch.setattr(sparse_indexer, "get_forward_context", lambda: context)
+
+    def all_gather(packed, dim):
+        # The other ranks hold no candidate.
+        gathered = packed.new_full((world, *packed.shape), -1)
+        gathered[rank] = packed
+        return gathered.flatten(0, 1)
+
+    group = SimpleNamespace(all_gather=all_gather)
+    monkeypatch.setattr(sparse_indexer, "get_dcp_group", lambda: group)
+    dense_logits = sparse_indexer.fp8_fp4_mqa_logits
+    widths = []
+
+    def check_logits(q, kv, weights, starts, ends, width, **kwargs):
+        logits = dense_logits(q, kv, weights, starts, ends, width, **kwargs)
+        full = dense_logits(q, kv, weights, starts, ends, length, **kwargs)
+        valid = torch.arange(width, device="cuda") < (ends - starts)[:, None]
+        assert torch.equal(logits[valid], full[:, :width][valid])
+        widths.append(width)
+        return logits
+
+    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", check_logits)
+    q = (torch.randn(rows, 32, 128, device="cuda") * 16).to(torch.float8_e4m3fn)
+    out = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+    sparse_indexer.sparse_attn_indexer(
+        torch.empty((rows, 1), device="cuda"),
+        INDEXER_LAYER,
+        cache.squeeze(2),
+        q,
+        None,
+        None,
+        torch.randn(rows, 32, device="cuda") / 16,
+        128,
+        "ue8m0",
+        topk,
+        128,
+        length,
+        length,
+        out,
+        True,
+        False,
+        False,
+        "",
+        dcp_rank=rank,
+        dcp_world_size=world,
+        logits_dtype=torch.bfloat16,
+    )
+    assert widths == [-(-length // world)]
+    assert ((out % world == rank) & (out < length)).all()
 
 
 @pytest.mark.skipif(

@@ -130,7 +130,7 @@ from .shared_expert_helper import (
 )
 from .token_comm_gen_specialized import GenphaseTokenComm, GenphaseTokenCommArgs, read_globaltimer, st_relaxed_gpu_b64
 from .genphase_tail import GenphaseTail
-from .weight_prefetch import prefetch_span
+from .weight_prefetch import prefetch_span, prefetch_waves_until_ready
 
 
 _aot_symbol_prefix = "blackwell_genphase_mega_moe_aot"
@@ -261,8 +261,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         schedule_policy = impl_desc["schedule_policy"]
         decode = len(schedule_policy) == 2 and schedule_policy[0] == "decode"
-        if decode and problem_desc.get("shared_expert", False):
-            raise ValueError("The shared expert runs under the grouped or phase_interleave scheduler, not decode.")
+        # L6 Wave-3: decode (2,1) supports fused heterogeneous MXFP8 shared_expert via shared_prologue before W3.
         if decode:
             supplied_cluster_shape_mn = impl_desc.get("cluster_shape_mn")
             self.cluster_shape_mn = (
@@ -883,6 +882,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_be4sf" if self.blind_prefetch_e4_sf else "")
             + (f"_bcta{self.blind_prefetch_max_ctas}" if self.blind_prefetch_max_ctas else "")
             + ("_b4w" if self.blind_prefetch_4warp else "")
+            + (f"_bw{self.blind_prefetch_waves}n{self.blind_prefetch_wave_ns}" if self.blind_prefetch_waves > 1 else "")
+            + ("_lpdl" if self.token_comm.late_pdl else "")
             + ("_partail" if self.parallel_signal_done else "")
             + ("_ecbar" if self.early_cluster_barrier else "")
             + ("_epb" if self.token_comm.early_payload_publish else "")
@@ -901,6 +902,36 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_h2d" if self.token_comm.helper_2d_poll else "")
             + ("_pstr" if self.token_comm.pusher_stripe_ctas else "")
             + (f"_exr{self.token_comm.ex_refine_ctas}" if self.token_comm.ex_refine_ctas else "")
+            + (f"_dr{self.token_comm.direct_refine_mode}" if self.token_comm.use_direct_refine else "")
+            + (
+                f"_prp{self.token_comm.refine_parts_per_block}"
+                if (self.token_comm.use_direct_refine and self.token_comm.refine_parts_per_block > 1)
+                else ""
+            )
+            + ("_exv3" if self.token_comm.use_exch_v3 else "")
+            + ("_hv3" if self.token_comm.use_helper_v3 else "")
+            + ("_csmem" if self.token_comm.use_compact_smem else "")
+            + ("_povl" if self.token_comm.pusher_overlap else "")
+            + ("_fspin" if self.token_comm.fast_spin else "")
+            + ("_lpfs" if self.late_pf_skip else "")
+            + ("_ftail" if self.fast_tail else "")
+            + ("_rcbar" if self.relaxed_cluster_barrier else "")
+            + (f"_epdl{self._mainloop.early_pdl}" if self._mainloop.early_pdl else "")
+            + (
+                f"_rb{self._topk_reduce.ll_slot_batch}"
+                if (
+                    self._topk_reduce is not None
+                    and self._topk_reduce.ll_encoded
+                    and self._topk_reduce.ll_slot_batch
+                    != (
+                        min(self._topk_reduce.num_topk, 8)
+                        if (not self._topk_reduce.rms_norm or self._topk_reduce.rms_cluster == 1)
+                        else self._topk_reduce.num_topk
+                    )
+                )
+                else ""
+            )
+            + ("_rv2" if (self._topk_reduce is not None and self._topk_reduce.ll_reduce_v2) else "")
             + ("_pprof" if self.token_comm.phase_prof else "")
         )
 
@@ -937,17 +968,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # Weight SF is atom-swizzled and opaque, so its extent is whatever the caller staged.
         fc1_weight_sf_columns = round_up(fc1_weight_rows, 128) * round_up(hidden // sf_vec_size, 4)
         fc2_weight_sf_columns = round_up(fc2_weight_rows, 128) * round_up(intermediate_downproj // sf_vec_size, 4)
-        w2d_kw = getattr(self, "_w2d_kw", 0)
-        fc1_fake_shape = (
-            (weight_experts, w2d_kw, fc1_weight_rows * (hidden // w2d_kw))
-            if w2d_kw > 0
-            else (weight_experts, hidden, fc1_weight_rows)
-        )
-        fc2_fake_shape = (
-            (weight_experts, w2d_kw, fc2_weight_rows * (intermediate_downproj // w2d_kw))
-            if w2d_kw > 0
-            else (weight_experts, intermediate_downproj, fc2_weight_rows)
-        )
 
         fake_arguments = dict(
             activation=fake_tensor(
@@ -969,9 +989,25 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 int(self.topk_index_dtype.width) // 8 if self.batch_invariant else 16,
             ),
             topk_scores=fake_tensor(cutlass.Float32, (tokens, self.topk), (1, 0), {}, 4),
-            fc1_weight=fake_tensor(self.a_dtype, fc1_fake_shape, (2, 0, 1), {1, 2}, 16),
+            fc1_weight=fake_tensor(
+                self.a_dtype,
+                (weight_experts, getattr(self, '_w2d_kw', 0), fc1_weight_rows * (hidden // getattr(self, '_w2d_kw', 0)))
+                if getattr(self, '_w2d_kw', 0) > 0
+                else (weight_experts, hidden, fc1_weight_rows),
+                (2, 0, 1),
+                {1, 2},
+                16,
+            ),
             fc1_weight_sf=fake_tensor(self.sf_dtype, (weight_experts, fc1_weight_sf_columns), (1, 0), {1}, 16),
-            fc2_weight=fake_tensor(self.a_dtype, fc2_fake_shape, (2, 0, 1), {1, 2}, 16),
+            fc2_weight=fake_tensor(
+                self.a_dtype,
+                (weight_experts, getattr(self, '_w2d_kw', 0), fc2_weight_rows * (intermediate_downproj // getattr(self, '_w2d_kw', 0)))
+                if getattr(self, '_w2d_kw', 0) > 0
+                else (weight_experts, intermediate_downproj, fc2_weight_rows),
+                (2, 0, 1),
+                {1, 2},
+                16,
+            ),
             fc2_weight_sf=fake_tensor(self.sf_dtype, (weight_experts, fc2_weight_sf_columns), (1, 0), {1}, 16),
             # 32 B: the top-k reduce stores it in up to 256-bit accesses.
             output_activation=fake_tensor(cutlass.BFloat16, (tokens, hidden), (1, 0), {}, 32),
@@ -1213,7 +1249,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         sf_vec_size = self.sf_vec_size
 
-        w2d_kw = getattr(self, "_w2d_kw", 0)
+        w2d_kw = getattr(self, '_w2d_kw', 0)
         fc1_a_rows = fc1_weight_rows * (hidden // w2d_kw) if w2d_kw > 0 else fc1_weight_rows
         fc1_a_cols = w2d_kw if w2d_kw > 0 else hidden
         fc1_a = cute.make_tensor(
@@ -1435,6 +1471,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            peer_rank_ptr_mapper_host.rank,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1495,8 +1532,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     blind_prefetch_e4_sf: ClassVar[bool] = False
     blind_prefetch_max_ctas: ClassVar[int] = int(_environment.get("MEGA_GENPHASE_BLIND_MAX_CTAS", "0"))
     blind_prefetch_4warp: ClassVar[bool] = _environment.get("MEGA_GENPHASE_BLIND_4W", "0") == "1"
+    blind_prefetch_waves: ClassVar[int] = int(_environment.get("MEGA_GENPHASE_BLIND_WAVES", "0"))
+    blind_prefetch_wave_ns: ClassVar[int] = int(_environment.get("MEGA_GENPHASE_BLIND_WAVE_NS", "0"))
     parallel_signal_done: ClassVar[bool] = _environment.get("MEGA_GENPHASE_PAR_TAIL", "0") == "1"
     early_cluster_barrier: ClassVar[bool] = _environment.get("MEGA_GENPHASE_EARLY_CBAR", "0") == "1"
+    late_pf_skip: ClassVar[bool] = _environment.get("MEGA_GENPHASE_LATE_PF_SKIP", "0") == "1"
+    fast_tail: ClassVar[bool] = _environment.get("MEGA_GENPHASE_FAST_TAIL", "0") == "1"
+    relaxed_cluster_barrier: ClassVar[bool] = _environment.get("MEGA_GENPHASE_RELAXED_CBAR", "0") == "1"
     # The first-wave prefetch starts at sizes-ready instead of metadata-ready.
     prefetch_early: ClassVar[bool] = _environment.get("MEGA_GENPHASE_PF_EARLY", "0") == "1"
     # TMA-A arrives once per work tile it takes; the scheduler claims unit j only after
@@ -1697,6 +1739,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_rank: Int32,
     ):
         """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
         self._mainloop.materialize_codegen_members()
@@ -1844,6 +1887,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             fc1_bias=fc1_bias,
             fc2_bias=fc2_bias,
         )
+        _sh_tp_w = (
+            8 if (self.shared_expert and self.shared_intermediate_gateup_size == 1536)
+            else (2 if (self.shared_expert and self.shared_intermediate_gateup_size == 6144) else 4)
+        )
         shared_kernel_extension, shared_epilogue_bindings = self._shared_device_bindings(
             kernel_extension,
             shared_fc1_output_tma_atom,
@@ -1851,6 +1898,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_tray_base=(shared_rank // Int32(_sh_tp_w)) * Int32(_sh_tp_w),
+            shared_tiles_per_rank=56 // _sh_tp_w,
         )
 
         tma_a_progress = self._smem_workspace.ptr(self.tma_a_progress_region, smem_base)
@@ -1871,6 +1920,19 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         if warp_idx == self.scheduler_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("genphase.scheduler")
+            published = Int32(0)
+            if cutlass.const_expr(self.schedule_mode == "decode" and self.shared_expert):
+                # L6 Wave-3: shared FC1 runs ahead of W3 inside the TokenComm NVLink wait!
+                iket.range_push("scheduler.shared_prologue")
+                shared_tile = scheduler.gen_next_shared_work()
+                while shared_tile.is_valid_tile:
+                    scheduler.publish_work(kernel_extension.prepare_work_tile(shared_tile))
+                    published = published + Int32(1)
+                    if cutlass.const_expr(self.claim_gate_on_tma_a):
+                        if published >= Int32(1):
+                            cute.arch.mbarrier_wait(tma_a_progress, (published - Int32(1)) % Int32(2))
+                    shared_tile = scheduler.gen_next_shared_work()
+                iket.range_pop()
             if cutlass.const_expr(self.schedule_mode == "decode"):
                 # The decode scheduler has no expert-sizes gate of its own: wait for the published sizes here.
                 iket.range_push("scheduler.wait_sizes_ready")
@@ -1894,7 +1956,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             iket.range_push("scheduler.gen_work")
             work_tile = scheduler.gen_next_work()
             iket.range_pop()
-            published = Int32(0)
             helper_ready_latched = Int32(0)
             while work_tile.is_valid_tile:
                 iket.range_push("scheduler.publish_work")
@@ -2072,7 +2133,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
         if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (warp_idx < Int32(self.gather_b_warp_ids[0] + self.active_gather_b_warp_count)):
             iket.range_push("genphase.gather_b1")
-            if cutlass.const_expr(self.blind_prefetch_4warp and self.blind_prefetch_bytes > 0 and not self.lazy_comm_waits):
+            if cutlass.const_expr(self.blind_prefetch_4warp and self.blind_prefetch_bytes > 0):
                 iket.range_push("gather_b1.l2_prefetch_4w")
                 blind_ctas_4w = (
                     self.blind_prefetch_max_ctas
@@ -2112,10 +2173,35 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                             )
                 iket.range_pop()
             if warp_idx == Int32(self.gather_b_warp_ids[0]) and cutlass.const_expr(
-                (self.l2_prefetch_budget_bytes > 0 or (self.blind_prefetch_bytes > 0 and not self.blind_prefetch_4warp))
-                and not self.lazy_comm_waits
+                (self.l2_prefetch_budget_bytes > 0 and not self.lazy_comm_waits)
+                or (self.blind_prefetch_bytes > 0 and not self.blind_prefetch_4warp)
             ):
                 iket.range_push("gather_b1.l2_prefetch")
+                need_pf_flag: cutlass.Constexpr[bool] = (
+                    self.late_pf_skip
+                    or (self.blind_prefetch_bytes > 0 and not self.blind_prefetch_4warp and self.blind_prefetch_waves > 1)
+                )
+                pf_flag = self._payload_ready_flag() if cutlass.const_expr(need_pf_flag) else None
+                pf_skip = Int32(0)
+                blind_skip = Int32(0)
+                if cutlass.const_expr(self.late_pf_skip):
+                    if cute.arch.load(pf_flag.pointer, Int32, sem="relaxed", scope=pf_flag.scope) == Int32(pf_flag.target):
+                        pf_skip = Int32(1)
+                        blind_skip = Int32(1)
+                if cutlass.const_expr(
+                    self.late_pf_skip and self.blind_prefetch_bytes > 0 and not self.blind_prefetch_4warp
+                ):
+                    if blind_skip == Int32(0):
+                        if (
+                            cute.arch.load(
+                                self._device_workspace.ptr(self.token_comm.sizes_ready_region),
+                                Int32,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            == Int32(1)
+                        ):
+                            blind_skip = Int32(1)
                 if cutlass.const_expr(self.blind_prefetch_bytes > 0 and not self.blind_prefetch_4warp):
                     # Prefetch weights+scales immediately at kernel entry (while TokenComm runs).
                     blind_ctas = (
@@ -2138,32 +2224,58 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                     w_idx = 0 if self.blind_prefetch_fc1 else 2
                     sf_idx = 1 if self.blind_prefetch_fc1 else 3
                     if cutlass.const_expr(blind_span > 0):
-                        if linear_cta_idx < Int32(blind_ctas):
-                            prefetch_span(
-                                weight_bases[w_idx] + Int64(w_off) + Int64(linear_cta_idx) * Int64(blind_span),
-                                blind_span,
-                                blind_lane,
-                                self.l2_prefetch_chunk_bytes,
-                            )
-                            if cutlass.const_expr(blind_sf_span > 0):
+                        if blind_skip == Int32(0) and linear_cta_idx < Int32(blind_ctas):
+                            if cutlass.const_expr(self.blind_prefetch_waves > 1):
+                                n_waves = self.blind_prefetch_waves
+                                wave_span = (blind_span // n_waves) // 16384 * 16384
+                                sf_wave_span = (wave_span // sf_div) // 16 * 16 if blind_sf_span > 0 else 0
+                                if cutlass.const_expr(wave_span > 0):
+                                    prefetch_waves_until_ready(
+                                        weight_bases[w_idx] + Int64(w_off) + Int64(linear_cta_idx) * Int64(wave_span),
+                                        weight_bases[sf_idx] + Int64(sf_off) + Int64(linear_cta_idx) * Int64(sf_wave_span),
+                                        wave_span,
+                                        sf_wave_span,
+                                        blind_lane,
+                                        self.l2_prefetch_chunk_bytes,
+                                        n_waves,
+                                        blind_ctas * wave_span,
+                                        blind_ctas * sf_wave_span,
+                                        self.blind_prefetch_wave_ns,
+                                        pf_flag.pointer,
+                                        ready_target=Int32(pf_flag.target),
+                                        ready_scope=pf_flag.scope,
+                                    )
+                            else:
                                 prefetch_span(
-                                    weight_bases[sf_idx] + Int64(sf_off) + Int64(linear_cta_idx) * Int64(blind_sf_span),
-                                    blind_sf_span,
+                                    weight_bases[w_idx] + Int64(w_off) + Int64(linear_cta_idx) * Int64(blind_span),
+                                    blind_span,
                                     blind_lane,
                                     self.l2_prefetch_chunk_bytes,
                                 )
+                                if cutlass.const_expr(blind_sf_span > 0):
+                                    prefetch_span(
+                                        weight_bases[sf_idx] + Int64(sf_off) + Int64(linear_cta_idx) * Int64(blind_sf_span),
+                                        blind_sf_span,
+                                        blind_lane,
+                                        self.l2_prefetch_chunk_bytes,
+                                    )
                 if cutlass.const_expr(self.l2_prefetch_budget_bytes > 0):
-                    spin_wait(
-                        self._device_workspace.ptr(self.token_comm.sizes_ready_region),
-                        lambda value: value == Int32(1),
-                        scope="gpu",
-                    )
-                    # Held until the metadata is ready: the weight stream then fills the idle
-                    # window before the first MMA instead of slowing the dispatch's
-                    # latency-bound memory round trips.
-                    if cutlass.const_expr(not self.prefetch_early):
-                        wait_ready(self._metadata_ready_flag())
-                    self._prefetch_first_waves(linear_cta_idx, weight_bases)
+                    if cutlass.const_expr(self.late_pf_skip):
+                        if pf_skip == Int32(0):
+                            if cute.arch.load(pf_flag.pointer, Int32, sem="relaxed", scope=pf_flag.scope) == Int32(pf_flag.target):
+                                pf_skip = Int32(1)
+                    if pf_skip == Int32(0):
+                        spin_wait(
+                            self._device_workspace.ptr(self.token_comm.sizes_ready_region),
+                            lambda value: value == Int32(1),
+                            scope="gpu",
+                        )
+                        # Held until the metadata is ready: the weight stream then fills the idle
+                        # window before the first MMA instead of slowing the dispatch's
+                        # latency-bound memory round trips.
+                        if cutlass.const_expr(not self.prefetch_early):
+                            wait_ready(self._metadata_ready_flag())
+                        self._prefetch_first_waves(linear_cta_idx, weight_bases)
                 iket.range_pop()
             # Lazy-wait builds take the payload / metadata waits on the first routed FC1 tile instead.
             gather_ready_kwargs = {}
@@ -2194,18 +2306,23 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # their readiness waits. Join every role before clearing those flags.
         cute.arch.sync_threads()
         if cutlass.const_expr(self.schedule_mode == "decode" and self.early_cluster_barrier):
-            cute.arch.cluster_arrive()
+            if cutlass.const_expr(self.relaxed_cluster_barrier):
+                cute.arch.cluster_arrive_relaxed()
+            else:
+                cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         if warp_idx < len(self.epilogue_warp_ids):
             epilogue_thread_count = 32 * len(self.epilogue_warp_ids)
 
             # Every epilogue warp of this CTA has drained its stores; one arrival per CTA.
-            iket.range_push("tail.arrive")
-            cute.arch.barrier(barrier_id=self.tail_barrier_id, number_of_threads=epilogue_thread_count)
-            iket.range_pop()
+            if cutlass.const_expr(not self.fast_tail):
+                iket.range_push("tail.arrive")
+                cute.arch.barrier(barrier_id=self.tail_barrier_id, number_of_threads=epilogue_thread_count)
+                iket.range_pop()
             # Release the top-k reduce launch: it is a programmatic dependent that waits
             # for this grid's completion itself, so it can be resident before the tail ends.
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(not (self.fast_tail and self.epilogue.combine_ll_encoded)):
+                cute.arch.griddepcontrol_launch_dependents()
             if warp_idx == Int32(self.epilogue_warp_ids[0]):
                 lane_idx = cute.arch.lane_idx()
                 is_last = Int32(0)
@@ -2263,7 +2380,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             # Release/acquire keeps each CTA's shared memory alive through its peers'
             # remote operations. Post-tail liveness: decode scheduler module, "Tail".
             # grouped / phase_interleave builds exit without this barrier.
-            cute.arch.cluster_arrive()
+            if cutlass.const_expr(self.relaxed_cluster_barrier):
+                cute.arch.cluster_arrive_relaxed()
+            else:
+                cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         self._device_workspace.remove_device_members()
 

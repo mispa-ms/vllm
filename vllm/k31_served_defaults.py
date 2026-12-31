@@ -185,7 +185,8 @@ _HT_PREFILL: dict[str, str] = {
     "VLLM_K31_IDX_RS": "2",
 }
 
-# VLLM_KIMI_K3_HIGH_THROUGHPUT, DEP decode pool with 32 data-parallel ranks and k = 5.
+# VLLM_KIMI_K3_HIGH_THROUGHPUT, DEP decode pool with 32, 40, 44 or 48 data-parallel
+# ranks and k = 5.
 _HT_DEP_DECODE: dict[str, str] = {
     **_HT_COMMON,
     "K31P_POOL_ROLE": "decode",
@@ -215,6 +216,17 @@ _HT_DEP_NARROW: dict[str, str] = {
     "K31_D_NODE_TP4_FAMS": "mla,l0",
     "K31_LMHEAD_TP4_CAP": "96",
     "VLLM_K31_DEP_GENPHASE": "1",
+    # The next step's preparation beside the drafter's lm_head and sampling.
+    "K31_STEP_PREP_OVERLAP": "1",
+    # Every rank waits for the one with the longest context, whose top-k this
+    # shortens. A rank with short contexts only pays a little for it.
+    "VLLM_K31_DSA_SPLIT_SELECT": "1",
+    # The staging kernel reads the front projection's output in place, and the MLA
+    # value kernel stores its rows into the node members' mailboxes.
+    "VLLM_K31_DEP_STAGE_FRONT": "1",
+    "VLLM_K31_DEP_MLA_PUSH": "1",
+    # The routed expert kernel with the hybrid decode's transport and prefetch settings.
+    "VLLM_K31_DEP_GP_TUNED": "1",
 }
 
 # The DEP decode pool with more active rows. Splitting the MLA projections over the
@@ -234,6 +246,32 @@ _HT_HYBRID_DECODE: dict[str, str] = {
     "K31_KDA_PS_Q8": "1",
     "K31_PK7_LMHEAD": "1",
     "VLLM_K31_HYB_GENPHASE": "1",
+}
+
+# The hybrid decode pools with 4, 6 or 7 data-parallel ranks and one decode graph width:
+# the boundary commit and the next step's preparation run beside the drafter. Validated
+# at those shapes only.
+_HT_HYBRID_BESIDE_DRAFTER: dict[str, str] = {
+    "K31_HP_BC": "1",
+    "K31_HP_BR": "1",
+    "K31_STEP_PREP_OVERLAP": "1",
+}
+
+# The hybrid decode pool with 6 data-parallel ranks, 16 requests at k = 7 and one decode
+# graph width: one stream through each layer. The routed MoE kernel also computes the
+# shared expert, and the KDA projections and gate run in one launch.
+_HT_HYBRID_ONE_STREAM: dict[str, str] = {
+    "VLLM_K31_HYB_GP_FUSED": "1",
+    "VLLM_K31_HYB_KDA_POST": "1",
+    "VLLM_K31_HYB_KDA_GATE": "1",
+    "VLLM_K31_HYB_KDA_SCAN_EARLY": "1",
+    "VLLM_K31_HYB_DSA_PROJ": "1",
+    # The step between two target forwards. The tables take 8.5 GiB per GPU from the
+    # KV cache.
+    "K31_HYB_EMB_REPL": "1",
+    "K31_HYB_SPEC_GLUE": "1",
+    "K31_HYB_SPEC_FUSED": "1",
+    "K31_DRF_MARKOV_ONE": "1",
 }
 
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
@@ -377,9 +415,12 @@ def _high_throughput(vllm_config: "VllmConfig", role: str) -> dict[str, str]:
             table["VLLM_K31_PP_MOE_SPILL"] = "23:1,47:2"
         return table
     if _dep_layout(vllm_config):
-        if pc.data_parallel_size != 32 or k != 5:
-            return {}
         active_rows = (sched.max_num_active_seqs or seats) * (1 + k)
+        if k != 5 or (
+            pc.data_parallel_size != 32
+            and (pc.data_parallel_size not in (40, 44, 48) or active_rows > 96)
+        ):
+            return {}
         return {
             **_HT_DEP_DECODE,
             **(_HT_DEP_WIDE if active_rows > 96 else _HT_DEP_NARROW),
@@ -390,14 +431,21 @@ def _high_throughput(vllm_config: "VllmConfig", role: str) -> dict[str, str]:
         envs.VLLM_KIMI_K3_HYBRID_EP_MOE
         and pc.enable_expert_parallel
         and pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
-        and pc.data_parallel_size == 4
-        and (seats, k) in ((16, 7), (32, 5))
+        and (pc.data_parallel_size, seats, k)
+        in ((4, 16, 7), (4, 32, 5), (6, 16, 7), (6, 32, 5), (7, 16, 7))
     ):
-        # VLLM_K31_MLA_REQ_OWNER: the GiB per GPU taken from the KV cache.
+        table = _HT_HYBRID_DECODE
+        widths = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
+        if pc.data_parallel_size in (4, 7) and widths == [seats]:
+            table = table | _HT_HYBRID_BESIDE_DRAFTER
+        if pc.data_parallel_size == 6 and widths == [16]:
+            table = table | _HT_HYBRID_BESIDE_DRAFTER | _HT_HYBRID_ONE_STREAM
         if seats == 16:
-            return _HT_HYBRID_DECODE | {"VLLM_K31_MLA_REQ_OWNER": "26"}
-        return _HT_HYBRID_DECODE | {
+            return table
+        return table | {
             "K31_HYB_KDA_B32": "1",
+            "VLLM_K31_HYB_GENPHASE_NARROW": "1",
+            # The GiB per GPU taken from the KV cache.
             "VLLM_K31_MLA_REQ_OWNER": "30",
             "VLLM_K31_MLA_REQ_MOVE": "1",
             "VLLM_K31_DSA_SPLIT_SELECT": "1",

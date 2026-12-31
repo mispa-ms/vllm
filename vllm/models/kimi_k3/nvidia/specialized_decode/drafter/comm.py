@@ -501,7 +501,7 @@ def compile_cache_gather(requests, device, rows):
     box = fake((64, 81920), None, torch.int32)
     indices = fake((rows,), None, torch.int64)
     # The 180- or 190-block grid matches gather_ctas(rows, 20480). At 256 threads
-    # each it needs two resident CTAs per SM on this 152-SM part.
+    # each it needs two resident CTAs per SM on 148 or 152 SMs.
     op = CacheGather(8, 10240, PAIR_SENT, True, True)
     args = shard, dest, box, indices, Int64(0), Int32(0), Int32(192 // rows), stream
     with torch.accelerator.device_index(device.index):

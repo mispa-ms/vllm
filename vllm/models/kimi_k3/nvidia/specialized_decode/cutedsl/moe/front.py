@@ -800,6 +800,27 @@ class SharedFront:
         alt.plans[b] = views, front, route, situ, args, extra, code
         return alt
 
+    def split_verify(self, b):
+        """TP8 k5: the front GEMM and the wide shared gate instead of the merged
+        kernel, with their K splits as at 30 rows (another partial-sum order)."""
+        if b not in self.merged or not self.split.get(b) or self.shared != 768:
+            return self
+        front = compile_publish(
+            *self.publish_shape,
+            b,
+            self.device.index,
+            16,
+            front_geometry(b, 560, 16),
+            STEP_CAP,
+            direct_owner=True,
+        )
+        gate = compile_shared(8, b, self.device.index, gate=True, wide_gate=True)
+        alt = copy(self)
+        alt.plans, alt.merged = self.plans.copy(), self.merged - {b}
+        views, _, *args, (_, down) = self.plans[b]
+        alt.plans[b] = (views, front, *args, (gate, down))
+        return alt
+
     def verify_gate(self, b):
         """Leave more SMs for routing during the TP8 k5 shared gate."""
         splits = {12: 12, 30: 6}

@@ -753,3 +753,32 @@ def test_dflash_hybrid_load_mask_matches_a_sub_block_lookup(
     assert masks[0] == [True] * -(-hit_length // 16)
     assert masks[2] == drafter_mask
     assert masks == coord.load_mask(hs, hit, num_request_tokens=num_request_tokens)
+
+
+def test_coordinator_junction_is_the_longest_single_group_hit():
+    """The store holds attention KV to 48 but the Mamba state only at 32: the
+    hit is 32 and the junction, where core can checkpoint the state, is 48."""
+    groups = [
+        _group(["L0"], _full(32)),
+        _group(["L1"], _mamba_align(32)),
+    ]
+    coord = _make_coord(groups, hash_block_size=16, enable_partial_hash_hits=True)
+    hs = _hashes(4)
+    exists = {(0, bytes(hs[1])), (0, bytes(hs[2])), (1, bytes(hs[1]))}
+    cmap = ExternalCachedBlockPool(16, exists)
+
+    masks, hit, junction = coord.find_longest_cache_hit_and_junction(
+        hs, max_length=64, cached_block_pool=cmap
+    )
+    assert (hit, junction) == (32, 48)
+    assert coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap) == (
+        masks,
+        hit,
+    )
+
+    # Every group at 48: no junction past the hit.
+    exists.add((1, bytes(hs[2])))
+    _masks, hit, junction = coord.find_longest_cache_hit_and_junction(
+        hs, max_length=64, cached_block_pool=ExternalCachedBlockPool(16, exists)
+    )
+    assert (hit, junction) == (48, 48)

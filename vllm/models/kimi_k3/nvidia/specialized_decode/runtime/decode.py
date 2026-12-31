@@ -26,8 +26,9 @@ from ..cutedsl.attn_res.prepared import (
     statistics_rows,
 )
 from ..cutedsl.common.embedding import PreparedEmbedding, replicate_embedding
-from ..cutedsl.common.policy import STEP_CAP, W112
+from ..cutedsl.common.policy import STEP_CAP, W112, on_b300
 from ..cutedsl.common.twoshot import TwoShot
+from ..cutedsl.kda.gate.provider import check_early
 from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.moe.dense import PreparedDenseMLP
 from ..cutedsl.moe.experts_runtime import PersistentExperts
@@ -50,6 +51,7 @@ from .providers import (
     attention_kind,
     pack_dsa_projection,
     pack_front,
+    pack_kda_projection,
     step_cap,
     wide_caps,
 )
@@ -270,6 +272,14 @@ class SpecializedDecode:
             from .hybrid import HybridStep
 
             self.hybrid = HybridStep(self, rounded)
+            if envs.K31_HYB_EMB_REPL:
+                if not replicate_embedding():
+                    raise ValueError("K31_HYB_EMB_REPL needs K31_EMB_REPL")
+                self.embedding = PreparedEmbedding(
+                    backbone.embed_tokens, self.tp, self.rank, replicate=True
+                )
+                # The module is the drafter's too when it shares the target's table.
+                backbone.embed_tokens.forward = self.embedding.lookup
             return
         self.build_providers()
         # A speculative deployment can still capture plain q=1 graphs at
@@ -281,7 +291,6 @@ class SpecializedDecode:
             and self.q == 6
             and self.single_replica
             and config.dsa
-            and not nvfp4_view.enabled(backbone.config)
             and current_platform.is_device_capability((10, 3), self.device.index)
         ):
             self.verify6 = self.feed_forward.copy()
@@ -289,13 +298,14 @@ class SpecializedDecode:
                 if isinstance(moe, PreparedMoE):
                     if 6 in self.batches:
                         self.verify6[index] = moe.single_verify()
-            for rows in (12, 18, 24, 30):
+            for rows in (12, 18, 24, 30, 36):
                 if rows not in self.batches:
                     continue
                 providers = self.feed_forward.copy()
                 for index, moe in self.feed_forward.items():
                     if isinstance(moe, PreparedMoE):
-                        providers[index] = moe.direct_verify(rows)
+                        verify = moe.split_verify if rows == 36 else moe.direct_verify
+                        providers[index] = verify(rows)
                 self.direct_mlps[rows] = providers
             projection_rows = {12, 18, 24, 30, 36, 42}.intersection(self.batches)
             if projection_rows:
@@ -476,9 +486,16 @@ class SpecializedDecode:
         packed = {
             d.layer_idx: pack_front(d.mlp, rank, tp) for d in layers if d.is_moe_layer
         }
+        # The MXFP8 copies serve small batches; with more seats KV needs the memory.
+        seats = get_current_vllm_config().scheduler_config.max_num_seqs
+        small = tp == 8 and seats <= 64 and on_b300(device)
+        pack_kda = small and nvfp4_view.enabled(config)
         for d in layers:  # before the prefetch tables take the weight addresses
-            if attention_kind(d.self_attn) == "dsa":
+            kind = attention_kind(d.self_attn)
+            if kind == "dsa":
                 pack_dsa_projection(d.self_attn)
+            elif kind == "kda" and pack_kda:
+                pack_kda_projection(d.self_attn)
         self.packed = packed
         prefetch = self.prefetch = PrefetchController(self, layers, packed)
         nvwide = self.nvfp4
@@ -669,6 +686,7 @@ class SpecializedDecode:
             bind_outputs(self)
             self.hybrid.prepare_direct_pre()
             self.hybrid.prepare_columns()
+        check_early(self.attention.values())
         verify = self.q == 8 or (self.q == 6 and envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY)
         if self.tp == self.dcp == 16 and verify and self.hybrid is None:
             # Agree once, after the real cache layout is bound and before capture.

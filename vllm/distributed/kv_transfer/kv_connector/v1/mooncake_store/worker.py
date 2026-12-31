@@ -2062,6 +2062,8 @@ class MooncakeStoreWorker:
     _reuse_pd_transfer_engine: bool = False
 
     _keep_loaded_tail = False
+    # Report the shared-prefix junction with each lookup.
+    _junction_lookup = False
 
     @staticmethod
     def _create_mem_pool(
@@ -2301,6 +2303,13 @@ class MooncakeStoreWorker:
             kv_cache_config.prefix_cache_retention_interval = None
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
+        )
+        # The scheduler checkpoints a junction's Mamba state only where core
+        # does (`--enable-mamba-shared-prefix-checkpoint` with sub-block hits).
+        self._junction_lookup = (
+            vllm_config.cache_config.enable_mamba_shared_prefix_checkpoint
+            and self.coord.enable_partial_hash_hits
+            and bool(self.coord.mamba_group_ids)
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
         # Under PP, a stage without layers of a cache group plans the group's
@@ -3475,18 +3484,33 @@ class MooncakeStoreWorker:
         block_hashes: Sequence[BlockHash],
         exists_set: set[tuple[int, bytes]],
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Longest prefix hit and its load masks over the stored group/hash pairs."""
+        """Longest prefix hit and its load masks over the stored group/hash pairs.
+
+        With `_junction_lookup`, also the junction: the longest prefix one
+        group alone has stored, when it runs past the hit.
+        """
         cached_block_pool = ExternalCachedBlockPool(
             self.hash_block_size,
             exists_set,
             num_hash_lookahead_tokens=self.coord.num_hash_lookahead_tokens,
         )
-        load_masks, hit_length = self.coord.find_longest_cache_hit(
-            block_hashes,
-            token_len,
-            cached_block_pool,
-            num_request_tokens=num_tokens,
-        )
+        junction_length = 0
+        if self._junction_lookup:
+            load_masks, hit_length, junction_length = (
+                self.coord.find_longest_cache_hit_and_junction(
+                    block_hashes,
+                    token_len,
+                    cached_block_pool,
+                    num_request_tokens=num_tokens,
+                )
+            )
+        else:
+            load_masks, hit_length = self.coord.find_longest_cache_hit(
+                block_hashes,
+                token_len,
+                cached_block_pool,
+                num_request_tokens=num_tokens,
+            )
         if hit_length >= num_tokens:
             usable_length = self.coord.align_lookup_length(num_tokens - 1)
             if usable_length <= 0:
@@ -3505,6 +3529,9 @@ class MooncakeStoreWorker:
                     hit_length,
                     cached_block_pool,
                     load_masks,
+                ),
+                junction_length=(
+                    junction_length if junction_length > hit_length else 0
                 ),
             ),
             load_masks,

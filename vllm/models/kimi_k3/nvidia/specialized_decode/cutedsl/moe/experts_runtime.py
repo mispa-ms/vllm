@@ -127,8 +127,13 @@ EXP8_GRID = tables(os.environ.get("K31_EXP8_GRID", ""), "")
 # 1-GPU bench and 8-rank layer chain). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE,
 # else off.
 CLAIMED_WIDE = "8=20:1,25:2,30:1,35:2,40:2,45:2"
+if REMAP_ROWS:  # 48, 54 and 60 rows: eight to ten requests at k = 5
+    CLAIMED_WIDE += ",50:2,55:2,60:2"
 for _tp, _table in tables(low_latency("K31_EXP8W", "1", ""), CLAIMED_WIDE).items():
     EXP8[_tp].update(_table)
+# Listed wide batches on 148-SM GPUs whose CTAs claim the units in list order (FC2
+# tile pairs per claim at the end of the list).
+LIST_CLAIMED = batch_table("65-256:2")
 # Claimed grouped batches release the experts at the routing kernel's entry
 # (front.EARLY_ROUTE; here the standalone plan writer's), so their launch and the
 # prologue's pre-wait pass overlap routing as they did the unit-table kernel.
@@ -150,7 +155,7 @@ def compile_experts(
         knobs + defaults[len(knobs) :]
     )
     capacity = 1 << (batch - 1).bit_length()
-    # Standalone TP8 k5 on GB300. REMAP_ROWS is populated only at six
+    # Standalone TP8 k5. REMAP_ROWS is populated only at six
     # verification rows per request. Keep all other claimed paths unchanged.
     compact = (
         tp == 8
@@ -178,6 +183,7 @@ def compile_experts(
         and not direct
     )
     moe.scan_map = direct and batch in (18, 24, 30)
+    moe.paired_stage = direct and publish is True and batch in (12, 24, 30)
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
     if publish == "twoshot":  # receive slots, owners' bases, parity x TP + rank
@@ -252,6 +258,8 @@ class PersistentExperts:
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         grids += f",65-{WIDE_ROWS}:{min(WIDE_GRID, sms)}"  # wide: one CTA per SM
         self.grids = batch_table(grids)
+        listed = LIST_CLAIMED if self.tp == 8 and sms == 148 else {}
+        self.claims = EXP8[self.tp] | listed
         scalars = (beta, linear_beta, 1 / beta, 1 / linear_beta)
         self.scalars = tuple(map(c.Float32, scalars))
         # The experts kernel uses maps 0-1 (L2 promotion on w13); the TP8 B1 cluster
@@ -299,17 +307,18 @@ class PersistentExperts:
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
         ahead = ahead and (batch > 8 or streamed(batch))  # the stream() producer
         if claimed is None:
-            claimed = EXP8[self.tp].get(batch, 0)
+            claimed = self.claims.get(batch, 0)
             # The direct TP8 k5 B5 graph uses two FC2 tile pairs per claim.
             if direct and batch == 30:
                 claimed = 2
-        claimed = claimed if (batch > 8 or streamed(batch)) and batch <= 64 else 0
+        if batch > (256 if listed else 64) or not (batch > 8 or streamed(batch)):
+            claimed = 0
         if claimed:
             # The grouped batches group the routes in the experts kernel itself.
             grouped, cuts = (False, args[1])
             grid = EXP8_GRID[self.tp].get(batch, cuts)
             args = (batch, grid, self.device.index, mode, streamed(batch), False)
-            args += (False, False, ahead, False, False, claimed, cuts)
+            args += (False, listed, ahead, False, False, claimed, cuts)
         else:
             args += (streamed(batch), grouped, stealing(batch), listed, ahead)
             args += (static(batch), dynamic(batch))

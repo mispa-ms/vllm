@@ -119,6 +119,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
     # Rolling L2 prefetch of the weight tile a CTA claims: bit 0 = FC1 tiles, bit 1 = FC2 tiles.
     tile_prefetch_mask: ClassVar[int] = int(_environment.get("MEGA_GENPHASE_TILE_PF", "0"))
     tile_prefetch_chunk_bytes: ClassVar[int] = 16384
+    # Early PDL trigger for polling reduce: 0 = after last tile (default), 1 = at first FC2 tile, 2 = at loop entry.
+    early_pdl: ClassVar[int] = int(_environment.get("MEGA_GENPHASE_EARLY_PDL", "0"))
     # L2 cache policy of the weight loads and of the FC2 token loads (0 default, 1 evict-first, 2 evict-last).
     weight_cache_policy: ClassVar[int] = _TMA_CACHE_POLICIES[int(_environment.get("MEGA_GENPHASE_WPOL", "0"))]
     fc2_token_cache_policy: ClassVar[int] = _TMA_CACHE_POLICIES[int(_environment.get("MEGA_GENPHASE_BPOL", "0"))]
@@ -1365,6 +1367,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         routed_shared_sfa = None if self.heterogeneous_shared else shared_fc1_sfa_exec_atom
         routed_shared_sfa2 = None if self.heterogeneous_shared else shared_fc2_sfa_exec_atom
 
+        pdl_fired = Int32(0)
+        if cutlass.const_expr(trigger_dependents_when_drained and self.early_pdl == 2):
+            cute.arch.griddepcontrol_launch_dependents()
+            pdl_fired = Int32(1)
         work_tile = sched_consumer.consume_work()
         if cutlass.const_expr(progress_mbarrier is not None):
             with cute.arch.elect_one():
@@ -1375,6 +1381,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             if self._is_fc1_gemm(phase):
                 iket.range_push("tma_weight_fc1")
             else:
+                if cutlass.const_expr(trigger_dependents_when_drained and self.early_pdl == 1):
+                    if pdl_fired == Int32(0):
+                        cute.arch.griddepcontrol_launch_dependents()
+                        pdl_fired = Int32(1)
                 iket.range_push("tma_weight_fc2")
             if cutlass.const_expr(self.tile_prefetch_mask != 0 and weight_bases is not None):
                 self._prefetch_weight_tile(weight_bases, work_tile, kernel_extension, phase)
@@ -1441,7 +1451,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         if cutlass.const_expr(trigger_dependents_when_drained):
             # No work is left to claim: this CTA's last tile is already in flight, so
             # the polling top-k reduce may become resident while it drains.
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.early_pdl > 0):
+                if pdl_fired == Int32(0):
+                    cute.arch.griddepcontrol_launch_dependents()
+            else:
+                cute.arch.griddepcontrol_launch_dependents()
         ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit

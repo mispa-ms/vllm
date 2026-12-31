@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 
@@ -88,6 +89,9 @@ class Owners:
         if self.dirty:
             assert ctas == 1
             op = self._restore
+            # The one-launch Markov steps leave their closing barrier to the reader.
+            if envs.K31_DRF_MARKOV_ONE:
+                self.sync.barrier(channel=0)
             # Stage to disjoint storage before multicast to avoid any reads
             # through the unicast alias while the multicast alias is written.
             src = self.full[:, :, self.base : self.base + self.width].view(torch.int32)

@@ -44,9 +44,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 
+from ..common import watchdog as wd
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import poll, rearm
-from ..common.policy import batch_table
+from ..common.policy import batch_table, on_b300
 from ..common.primitives import (
     bits_float,
     fma,
@@ -54,6 +55,7 @@ from ..common.primitives import (
     load_words,
     multicast_words,
     pack_pair,
+    sleep_ns,
     store_words,
     thread,
     unpack_bf16,
@@ -322,11 +324,79 @@ class Finalize:
         cute.arch.griddepcontrol_launch_dependents()
 
 
+UNWRITTEN = 0xFFFFFFFF  # an expanded row's word before its expert stores it
+POLL_NS = 300
+
+
+class PolledFinalize:
+    """`Finalize` (the same sums) in 7 CTAs of 64 threads per token. They run beside
+    the experts: one thread per CTA polls the token's 16 rows, whose words are
+    `UNWRITTEN` (a BF16 pair no rounding gives) until the experts store them, and each
+    word read is set back, so nothing waits for the experts' last CTA."""
+
+    def __init__(self, batch):
+        self.batch = batch
+
+    @cute.jit
+    def __call__(self, rows, weights, out, s):
+        launch(self.kernel, (rows, weights, out, s), (self.batch, 7), 64)
+
+    @cute.jit
+    def arrived(self, words, source, pause: cutlass.Constexpr[int]):
+        """The 16 rows' fragments at `source` into `words`, once all are written."""
+        ready = False
+        t0 = wd.start()
+        while not ready:
+            missing = False
+            for k in cutlass.range_constexpr(16):  # every load in flight first
+                got = load_words(source + k * 3584, count=4, volatile=True)
+                for i in cutlass.range_constexpr(4):
+                    words[k, i] = got[i]
+            for k in cutlass.range_constexpr(16):
+                for i in cutlass.range_constexpr(4):
+                    missing |= words[k, i] == cutlass.Uint32(UNWRITTEN)
+            ready = not missing
+            if missing:
+                sleep_ns(pause)
+            address = wd.addr(source)
+            wd.check(t0, "moe.wide.finalize", seen=words[0, 0], address=address)
+        wd.passed("moe.wide.finalize")
+
+    @cute.kernel
+    def kernel(self, args):
+        rows, weights, out = args
+        token, part, _ = cute.arch.block_idx()
+        tid = cute.arch.thread_idx()[0]
+        column = part * 512 + tid * 8
+        source = rows.iterator + token * 16 * 3584 + column
+        scales = [Float32(weights[token, k]) for k in range(16)]
+        words = cute.make_rmem_tensor((16, 4), cutlass.Uint32)
+        if tid == 0:
+            self.arrived(words, source + 504, POLL_NS)
+        cute.arch.sync_threads()
+        self.arrived(words, source, 20)
+        acc = cute.make_rmem_tensor(8, Float32)
+        for i in cutlass.range_constexpr(8):
+            acc[i] = Float32(0)
+        for k in cutlass.range_constexpr(16):
+            w = scales[k]
+            for i in cutlass.range_constexpr(4):
+                lo, hi = unpack_bf16(words[k, i])
+                acc[2 * i] = fma(w, lo, acc[2 * i])
+                acc[2 * i + 1] = fma(w, hi, acc[2 * i + 1])
+        packed = [pack_pair(acc[2 * i], acc[2 * i + 1], policy=None) for i in range(4)]
+        store_words(out.iterator + token * 3584 + column, packed)
+        for k in cutlass.range_constexpr(16):
+            store_words(source + k * 3584, (cutlass.Uint32(UNWRITTEN),) * 4)
+        cute.arch.griddepcontrol_launch_dependents()
+
+
 @functools.cache
 def compile_finalize(batch, device):
     args = (fake((batch * 16, 3584)), fake((batch, 16)), fake((batch, 3584)))
     with torch.accelerator.device_index(device):
-        return cute.compile(Finalize(batch), *args, make_fake_stream())
+        kernel = PolledFinalize if on_b300(device) else Finalize
+        return cute.compile(kernel(batch), *args, make_fake_stream())
 
 
 class WideScratch:
@@ -366,6 +436,7 @@ class WideScratch:
             if self.bound:
                 raise RuntimeError("wide MoE rows grown after an engine bound them")
             self.expanded = self.empty((batch * 16, 3584))
+            self.expanded.view(torch.int16).fill_(-1)  # UNWRITTEN
 
     def rows(self, batch):
         self.bound = True

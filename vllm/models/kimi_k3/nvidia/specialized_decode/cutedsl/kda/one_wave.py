@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KdaSplitWF for item counts past its one wave of two CTAs per SM.
 
-Half the threads and no shared state page let four items of six tokens, or three of
-eight, share an SM: one wave up to 608 and 456 items on GB300. The state rows go from
-L2 to registers, are replayed and stored back, and feed the dot products, 64 rows at a
-time. Per item the operations and reduction orders are KdaSplitWF's, so every output,
-cache and record is bitwise equal."""
+Half the threads and no shared state page let four items of five or six tokens, or
+three of eight, share an SM: one wave up to 608 and 456 items on GB300. The state rows
+go from L2 to registers, are replayed and stored back, and feed the dot products, 64
+rows at a time. Per item the operations and reduction orders are KdaSplitWF's, so every
+output, cache and record is bitwise equal."""
 
 import cutlass
 import cutlass.cute as cute
@@ -20,7 +20,8 @@ from .split_ws import CHUNKS, LANES, PREP_THREADS, ROWS, KdaSplitWF, wait_bulk_a
 
 
 class KdaSplitOneWave(KdaSplitWF):
-    """Operands: KdaSplitWS's without the block workspace, then the MXFP8 output."""
+    """Operands: KdaSplitWS's without the block workspace, then the MXFP8 output.
+    With QUANT_OUT off, KdaSplitWF's (unused workspace, BF16 output)."""
 
     PRIOR_WARPS = RETAIN_REPLAY = DIRECT_CHECKPOINT = INPLACE_U = QUANT_OUT = True
     INLINE_PRIOR = True
@@ -91,6 +92,9 @@ class KdaSplitOneWave(KdaSplitWF):
                 rstd = reciprocal(sqrt_approx(variance))
                 gate = triton_sigmoid(Float32(g_s[0, t, p]))
                 result = xv_s[0, t, p] * rstd * nw * gate
-                emit_mx(args, request * T + t, head * K + p, result, False)
+                if cutlass.const_expr(self.QUANT_OUT):
+                    emit_mx(args, request * T + t, head * K + p, result, False)
+                else:
+                    args[10][request * T + t, head * K + p] = BFloat16(result)
         if p == 0:
             wait_bulk_all()

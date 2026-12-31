@@ -981,6 +981,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             ready |= c.take_deferred_recving()
         return ready
 
+    def send_loads(self, fence_step_seq: int) -> None:
+        for c in self._connectors:
+            c.send_loads(fence_step_seq)
+
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
 

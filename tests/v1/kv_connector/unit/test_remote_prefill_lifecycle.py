@@ -136,6 +136,43 @@ def test_inflight_kv_loads_start_while_batch_full():
     assert list(scheduler.async_kv_waiting) == remote[3:]
 
 
+def test_kv_loads_start_ahead_of_the_next_step():
+    """start_kv_loads() admits loads, within the caps, but no other request, and
+    leaves their metadata to the next step."""
+    scheduler, block_size = _remote_scheduler(
+        max_num_seqs=16, max_num_inflight_kv_loads=1
+    )
+    local = create_request(block_size=block_size, num_tokens=block_size)
+    remote = [
+        create_request(
+            block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+        )
+        for _ in range(2)
+    ]
+    for request in (local, *remote):
+        scheduler.add_request(request)
+    with (
+        patch.object(
+            scheduler.connector, "peek_num_external_hit_tokens", return_value=1
+        ),
+        patch.object(scheduler.connector, "send_loads") as send_loads,
+    ):
+        assert scheduler.can_start_kv_loads()
+        scheduler.start_kv_loads()
+        assert not scheduler.can_start_kv_loads()  # at the cap
+    send_loads.assert_called_once_with(1)
+    assert [r.status for r in (local, *remote)] == [
+        RequestStatus.WAITING,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+    scheduler_output = scheduler.schedule()
+    assert list(scheduler_output.num_scheduled_tokens) == [local.request_id]
+    assert list(scheduler_output.kv_connector_metadata.reqs_to_recv) == [
+        remote[0].request_id
+    ]
+
+
 def test_early_kv_load_does_not_overtake_finished_load():
     """A load started while the batch is full queues behind older loads, so
     a finished load gets the next free slot."""

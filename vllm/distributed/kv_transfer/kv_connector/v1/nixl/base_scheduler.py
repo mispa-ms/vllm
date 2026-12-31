@@ -295,10 +295,16 @@ class NixlBaseConnectorScheduler:
         # of in front of the lockstep forward of the step that admits the
         # request. Only when one host can hold the whole DCP group (the
         # workers' one-host transports); otherwise deferring would only add a
-        # step.
-        self._pair_defer = self._pair_mode and (
-            vllm_config.parallel_config.decode_context_parallel_size
+        # step. The `sm_gather` exchange is a few short kernels in front of
+        # the forward: admitting its request a step earlier is worth more.
+        self._pair_defer = (
+            self._pair_mode
+            and vllm_config.parallel_config.decode_context_parallel_size
             <= current_platform.device_count()
+            and transfer_config.get_from_extra_config(
+                "dcp_pair_exchange_transport", None
+            )
+            != "sm_gather"
         )
         self._pair_hidden: set[ReqId] = set()
         self._pair_release: set[ReqId] = set()

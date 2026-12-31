@@ -27,6 +27,8 @@ def shared_kernel_problem_requirements() -> dict:
         "shared_hidden_size": OptionalRequirement(Optional[int]),
         "shared_intermediate_gateup_size": OptionalRequirement(Optional[int]),
         "shared_output_size": OptionalRequirement(Optional[int]),
+        "shared_max_tokens": OptionalRequirement(Optional[int]),
+        "shared_act_sf_kmajor": OptionalRequirement(bool),
         # Add ``shared_output`` into ``output_activation`` in the separate reduce launch.
         "reduce_shared_output": OptionalRequirement(bool),
     }
@@ -121,6 +123,9 @@ class SharedExpertKernelMixin:
         self.shared_hidden_size = supplied["shared_hidden_size"]
         self.shared_intermediate_gateup_size = supplied["shared_intermediate_gateup_size"]
         self.shared_output_size = supplied["shared_output_size"]
+        _smt = problem_desc.get("shared_max_tokens")
+        self.shared_max_tokens = int(_smt) if _smt is not None else self.max_tokens_per_rank
+        self.shared_act_sf_kmajor = bool(problem_desc.get("shared_act_sf_kmajor", False))
         self.heterogeneous_shared = self.shared_quant_kind != self.quant_kind
         if self.helper_expert_count > 0:
             raise ValueError("shared_expert is not supported together with helper (DLB) experts.")
@@ -246,7 +251,7 @@ class SharedExpertKernelMixin:
         device_workspace.register(
             self.shared_fc1_output_region,
             self.shared_epilogue.fc1_output_dtype,
-            (round_up(self.max_tokens_per_rank, 64), shared_intermediate_downproj),
+            (round_up(self.shared_max_tokens, 64), shared_intermediate_downproj),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -255,7 +260,7 @@ class SharedExpertKernelMixin:
             self.shared_fc1_output_sf_region,
             self.shared_epilogue.fc1_output_sf_dtype,
             (
-                round_up(self.max_tokens_per_rank, 128),
+                round_up(self.shared_max_tokens, 128),
                 round_up(ceil_div(shared_intermediate_downproj, shared_sf_vec), 4),
             ),
             buffer_space="local",
@@ -363,7 +368,7 @@ class SharedExpertKernelMixin:
         shared_downproj = shared_gateup // 2
         shared_output_size = self.shared_output_size
         shared_vec = self.shared_quant_kind.sf_vec_size
-        tokens = self.max_tokens_per_rank
+        tokens = self.shared_max_tokens
         shared_fc1_output = self._device_workspace.tensor(self.shared_fc1_output_region)
         shared_fc1_output_sf = self._device_workspace.tensor(self.shared_fc1_output_sf_region)
 
@@ -389,12 +394,22 @@ class SharedExpertKernelMixin:
                     f"shared_activation_sf must hold {expected_shared_activation_sf_elements} canonical elements, "
                     f"got {shared_activation_sf.shape[0]}."
                 )
-        shared_fc1_sfb = cute.make_tensor(
-            shared_activation_sf.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF(
-                (Int32(padded_shared_tokens), Int32(shared_hidden), singleton), shared_vec
-            ),
+        _base_sfb = blockscaled_utils.tile_atom_to_shape_SF(
+            (Int32(padded_shared_tokens), Int32(shared_hidden), singleton), shared_vec
         )
+        if cutlass.const_expr(self.shared_act_sf_kmajor and padded_shared_tokens > 128):
+            _n_m = padded_shared_tokens // 128
+            _sfb_lyt = cute.make_layout(
+                _base_sfb.shape,
+                stride=(
+                    (_base_sfb.stride[0][0], 512),
+                    (_base_sfb.stride[1][0], _n_m * 512),
+                    _base_sfb.stride[2],
+                ),
+            )
+        else:
+            _sfb_lyt = _base_sfb
+        shared_fc1_sfb = cute.make_tensor(shared_activation_sf.iterator, _sfb_lyt)
         padded_shared_gateup = cute.round_up(shared_gateup, shared_vec * 4)
         expected_shared_fc1_weight_sf_columns = padded_shared_gateup * shared_hidden // shared_vec
         if isinstance(shared_fc1_weight_sf.shape[1], int):
@@ -475,6 +490,8 @@ class SharedExpertKernelMixin:
         shared_fc2_output_tma_atom,
         shared_fc2_output_tma_tensor,
         shared_fc2_output,
+        shared_tray_base=None,
+        shared_tiles_per_rank: int = 14,
     ) -> Tuple:
         """The extension for the shared SF views and the shared epilogue bindings (both None-free only when enabled)."""
         if not self.shared_expert:
@@ -506,6 +523,8 @@ class SharedExpertKernelMixin:
             fc2_tma_output=shared_fc2_output_tma_tensor,
             # mxfp8 carries its whole rescale in the e8m0 block scales: no alpha or norm constant.
             epi_args=GatedActEpilogueArgs(fc1_alpha=None, fc2_alpha=None, fc1_norm_const=None, topk_scores=None),
+            tray_base=shared_tray_base,
+            tiles_per_rank=shared_tiles_per_rank,
         )
         return shared_kernel_extension, bindings
 

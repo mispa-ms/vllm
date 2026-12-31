@@ -348,7 +348,14 @@ class CacheConfig:
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
-    and a prefix match unit smaller than the Mamba block size."""
+    and a prefix match unit smaller than the Mamba block size.
+
+    When on, a junction found in an external KV store (MooncakeStoreConnector)
+    gets a checkpoint too: the deepest prefix the store holds for every
+    non-Mamba group, when it is deeper than the deepest stored Mamba state.
+    Siblings scheduled on other engines then resume there as well. The store
+    connector also stores the other groups' KV up to it. Checkpoints are exact
+    states, so outputs are the same math as without them."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated

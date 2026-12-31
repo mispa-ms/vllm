@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DEP decode MoE on the GenPhase MegaMoE kernel (NVFP4 routed experts, MXFP8
-shared expert), under dynamic EPLB (VLLM_K31_DEP_GENPHASE).
+shared expert), under dynamic EPLB or without EPLB (VLLM_K31_DEP_GENPHASE).
 
   main  [router | latent down] in one split-K GEMM (FP32 out) -> split -> top-16 (EPLB
         map and load) and NVFP4 quantization into the GenPhase bucket -> GenPhase
@@ -36,6 +36,10 @@ logger = init_logger(__name__)
 HIDDEN, LATENT, EXPERTS = 7168, 3584, 896
 # GenPhase buckets (rows). A step takes the smallest one that holds it.
 RUNGS = (24, 48, 60, 72, 96)
+# EP ranks -> expert slots per rank. 896 experts do not split evenly over 40, 44 or 48
+# ranks: the slots past the last expert are empty without EPLB and hold its redundant
+# experts with it.
+LAYOUTS = {32: 28, 40: 23, 44: 21, 48: 19}
 # Up to these rows the shared expert is split over the node.
 NODE_ROWS = 48
 
@@ -220,11 +224,14 @@ class DepGenPhase:
 
     def __init__(self, device):
         from vllm import k31_genphase
+        from vllm.config import get_current_vllm_config
         from vllm.distributed import get_ep_group
 
         ep = get_ep_group()
-        assert k31_genphase.configure(32, ep.world_size // 8)
+        assert k31_genphase.configure((32,), ep.world_size // 8)
         k31_genphase._environment["TLLM_K31_T3B_TAIL_FUSE"] = "0"
+        if envs.VLLM_K31_DEP_GP_TUNED:
+            k31_genphase._environment.update(k31_genphase.DEP_TUNED)
         from vllm.k31_genphase import dep_nvfp4_megamoe as api
 
         self.api = api
@@ -232,7 +239,7 @@ class DepGenPhase:
             ep.device_group,
             ep.rank_in_group,
             ep.world_size,
-            EXPERTS // ep.world_size,
+            LAYOUTS[ep.world_size],
             LATENT,
             3072,
             16,
@@ -242,16 +249,32 @@ class DepGenPhase:
         )
         assert all(api._is_genphase_kernel(b.kernel) for b in self.workspace.buckets)
         self.real, self.padded = torch.empty(1, dtype=torch.int32, device=device), False
+        pc = get_current_vllm_config().parallel_config
+        self.eplb = pc.enable_eplb
+        self.map_stride = 1 + pc.eplb_config.num_redundant_experts if self.eplb else 1
 
     def compile(self, weights):
         self.api.precompile_workspace(self.workspace, **weights)
-        self._stage()
+        for rows in RUNGS:
+            self._stage(rows)
 
-    @staticmethod
-    def _stage():
+    def packed(self, rows):
+        """Whether `stage` reads the front output. In the smallest bucket the copy
+        kernel is faster."""
+        return envs.VLLM_K31_DEP_STAGE_FRONT and rows > RUNGS[0]
+
+    def _stage(self, rows):
         from vllm.k31_genphase import dep_nvfp4_stage as s
 
-        return s._compiled_stage(LATENT, s._QUANT_ROWS, True, s.Int64, eplb=True)
+        return s._compiled_stage(
+            LATENT,
+            s._QUANT_ROWS,
+            True,
+            s.Int64,
+            eplb=self.eplb,
+            map_stride=self.map_stride,
+            packed=self.packed(rows),
+        )
 
     def count_rows(self, padding):
         """The step's real rows for `stage`; `padding` marks the rows after them."""
@@ -261,7 +284,8 @@ class DepGenPhase:
 
     def stage(self, logits, bias, latent, eplb_state):
         """Top-16 of sigmoid(logits) + bias as physical expert ids, and the NVFP4
-        latent, into the bucket. Padding rows are routed nowhere."""
+        latent, into the bucket. Padding rows are routed nowhere. At `packed` rows
+        both inputs are views of the FP32 front output."""
         from cuda.bindings import driver as cuda
 
         from vllm.k31_genphase import dep_nvfp4_stage as s
@@ -275,7 +299,7 @@ class DepGenPhase:
             assumed_align=16,
         )
         i32, i64 = s.Int32, s.Int64
-        self._stage()(
+        self._stage(rows)(
             i32(rows),
             i32(b.max_tokens),
             i32(b.activation_sf.stride(0)),
@@ -288,7 +312,7 @@ class DepGenPhase:
             i64(b.activation.data_ptr()),
             i64(b.activation_sf.data_ptr()),
             i64(self.real.data_ptr() if self.padded else 0),
-            *s.eplb_pointers(eplb_state),
+            *(s.eplb_replica_pointers(eplb_state) if self.eplb else [i64(0)] * 5),
             i32(0),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
@@ -349,14 +373,17 @@ class DepGenPhaseMoe:
         if self.ordinal == 0:
             self.gp.count_rows(m.experts._padding_mask(rows))
         both = torch.empty(rows, EXPERTS + LATENT, device=x.device)
-        logits = torch.empty(rows, EXPERTS, device=x.device)
-        latent = x.new_empty(rows, LATENT)
         self.front.run(x, both)
         if split:
             main.wait_event(published)
-        _split_front_kernel[(rows, triton.cdiv(EXPERTS + LATENT, 1024))](
-            both, logits, latent, EXPERTS, LATENT, 1024, num_warps=4
-        )
+        if self.gp.packed(rows):
+            logits, latent = both.split([EXPERTS, LATENT], 1)
+        else:
+            logits = torch.empty(rows, EXPERTS, device=x.device)
+            latent = x.new_empty(rows, LATENT)
+            _split_front_kernel[(rows, triton.cdiv(EXPERTS + LATENT, 1024))](
+                both, logits, latent, EXPERTS, LATENT, 1024, num_warps=4
+            )
         bucket = self.gp.stage(
             logits, m.gate.e_score_correction_bias, latent, m.experts.eplb_state
         )
@@ -387,14 +414,15 @@ def supported(runtime) -> bool:
     from .node_tp import _PER_RANK_STEPS
 
     pc = get_current_vllm_config().parallel_config
-    eplb, world = pc.eplb_config, get_ep_group().world_size
+    eplb, ranks = pc.eplb_config, get_ep_group().world_size
+    local = LAYOUTS.get(ranks)
     moes = [d.mlp for d in runtime.layers if d.is_moe_layer]
     ok = (
-        world == 32
+        local is not None
         and torch.cuda.get_device_capability(runtime.device) == (10, 3)
-        and pc.enable_eplb
-        and eplb.use_async
-        and eplb.num_redundant_experts == 0
+        and (not pc.enable_eplb or eplb.use_async)
+        and eplb.num_redundant_experts
+        == (ranks * local - EXPERTS if pc.enable_eplb else 0)
         and pc.expert_placement_strategy == "linear"
         and not pc.enable_elastic_ep
         and not pc.enable_fault_tolerance
@@ -407,7 +435,7 @@ def supported(runtime) -> bool:
             and m.experts.weight_format.name == "nvfp4"
             and m.moe_renormalize
             and m.routed_scaling_factor == 1.0
-            and _gp_scales_ready(m.experts, EXPERTS // world)
+            and _gp_scales_ready(m.experts, local)
             for m in moes
         )
     )

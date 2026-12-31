@@ -36,12 +36,27 @@ def scales(codes, gate):
     return blocks.transpose(1, 2).contiguous().view(e, -1)
 
 
+def interleave(matrix):
+    """Shared expert [gate | up] rows as 16 gate rows, 16 up rows, ..."""
+    rows = matrix.shape[0]
+    return matrix.reshape(2, rows // 32, 16, -1).transpose(0, 1).reshape(rows, -1)
+
+
+def interleave_scales(scale, kblocks=56):
+    """`interleave` for the [128 rows, 4 scales] tiles the weight loader writes."""
+    blocks = scale.numel() // (128 * kblocks * 4)
+    tiles = scale.reshape(blocks, kblocks, 32, 4, 4)
+    rows = interleave(tiles.permute(0, 3, 2, 1, 4).reshape(blocks * 128, -1))
+    tiles = rows.reshape(blocks, 4, 32, -1, 4)
+    return tiles.permute(0, 3, 2, 1, 4).reshape(1, -1).contiguous()
+
+
 @torch.no_grad()
 def convert(layer, *, kw):
     """Run once after loading and before graph capture with static placement."""
     local = layer.num_local_experts
-    if local not in (14, 19, 28) or (layer.hidden_size, layer.intermediate_size) != (3584, 3072):
-        raise ValueError("expected K31 EP64, EP48 or EP32 physical slots")
+    if local not in (14, 16, 19, 21, 23, 28) or (layer.hidden_size, layer.intermediate_size) != (3584, 3072):
+        raise ValueError("expected K31 EP64, EP56, EP48, EP44, EP40 or EP32 physical slots")
     if layer.x_static_scale != 1 or not torch.all(layer.w2_input_scale == 1):
         raise ValueError("GenPhase requires unit input scales")
     out = {}

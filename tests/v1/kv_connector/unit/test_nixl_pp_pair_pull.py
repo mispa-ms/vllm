@@ -508,6 +508,30 @@ def test_draft_head_dlists_index_remote_lists_through_partner():
         ]
 
 
+def test_draft_layers_side_by_side_read_one_overlaid_remote_region():
+    """The stage overlays both draft layers' pages at one address (one group
+    per layer), the decoder lays them side by side (one group): each local
+    region reads the shared remote region, and none is reported missing."""
+    w = _decoder()
+    meta, pairs = _draft_peer(w, partner=[3, 4, 7])
+    pairs.remote, pairs.local, pairs.group = [0, 1, 2, 2], [3, 4, 7, 8], [0, 0, 1, 2]
+    _, remote = w._draft_head_dlists(meta, 0, 1, pairs, 3)
+    base = meta.kv_caches_base_addr[2] + w.tp_rank * 4 * REMOTE_BLOCK * C
+    # The shared region's 10 blocks, once per local draft region.
+    region = [base + block * meta.block_strides[2] for block in range(10)]
+    assert remote[0][:, 0].tolist() == region * 2
+    w._register_draft_head_dlists(meta, "agent-p3", 0, 1, "VRAM", pairs, 3)
+    assert w._draft_head_dst_region_offsets["P"] == [0, 10 * X]
+
+
+def test_draft_region_over_two_remote_regions_is_refused():
+    w = _decoder()
+    meta, pairs = _draft_peer(w)
+    pairs.remote, pairs.local, pairs.group = [0, 1, 2, 3], [3, 4, 7, 7], [0, 0, 1, 2]
+    with pytest.raises(NotImplementedError, match="pairs with remote regions 2 and 3"):
+        w._draft_head_dlists(meta, 0, 1, pairs, 3)
+
+
 def test_draft_head_dlists_pp1_identity_unchanged():
     w = _decoder()
     partner = list(range(len(REGIONS)))

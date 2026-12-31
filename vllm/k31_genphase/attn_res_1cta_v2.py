@@ -109,6 +109,7 @@ class AttnRes1CtaKernel:
         mx_out: bool = False,
         col_twoshot: bool = False,
         fast_pdl: bool = False,
+        release: bool = False,
     ):
         if not 2 <= num_candidates <= 9:
             raise ValueError("expected 1..8 saved snapshots")
@@ -123,6 +124,9 @@ class AttnRes1CtaKernel:
         self.finish_chunk = int(finish_chunk)
         self.col_twoshot = bool(col_twoshot)
         self.fast_pdl = bool(fast_pdl and mailbox and use_pdl)
+        # Let the next grid launch as soon as every CTA of this one runs. For a dependent
+        # that waits for this grid to end before it reads and before it releases others.
+        self.release = bool(release)
         self.mx_out = bool(mx_out)
         self.width = 1 << (2 * self.k - 1).bit_length()
         self.shift = 5 - (self.width.bit_length() - 1)
@@ -291,6 +295,8 @@ class AttnRes1CtaKernel:
         storage = utils.SmemAllocator().allocate(self.shared_storage)
         smem = storage.red.data_ptr().toint()
         quad = smem + self.snap_floats * 4
+        if cutlass.const_expr(self.release):
+            _ar._griddepcontrol_launch_dependents()
         cols = [Int64(p * _THREADS + tidx) * 16 for p in range(_PASSES)]
         q = []
         for p in cutlass.range_constexpr(_PASSES):
@@ -440,6 +446,7 @@ def _compiled_1cta(
     device_idx: int,
     col_twoshot: bool = False,
     fast_pdl: bool = False,
+    release: bool = False,
 ):
     kernel = AttnRes1CtaKernel(
         num_candidates,
@@ -450,6 +457,7 @@ def _compiled_1cta(
         mx_out=mx_out,
         col_twoshot=col_twoshot,
         fast_pdl=fast_pdl,
+        release=release,
     )
     addr = Int64(1 << 20)
     with torch.accelerator.device_index(device_idx):
@@ -467,6 +475,7 @@ def _compiled_1cta(
 def _run(
     prefix, block, res_weight, rms_weight, out_weight, rms_eps, out_eps,
     mx_out, use_pdl, *, mailbox=None, ws=None, finish_chunk=8, col_twoshot=False,
+    release=False,
 ):
     m = int(prefix.shape[0])
     if m < 1 or prefix.shape[-1] != HIDDEN_SIZE:
@@ -477,7 +486,7 @@ def _run(
     world = 0 if ws is None else ws.world
     fn = _compiled_1cta(
         int(block.shape[0]) + 1, pdl, mailbox is not None, world, finish_chunk,
-        mx_out is not None, prefix.device.index, col_twoshot,
+        mx_out is not None, prefix.device.index, col_twoshot, release=release,
     )
     output = torch.empty_like(prefix)
     updated = torch.empty_like(prefix)
@@ -516,11 +525,12 @@ def run_attn_res_1cta_mailbox(
     *,
     mx_out: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     use_pdl: bool | None = None,
+    release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Consume and re-arm the first M mailbox rows, returning (updated, output)."""
     return _run(
         prefix, block, res_weight, rms_weight, out_weight, rms_eps, out_eps,
-        mx_out, use_pdl, mailbox=mailbox,
+        mx_out, use_pdl, mailbox=mailbox, release=release,
     )
 
 

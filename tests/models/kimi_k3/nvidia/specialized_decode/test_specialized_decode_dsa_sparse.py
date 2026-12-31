@@ -96,14 +96,14 @@ def _reference(query, kv, rows, valid, quantize_p):
     return out, lse
 
 
-def _run_sparse(query, kv, rows, valid):
+def _run_sparse(query, kv, rows, valid, groups=None):
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.attn_sparse import (
         compile_sparse,
         run_sparse,
     )
 
     batch = rows.shape[0]
-    kernel = compile_sparse(batch, HEADS, PADDED, WIDTH, CAP, 0)
+    kernel = compile_sparse(batch, HEADS, PADDED, WIDTH, CAP, 0, groups=groups)
     latent = torch.full((batch, PADDED, LATENT), float("nan"), device="cuda")
     latent = latent.bfloat16()
     lse = torch.full((batch, PADDED), float("nan"), device="cuda")
@@ -195,11 +195,25 @@ def test_sparse_matches_emulation(counts):
 
 @pytest.mark.parametrize("counts", [[256, 255, 1, 31, 200], [300, 2048, 257, 513, 7]])
 def test_sparse_error_within_flashinfer(counts):
+    _error_within_flashinfer(counts)
+
+
+@pytest.mark.parametrize("batch", [36, 60, 66, 72])
+def test_sparse_pair_error_within_flashinfer(batch, monkeypatch):
+    """TcsDecodePair at the k = 5 rows of six and ten to twelve requests."""
+    import sys
+
+    monkeypatch.setattr(sys.modules[__name__], "CAP", 96)
+    counts = [256, 241, 270, 229, 384, 1, 33, 700] * 9
+    _error_within_flashinfer(counts[:batch], groups=2)
+
+
+def _error_within_flashinfer(counts, groups=None):
     if not has_flashinfer_prims_ts_sparse_mla():
         pytest.skip("FlashInfer has no prims_ts sparse MLA")
     query, kv, rows, valid = _inputs(counts, seed=1)
     exact, exact_lse = _reference(query, kv, rows, valid, quantize_p=False)
-    ours, ours_lse = _run_sparse(query, kv, rows, valid)
+    ours, ours_lse = _run_sparse(query, kv, rows, valid, groups)
     theirs, theirs_lse = _run_prims_ts(query, kv, rows, valid)
     for b in range(len(counts)):
         scale = exact[b].abs().max()
@@ -221,6 +235,7 @@ def test_sparse_push_into_value_mailbox():
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.attn_sparse import (
         compile_sparse,
         run_sparse,
+        tcs_groups,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
         EMPTY_LSE,
@@ -230,8 +245,10 @@ def test_sparse_push_into_value_mailbox():
     counts = [256, 0, 37, 300, 2048]
     owners, dcp, parity, rank = 12, 8, 1, 3
     query, kv, rows, valid = _inputs(counts, seed=2)
-    latent, lse = _run_sparse(query, kv, rows, valid)
     batch = len(counts)
+    # The unpushed rows of the kernel that pushes (TcsDecode with low-latency decode).
+    groups = tcs_groups(batch, dcp)
+    latent, lse = _run_sparse(query, kv, rows, valid, groups)
     shape = (dcp, 2, dcp, CAP, owners, LATENT)
     boxes = torch.empty(shape, dtype=torch.int16, device="cuda")
     boxes.view(torch.int32).fill_(PAIR_SENT - (1 << 32))
@@ -546,10 +563,10 @@ def test_dcp_value_rows_match_tiles(batch, rows_per_cta, poll_all):
 
 
 @pytest.mark.parametrize("rows_per_cta", [1, 2, 3, 4])
-@pytest.mark.parametrize("batch", [5, 10, 15])
+@pytest.mark.parametrize("batch", [5, 10, 15, 48, 54, 60])
 def test_dcp_value_rows_match_tiles_dcp8(batch, rows_per_cta):
     """The same at DCP8 (12 owner heads, 8 sources) for the 5-15-row batches whose
-    VALUE_ROWS entry (2 rows per CTA) is on by default."""
+    VALUE_ROWS entry (2 rows per CTA) is on by default and k = 5's 48-60 rows (4)."""
     dcp8 = dict(heads=DCP8_OWNERS, size=DCP8)
     want = _value_outputs(batch, 0, **dcp8)
     got = _value_outputs(batch, rows_per_cta, **dcp8)

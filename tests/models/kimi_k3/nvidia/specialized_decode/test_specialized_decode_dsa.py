@@ -2932,7 +2932,7 @@ def test_dcp_topk_merge_rows_deterministic(dcp8_group, saturate):
 def test_dcp_partials_policy():
     """The DcpValue partials policy: a format for every batch ("bf16" or "proj"), a
     batch table of them or "default" (per layer kind: BF16, then "proj" from 65
-    rows for MLA, from 160 rows for DSA); no lossy 8-bit partials."""
+    rows for MLA, from 160 rows, on B300 129, for DSA); no lossy 8-bit partials."""
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
         partials_for,
         resolve_partials,
@@ -2955,6 +2955,9 @@ def test_dcp_partials_policy():
         *("bf16",) * 3,
         *("proj",) * 2,
     ]
+    assert resolve_partials("default", "mla", b300=True) == mla
+    dsa_b300 = resolve_partials("default", "dsa", b300=True)
+    assert [partials_for(dsa_b300, b) for b in (128, 129)] == ["bf16", "proj"]
     assert resolve_partials(None, "dsa") == dsa
     assert resolve_partials("proj", "dsa") == "proj"
     for spec in ("fp8", "int8", "auto", "1-9:bf16,10-64:int8"):  # no 8-bit formats

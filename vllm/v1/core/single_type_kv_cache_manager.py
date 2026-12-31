@@ -63,12 +63,6 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
-    # Whether a prefix hit ending inside a block leaves that block's tokens
-    # below the hit unwritten (the block is backed fresh, not copied). Such a
-    # block holds no valid content under its hash, so KV connectors must not
-    # store it for later hits.
-    leaves_partial_hit_head_unwritten: ClassVar[bool] = False
-
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -106,6 +100,15 @@ class SingleTypeKVCacheManager(ABC):
     ) -> int:
         """First block a prefix hit for a request of `num_request_tokens`
         tokens reads; a lookup can skip the blocks below it."""
+        return 0
+
+    @classmethod
+    def first_cacheable_block(
+        cls, config: ManagerConfig, num_hit_tokens: int, block_size: int
+    ) -> int:
+        """First block a request with a prefix hit of `num_hit_tokens` may
+        cache, locally or in a KV connector's store: blocks below it may hold
+        tokens the request never wrote."""
         return 0
 
     @classmethod
@@ -1710,15 +1713,14 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     - At or below `L - sliding_window + 1` it needs no drafter KV. The block
       it ends in is backed fresh rather than copied: its tokens below `h` are
       never written, and no draft reads them. It is left out of the prefix
-      cache, since its block hash would claim them, as are blocks a
-      KV-connector load allocated but may not have filled.
+      cache when a later hit could read them (`first_cacheable_block`), as
+      are blocks a KV-connector load allocated but may not have filled.
     - At a cached prompt-tail entry, which the hit copies, as full attention
       does. Each request registers its prompt's tail, so the next turn hits
       there even when it adds fewer tokens than the window.
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
-    leaves_partial_hit_head_unwritten: ClassVar[bool] = True
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
@@ -1859,8 +1861,10 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
             num_local_computed_tokens,
             num_external_computed_tokens,
         )
-        hit_end_block = cdiv(
-            num_local_computed_tokens + num_external_computed_tokens, self.block_size
+        hit_end_block = self.first_cacheable_block(
+            self.manager_config,
+            num_local_computed_tokens + num_external_computed_tokens,
+            self.block_size,
         )
         if hit_end_block > self.num_cached_block[request_id]:
             self._hit_end_block[request_id] = hit_end_block
@@ -1901,6 +1905,20 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         return (
             max(num_request_tokens - cls.sliding_window_reach(config), 0) // block_size
         )
+
+    @classmethod
+    def first_cacheable_block(
+        cls, config: ManagerConfig, num_hit_tokens: int, block_size: int
+    ) -> int:
+        # The block the hit ends in is unwritten below the hit. A later hit
+        # reading it whole ends at its end or later, so it reads from
+        # `block end - sliding_window_reach` on; cache it when that is not
+        # below the hit.
+        block = num_hit_tokens // block_size
+        first_read = (block + 1) * block_size - cls.sliding_window_reach(config)
+        if first_read >= num_hit_tokens:
+            return block
+        return cdiv(num_hit_tokens, block_size)
 
     @classmethod
     def find_longest_cache_hit(

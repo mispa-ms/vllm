@@ -43,19 +43,64 @@ _EP32 = {"TLLM_K31_MEGAMOE_GENPHASE_PUSHERS": "6",
  "TLLM_K31_MEGAMOE_GENPHASE_SF_PUSHERS": "2",
  "TLLM_K31_MEGAMOE_GENPHASE_BLIND_MB": "64",
  "TLLM_K31_MEGAMOE_GENPHASE_L2PF_MB": "32"}
+# VLLM_K31_HYB_GP_FUSED, 16 rows per rank on 48, 56 or 64 GPUs: the shared expert runs inside
+# the routed kernel and the transport kernel prefetches the weights of both.
+FUSED_CAP = 16
+_FUSED = {'MEGA_GENPHASE_COMPACT_SMEM': '1',
+ 'MEGA_GENPHASE_DIRECT_REFINE': '1',
+ 'MEGA_GENPHASE_EARLY_PDL': '1',
+ 'MEGA_GENPHASE_EXCH_V3': '1',
+ 'MEGA_GENPHASE_FAST_TAIL': '1',
+ 'MEGA_GENPHASE_HELPER_V3': '1',
+ 'MEGA_GENPHASE_NO_TAIL_SYNC': '1',
+ 'MEGA_GENPHASE_PEER_BITSCAN': '1',
+ 'MEGA_GENPHASE_PEER_SPLIT': '1',
+ 'MEGA_GENPHASE_PLAIN_REFINE_PARTS': '2',
+ 'MEGA_GENPHASE_REDUCE_BATCH': '16',
+ 'MEGA_GENPHASE_REDUCE_V2': '1',
+ 'MEGA_GENPHASE_RELAXED_CBAR': '1',
+ 'MEGA_GENPHASE_RING_ROTATE': '1',
+ 'MEGA_GENPHASE_SF_AGG': '1',
+ 'TLLM_K31_L6_FUSED_SHARED_GP': '1',
+ 'TLLM_K31_L6_FUSED_SHARED_SLOTS': '1',
+ 'TLLM_K31_L6_GP_CLAIM_GATE': '1',
+ 'TLLM_K31_L6_W5_TC_PF_CTAS': '16',
+ 'TLLM_K31_L6_W5_TC_PF_EE': '1',
+ 'TLLM_K31_L6_W5_TC_PF_MB': '64',
+ 'TLLM_K31_L6_W5_TC_PF_SF_ALL': '1',
+ 'TLLM_K31_L6_W5_TC_PF_SHARED': '1',
+ 'TLLM_K31_L6_W5_TC_PF_WC': '4',
+ 'TLLM_K31_L6_W6_NEON_PTX_O3': '1',
+ 'TLLM_K31_L6_W6_NEON_TC_PF_STRIPE': '1',
+ 'TLLM_K31_L6_W6_NEON_TR_CLUSTER': '2',
+ 'TLLM_K31_L6_W6_NEON_TR_PDL_MODE': 'any_entry',
+ 'TLLM_K31_L6_W6_NEON_TR_POST_ZERO': '1',
+ 'TLLM_K31_L6_W6_NEON_TR_SLEEP_NS': '32',
+ 'TLLM_K31_MEGAMOE_GENPHASE_BLIND_MAX_CTAS': '72',
+ 'TLLM_K31_MEGAMOE_GENPHASE_BLIND_MB': '0',
+ 'TLLM_K31_MEGAMOE_GENPHASE_L2PF_MB': '0'}
+# VLLM_K31_DEP_GP_TUNED: the same transport and prefetch settings without the shared
+# expert. The reduce then has to outlive the routed kernel, which starts it early.
+DEP_TUNED = {
+    **{k: v for k, v in _FUSED.items() if "SHARED" not in k},
+    "TLLM_K31_MEGAMOE_TR_OUTLIVE": "1",
+}
 _environment = {}
-_cap = None
+_caps = None
 
 
-def configure(cap, dp=8):
+def configure(caps, dp=8, fused=False):
     """Keep the CuTe specialization local to this worker's GenPhase modules."""
-    global _cap
-    if cap not in _WIDTH or (_cap is not None and cap != _cap):
+    global _caps
+    if not _WIDTH.keys() >= set(caps) or _caps not in (None, caps):
         return False
-    if _cap is None:
+    if _caps is None:
         _environment.update(_COMMON)
-        _environment.update(_WIDTH[cap])
+        for cap in caps:  # one weight layout
+            _environment.update(_WIDTH[cap])
         if dp == 4:
             _environment.update(_EP32)
-        _cap = cap
+        if fused:
+            _environment.update(_FUSED)
+        _caps = caps
     return True

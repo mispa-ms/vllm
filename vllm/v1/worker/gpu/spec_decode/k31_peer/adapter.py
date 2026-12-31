@@ -5,6 +5,18 @@
 import numpy as np
 import torch
 
+from vllm import envs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def _served(dp, k):
+    """Whether `dp` data-parallel TP8 groups verify `k` draft tokens per shard."""
+    if dp == 1:
+        return k in (4, 5)
+    return k == 7 if dp in (7, 8) else dp in (4, 6) and k in (5, 7)
+
 
 def _mode(rs):
     if rs.synthetic_conditional_rates is not None:
@@ -23,11 +35,9 @@ def allowed(r, b, grammar):
         or r.batch_sharder is not None
         or r.pcp_manager is not None
         or r.use_pp
-        or r.dp_size not in (4, 6, 8)
+        or not _served(r.dp_size, rs.num_speculative_steps)
         or r.dcp_size != 8
         or r.vocab_size != 163840
-        or rs.num_speculative_steps not in (5, 7)
-        or (r.dp_size == 8 and rs.num_speculative_steps != 7)
         or rs.watermark_key is not None
         or rs.enable_adaptive_verification
         or rs.fly_window_size
@@ -74,7 +84,7 @@ def compatible(r):
     if (
         s is None
         or rs is None
-        or rs.num_speculative_steps not in (5, 7)
+        or rs.num_speculative_steps not in (4, 5, 7)
         or r.masked_token_ids is not None
         or r._drs is not None
         or rs.watermark_key is not None
@@ -94,6 +104,24 @@ def compatible(r):
 
 
 def prepare(r):
+    _prepare(r)
+    if envs.K31_HYB_SPEC_FUSED:
+        if r._k31_peer_verifier is None:
+            raise ValueError("K31_HYB_SPEC_FUSED needs the TP8 peer verification")
+        # A result stays valid until the call after next.
+        if r.scheduler_config.async_scheduling_depth > 2:
+            raise ValueError("K31_HYB_SPEC_FUSED needs an async scheduling depth of 2")
+        logger.info("K31_HYB_SPEC_FUSED: fused peer verification")
+    owner = getattr(r.speculator, "_k31_owners", None)
+    if envs.K31_DRF_MARKOV_ONE and (
+        owner is None
+        or 16 not in owner.widths
+        or not hasattr(r.speculator, "_markov_one")
+    ):
+        raise ValueError("K31_DRF_MARKOV_ONE needs the TP8 peer verification")
+
+
+def _prepare(r):
     widths = WIDTHS
     from vllm.distributed import get_tp_group
     from vllm.models.kimi_k3.nvidia.specialized_decode.logits_shapes import (
@@ -110,9 +138,11 @@ def prepare(r):
 
     if drs.DUMP is not None or not compatible(r):
         return
+    k = r.rejection_sampler.num_speculative_steps
+    standalone = r.dp_size == 1
     if (
         not widths
-        or r.dp_size not in (4, 6, 8)
+        or not _served(r.dp_size, k)
         or r.dcp_size != 8
         or r.use_pp
         or r.pcp_manager is not None
@@ -123,25 +153,21 @@ def prepare(r):
         or r.rejection_sampler is None
         or lmhead_tp4.active() is not None
         or r.parallel_config.tensor_parallel_size != 8
-        or not r.parallel_config.enable_expert_parallel
+        or r.parallel_config.enable_expert_parallel == standalone
         or r.lora_config is not None
     ):
         return
-    writer = getattr(r.speculator, "_markov_publisher", None)
-    if r.dp_size != 6 and writer is not None:
-        widths = writer.widths
-    if writer is None or not set(widths).issubset(writer.widths):
-        return
     cache = r.speculator.draft_logits
-    if cache is None or cache.values is not writer.values:
-        return
-    k = r.rejection_sampler.num_speculative_steps
+    if not standalone:
+        writer = getattr(r.speculator, "_markov_publisher", None)
+        widths = getattr(writer, "widths", ())
+        if not widths or cache is None or cache.values is not writer.values:
+            return
     lm = getattr(r.model, "language_model", r.model)
     lp = getattr(lm, "logits_processor", None)
     if (
         cache is None
         or cache.row_mapping is not None
-        or k not in (5, 7)
         or not hasattr(lp, "head_gather")
         or lp.org_vocab_size != 163840
         or lp.soft_cap is not None
@@ -161,12 +187,23 @@ def prepare(r):
         or len(r.sampler.sampling_states.temperature.np) != cap
     ):
         return
-    if r.dp_size == 6:
-        widths = _graph_widths(cap, k, lp.head_gather.rows)
-    elif cap in compact_seats(r.dp_size, k) and cap == max(writer.widths, default=0):
+    modes: tuple[str, ...] = ("standard", "block", "synthetic")
+    if standalone:
+        if torch.cuda.get_device_properties(full.device).multi_processor_count != 148:
+            return
+        # Fewer than ten requests: gathering the logits costs less than the exchange.
+        widths, modes = range(10, min(cap, 64) + 1), (_mode(r.rejection_sampler),)
+    elif cap in compact_seats(r.dp_size, k):
+        if cap != max(widths):
+            return
         widths = tuple(n for n in widths if n * (k + 1) in lp.head_gather.rows)
+    elif r.dp_size == 6:
+        widths = _graph_widths(cap, k, lp.head_gather.rows)
     else:
         return
+    # A request count without a graph pays for publishing the whole cache.
+    if k == 7 and cap == 16 and envs.K31_DRF_MARKOV_ONE:
+        widths = tuple(range(1, cap + 1))
     if not widths or cap > 4096:
         return
     group = get_tp_group()
@@ -179,11 +216,12 @@ def prepare(r):
     graphs = {
         (n, mode): VerifyGraph(ver, n, cap, stream, mode)
         for n in sorted(widths)
-        for mode in ("standard", "block", "synthetic")
+        for mode in modes
     }
     torch.cuda.current_stream().wait_stream(stream)
     r._k31_peer_verifier = (graphs, full, lm, k)
-    owner_widths = tuple(n for n in widths if n in (13, 15))
+    owned = (13, 15, 16) if envs.K31_DRF_MARKOV_ONE else (13, 15)
+    owner_widths = tuple(n for n in widths if n in owned)
     if k == 7 and cap <= 16 and graphs and owner_widths:
         from .owner import Owners
 
@@ -225,7 +263,11 @@ def sample(r, hidden, b, grammar):
         or hidden.dtype != torch.bfloat16
     ):
         return
-    hs = hidden[b.logits_indices]
+    rows = len(b.logits_indices)
+    if envs.K31_HYB_SPEC_GLUE and b.num_tokens == rows:
+        hs = hidden[:rows]
+    else:
+        hs = hidden[b.logits_indices]
     if lm.needs_norm_in_logits:
         hs = lm.model.norm(hs, None)
     head = lm.logits_processor(lm.lm_head, hs, skip_gather=True)

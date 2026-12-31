@@ -378,6 +378,16 @@ def test_startup_reads_the_opt_in_and_transport():
     assert w._sub_block_peers == {}
 
 
+def test_startup_accepts_transfer_groups_that_share_a_cache_group():
+    w = _startup_worker({"dcp_pair_exchange": True})
+    w.kv_cache_config.transfer_group_ids = (0, 0)
+    w._init_dcp_pair_exchange()
+    assert w._dcp_pair_exchange is True
+    w.kv_cache_config.kv_cache_groups.append(object())
+    with pytest.raises(ValueError, match="must be a transfer group"):
+        w._init_dcp_pair_exchange()
+
+
 def test_startup_defaults_are_stock():
     w = _startup_worker({})
     w._init_dcp_pair_exchange()
@@ -453,7 +463,7 @@ def test_transport_names():
 )
 def test_transport_fallbacks(monkeypatch, transport, gather_ok, expected):
     calls: list[str] = []
-    exchanger, group = object(), object()
+    exchanger, group = MagicMock(), object()
 
     def builder(name, result):
         def build(ex, grp):
@@ -478,6 +488,18 @@ def test_transport_fallbacks(monkeypatch, transport, gather_ok, expected):
     assert calls == expected
     # Only peer_copy runs its exchanges on a side stream.
     assert side == (transport == "peer_copy")
+
+    # A gather that runs needs no NCCL connections; any other transport opens
+    # them before it is installed.
+    calls.clear()
+    exchanger.warm_up.side_effect = lambda: calls.append("warm_up")
+    assert side == dcp_pair_exchange.warm_up_transport(exchanger, transport, group)
+    gathers = expected[:1] == ["gather"]
+    assert calls == (
+        expected
+        if expected == ["gather"]
+        else [*expected[:gathers], "warm_up", *expected[gathers:]]
+    )
 
 
 # ----------------------------------------------------------------------------

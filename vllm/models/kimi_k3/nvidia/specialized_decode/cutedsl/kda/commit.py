@@ -554,14 +554,11 @@ def _merge_key(contexts, slots):
 def _reuse_rows(config, state, window):
     if config is None or window != 6 or state.shape[1] != 12:
         return False
-    from .... import nvfp4_view
-
     pc = config.parallel_config
     return (
         pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
         and pc.pipeline_parallel_size == pc.data_parallel_size == 1
         and not pc.enable_expert_parallel
-        and not nvfp4_view.enabled(config.model_config.hf_config)
         and torch.cuda.get_device_capability(state.device) == (10, 3)
     )
 

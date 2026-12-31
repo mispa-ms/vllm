@@ -11,7 +11,7 @@ import torch
 
 import vllm.envs as envs
 
-from ..common.policy import batch_table, low_latency
+from ..common.policy import STANDALONE_SMS, batch_table, low_latency
 from .experts_runtime import scratch as expert_scratch
 from .shared import scratch as shared_scratch
 
@@ -158,14 +158,11 @@ class PreparedMoE:
         from .experts_runtime import EXP8, EXP8_GRID
 
         e = self.experts
-        claims, grid = {
-            12: (1, 140),
-            18: (1, 144),
-            24: (2, 146),
-            30: (1, 146),
-        }[b]
+        # The shared down keeps its SMs; the routed experts take the rest.
+        claims, down = {12: (1, 12), 18: (1, 8), 24: (2, 6), 30: (1, 6)}[b]
+        grid = self.sms - down
         if (
-            self.sms != 152
+            self.sms not in STANDALONE_SMS
             or _GRID_CAP
             or FORCE_D["on"]
             or e.tp != 8
@@ -189,6 +186,23 @@ class PreparedMoE:
         )
         return alt
 
+    def split_verify(self, b):
+        """Run TP8 k5 B6's front GEMM and shared gate as two kernels."""
+        from .experts_runtime import EXP8
+
+        front = self.front.split_verify(b)
+        if (
+            front is self.front
+            or not EXP8[8].get(b)
+            or self.sms not in STANDALONE_SMS
+            or _GRID_CAP
+            or FORCE_D["on"]
+        ):
+            return self
+        alt = copy(self)
+        alt.front, alt.join = front, {**self.join, b: 0}
+        return alt
+
     def single_verify(self):
         """Balance the FC2 tail with one tile pair per claim for TP8 k5 B1."""
         from .experts_runtime import EXP8, EXP8_GRID, streamed
@@ -196,7 +210,7 @@ class PreparedMoE:
         b = 6
         e = self.experts
         if (
-            self.sms != 152
+            self.sms not in STANDALONE_SMS
             or _GRID_CAP
             or FORCE_D["on"]
             or self.state.tp != 8

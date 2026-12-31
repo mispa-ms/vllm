@@ -4,6 +4,20 @@
 
 import os
 
+# SMs of the GPUs with compute capability 10.3 that run the standalone TP8 x DCP8
+# K=5 verify kernels: B300 and GB300.
+STANDALONE_SMS = (148, 152)
+
+
+def on_b300(device=None):
+    """Whether `device` (default: the current one) has B300's SM count: gates the
+    defaults tuned on it alone."""
+    import torch
+
+    if device is None:
+        device = torch.accelerator.current_device_index()
+    return torch.cuda.get_device_properties(device).multi_processor_count == 148
+
 
 def low_latency(name, on="1", off="0"):
     """The value of the lever variable `name`: as set, else `on` with

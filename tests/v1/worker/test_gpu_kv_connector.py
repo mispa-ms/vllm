@@ -691,6 +691,8 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     runner.aux_output_connector = None
     runner.encoder_cache = None
     runner.draft_tokens_handler = DraftTokensHandler(torch.device("cpu"))
+    runner._prep_overlap = False
+    runner.model_state = runner._drs = None
     monkeypatch.setattr(runner, "update_pp_decode_requests", Mock())
     monkeypatch.setattr(runner, "finish_requests", Mock())
     monkeypatch.setattr(runner, "free_states", Mock())
@@ -737,3 +739,28 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)
     assert handle_preemptions.call_count == int(not disabled)
+
+
+def test_step_prep_follows_polled_transfers_and_pair_exchanges(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    connector = _make_connector(monkeypatch, [], polls=True)
+    output = _scheduler_output(False)
+    assert not connector.orders_step_prep(output)
+
+    connector.poll()  # nothing ended
+    assert not connector.orders_step_prep(output)
+
+    connector.kv_connector.get_transfer_results.side_effect = lambda _: (
+        KVConnectorTransferResults(finished_recving={"req"})
+    )
+    connector.poll()
+    assert connector.orders_step_prep(output)
+    assert not connector.orders_step_prep(output)
+
+    pairs = SimpleNamespace(reqs_to_pair_exchange={"req": [object()]})
+    for metadata in (pairs, SimpleNamespace(metadata=(KVConnectorMetadata(), pairs))):
+        output.kv_connector_metadata = metadata
+        assert connector.orders_step_prep(output)
+    output.kv_connector_metadata = None  # a dummy step
+    assert not connector.orders_step_prep(output)

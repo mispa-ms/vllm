@@ -41,7 +41,7 @@ from cutlass.cute.runtime import make_fake_stream
 import vllm.envs as envs
 
 from ..common.host import fake, layout, stream, to_cute
-from ..common.policy import tp16_low_latency
+from ..common.policy import STANDALONE_SMS, tp16_low_latency
 from ..mla.dcp import PROJECTED
 from ..mla.prepared import pad_requests
 from ..mla.query import bf16_dsa_exchange
@@ -174,6 +174,7 @@ def compile_core(
     early_rope=False,
     strip_uk=False,
     verify_pair=False,
+    members=0,
 ):
     """CuTe kernels (query, index, value) of one batch of rows (`q` per request).
     `specs`: the layouts of the weights, the MLA cache and the indexer cache.
@@ -187,7 +188,8 @@ def compile_core(
     `partials`: the DcpBox's partial rows. `release`: the query launches the
     next kernel early (PDL). `pushed`: DcpValue only merges (the sparse decode
     pushes the rows, attn_sparse). `query_pdl`: the query launches with PDL.
-    `w_dtype`: the indexer head weights' dtype (FP32 for FP32 indexer logits)."""
+    `w_dtype`: the indexer head weights' dtype (FP32 for FP32 indexer logits).
+    `members`: the value kernel's (without DCP)."""
     qnorm, kvnorm, qb, uk, uv, kv, index_kv = (
         fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
         for shape, stride, dtype in specs
@@ -241,13 +243,15 @@ def compile_core(
             gate = fake((batch, heads * 128), (pitch, 1))
             lengths = fake((batch // q,), (1,), torch.int32, 4)
             output = fake((batch, heads * 128), (heads * 128, 1))
+            if members:
+                output = fake((members,), dtype=torch.int64)
             if fp8 and value_bmm(heads, batch):  # W_UV bmm, then MlaGate
                 values = fake((heads, batch, 128), (batch * 128, 128, 1))
-                gated = MlaGate(heads, batch, q)
+                gated = MlaGate(heads, batch, q, members)
                 v_args: tuple = (values, gate, lengths, output, make_fake_stream())
                 value_kernel = cute.compile(gated, *v_args)
             else:
-                value = MlaValue(heads, batch, q)
+                value = MlaValue(heads, batch, q, members)
                 v_args = (latent, uv, gate, lengths, output, make_fake_stream())
                 value_kernel = cute.compile(value, *v_args)
     return query_kernel, index_kernel, value_kernel
@@ -333,6 +337,9 @@ class PreparedDsa:
                 "Kimi K3.1 specialized decode needs an unquantized (BF16) wq_index"
             )
         self.box, self.parity = dcp, parity
+        # Without DCP, set before prepare_cache: the mailbox addresses the value rows
+        # go to instead of `out` (NodeRowExchange.row_peers).
+        self.peers = None
         self.ax08_default = ax08_default
         self.pair_rows = pair_rows
         self.c2_rows = c2_rows
@@ -585,11 +592,12 @@ class PreparedDsa:
             overlap = self.overlaps[batch, q]
             pushed = self.pushes(batch, q)
             cap = self.box.cap if self.box is not None else 64
-            # Exactly four requests in the standalone GB300 k5 split query.
+            # Exactly four requests in the standalone k5 split query.
             parallel_index = (
                 self.standalone_tp8
                 and self.box is not None
-                and (batch, q, self.heads, self.dcp, sms) == (24, 6, 12, 8, 152)
+                and (batch, q, self.heads, self.dcp) == (24, 6, 12, 8)
+                and sms in STANDALONE_SMS
                 and self.pitches[batch] == 3808
                 and self.split[batch, q]
                 and overlap == "fork"
@@ -646,6 +654,7 @@ class PreparedDsa:
                 and overlap == "fork"
             ):
                 paired_wait_rows.add(batch)
+            # At 128 rows either DcpValue exchange follows the same query and select.
             summary_fork = (
                 early_rope
                 and self.box is not None
@@ -655,7 +664,7 @@ class PreparedDsa:
                 and self.cores[batch, q] == "prims_ts"
                 and (batch, q) not in self.cores_ab
                 and self.logits_dtype == torch.bfloat16
-                and partials == "bf16"
+                and (partials == "bf16" or batch == 128)
                 and overlap == "fork"
             )
             # EP48 packed maxima and a matching FP8 query receiver.
@@ -735,6 +744,7 @@ class PreparedDsa:
                 rep=hyb_rep_shape(batch, self.heads, self.dcp, self.fp8, self.nvfp4)
                 if self.box is not None
                 else False,
+                members=0 if self.peers is None else len(self.peers),
             )
             # Bind the B2 front fork only to a matching FP8 query and
             # dense exchange. Resolve the exchange after cache setup.
@@ -851,7 +861,10 @@ class PreparedDsa:
                 ),
                 quad_rows=quad_rows if stage.dcp_ids is None else (),
                 score_rows=self.score_rows,
-                standalone_tp8=self.standalone_tp8,
+                # Its 6- and 18-row merges launch attention early. Only the sparse
+                # decode reads the rows after its PDL wait.
+                standalone_tp8=self.standalone_tp8
+                and all(self.cores.get((b, 6), "sparse") == "sparse" for b in (6, 18)),
             )
             strip_rows = {
                 batch
@@ -1277,8 +1290,8 @@ class PreparedDsa:
         return self.sparse_core(cache, topk, metadata, batch, q)
 
     def run(self, projected, out, *, cache, slots, index_slots, metadata, q=1):
-        """`projected`: the packed projection rows; `out` [B, H * 128] gets the
-        gated attention output; `slots` / `index_slots`: the MLA and indexer
+        """`projected`: the packed projection rows; `out` [B, H * 128] (or `peers`)
+        gets the gated attention output; `slots` / `index_slots`: the MLA and indexer
         cache slots. Rows beyond the requests run as empty requests."""
         args = cache, slots, index_slots, metadata, q
         if self.box is not None:
@@ -1290,6 +1303,7 @@ class PreparedDsa:
         latent = self.run_latent(projected, *args)
         gate = to_cute(projected[:, slice(*gate_columns(self.heads))])
         lens, uv = to_cute(lengths[:reqs], 4), stage.views[4]
+        rows_to = to_cute(out if self.peers is None else self.peers)
         if self.fp8 and value_bmm(self.heads, batch):
             # W_UV as the stock decode's bmm over the heads, then MlaGate.
             heads = self.heads
@@ -1297,9 +1311,9 @@ class PreparedDsa:
             values = values[: heads * batch * 128].view(heads, batch, 128)
             rows = latent[:batch, :heads].transpose(0, 1)
             torch.bmm(rows, stage.weights[4], out=values)
-            value(to_cute(values), gate, lens, to_cute(out), s)
+            value(to_cute(values), gate, lens, rows_to, s)
             return out
-        value(to_cute(latent[:, : self.heads]), uv, gate, lens, to_cute(out), s)
+        value(to_cute(latent[:, : self.heads]), uv, gate, lens, rows_to, s)
         return out
 
 

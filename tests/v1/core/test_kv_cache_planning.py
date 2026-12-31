@@ -1761,25 +1761,19 @@ def _nixl_kv_transfer_config(
 
 
 @pytest.mark.parametrize(
-    "split_by",
-    ["pipeline_parallel", "NixlConnector", "NixlPushConnector", "producer_stages"],
+    "split_by", ["pipeline_parallel", "NixlConnector", "NixlPushConnector"]
 )
 @pytest.mark.parametrize("draft_kv_heads", [1, 8])
 def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads, split_by):
-    """Under pipeline parallelism, in NIXL push mode (whose PP prefill pairs
-    each layer's group with a decode peer without stages), or on a decode that
-    pulls from a PP prefill, each draft layer gets its own group in the
-    block-outermost layout whatever its page size, so the drafter does not set
-    the block of every group (one 5-layer group would make it 5 draft pages
-    wide)."""
+    """Under pipeline parallelism, or in NIXL push mode (whose PP prefill pairs
+    each layer's group with a decode peer without stages), each draft layer
+    gets its own group in the block-outermost layout whatever its page size, so
+    the drafter does not set the block of every group (one 5-layer group would
+    make it 5 draft pages wide)."""
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
     if split_by == "pipeline_parallel":
         vllm_config.parallel_config.pipeline_parallel_size = 2
-    elif split_by == "producer_stages":
-        vllm_config.kv_transfer_config = _nixl_kv_transfer_config(
-            "pull", producer_pipeline_parallel=True
-        )
     else:
         vllm_config.kv_transfer_config = _nixl_kv_transfer_config("push", split_by)
     specs = _kimi_k3_packed_specs(draft_kv_heads)
@@ -1818,6 +1812,41 @@ def test_packed_windowed_draft_shares_a_group_without_stages(kv_transfer):
         [f"draft.{i}.attn" for i in range(5)]
     ]
     assert sum(len(g.layer_names) for g in groups) == len(specs)
+
+
+def test_decode_of_a_staged_producer_only_transfers_the_draft_per_layer():
+    """A decode that pulls from a PP prefill keeps the groups (and so the
+    blocks per token) it has without one, but its transfer groups match the
+    prefill's, whose stages split the draft's layers."""
+
+    def config(pp_size=1, **extra_config):
+        vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+        vllm_config.cache_config.kv_cache_layout = "BLHNC"
+        vllm_config.parallel_config.pipeline_parallel_size = pp_size
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config(
+            "pull", **extra_config
+        )
+        return vllm_config
+
+    specs = _kimi_k3_packed_specs(draft_kv_heads=1)
+    decode_config = config(producer_pipeline_parallel=True)
+    plain, decode, prefill = (
+        kv_cache_planning.get_kv_cache_groups(c, specs)
+        for c in (config(), decode_config, config(pp_size=2))
+    )
+
+    assert [g.layer_names for g in decode] == [g.layer_names for g in plain]
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        decode_config, decode, num_blocks=1
+    )
+    assert [g.layer_names for g in kv_cache_config.transfer_groups] == [
+        g.layer_names for g in prefill
+    ]
+    draft_group = next(i for i, g in enumerate(decode) if g.transfer_per_layer)
+    assert kv_cache_config.transfer_group_ids == (
+        *range(draft_group),
+        *[draft_group] * 5,
+    )
 
 
 def test_full_attention_draft_only_bucket_still_sets_the_group_size():

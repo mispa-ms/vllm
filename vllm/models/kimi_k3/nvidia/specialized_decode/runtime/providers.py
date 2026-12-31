@@ -12,10 +12,11 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     trtllm_gen_query_heads,
 )
 
-from ..cutedsl.common.policy import W112, W112_ROWS
+from ..cutedsl.common.policy import STANDALONE_SMS, W112, W112_ROWS, on_b300
 from ..cutedsl.dsa.attn_ds import TOPK
 from ..cutedsl.dsa.index import DIM, HEADS
 from ..cutedsl.dsa.prepared import QUERY_HEADS, PreparedDsa, dsa_on_flashinfer
+from ..cutedsl.gemm import mx_bf
 from ..cutedsl.gemm.decode import DecodeProjection, _warp_operands
 from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.mla.balanced import BalancedMla
@@ -85,6 +86,9 @@ SPECIALIZED_ROWS = {
 #             win over the stock KDA (step with it vs without, TP8 4K R16 -0.95 /
 #             R32 +1.84, DCP8 24K R16 +0.08 / R32 +0.57 / R48 +1.77) -> stock.
 KDA_WIDE_ROWS = {True: ATTENTION_MAX, False: 0}
+# Wide-step rows up to which the o-projection GEMM and its all-reduce run separately on
+# B300 instead of the fused GEMM-AR and its output copy.
+SPLIT_OPROJ_ROWS = 256
 WIDE_ROWS = {
     ("dsa", False): SPECIALIZED_ROWS["dsa", False],
     ("dsa", True): SPECIALIZED_ROWS["dsa", True],
@@ -158,6 +162,14 @@ def pack_dsa_projection(attention):
     return packed
 
 
+def pack_kda_projection(attention):
+    """The MXFP8 copy of a KDA layer's input projection that `mx_bf.MX_ROWS` rows
+    read (None: the BF16 weight holds other values). Every other path, eager steps
+    included, reads the BF16 weight."""
+    weight = attention.in_proj_qkvgfab.weight
+    attention.mxfp8_projection = mx_bf.pack(weight, mx_bf.ROWS)
+
+
 def attention_kind(attention):
     if hasattr(attention, "in_proj_qkvgfab"):
         return "kda"
@@ -203,9 +215,14 @@ class Attention:
         pitch = weight.shape[0]
         # The rows of wide steps this layer's projection and core take (verify rows).
         self.wide = tuple(runtime.wide_batches(kind))
+        self.split_oproj = SPLIT_OPROJ_ROWS if on_b300(weight.device) else 0
         batches = (*runtime.batches, *self.wide)
         policies = projection_policies(tp, pitch, batches)
-        self.projection = DecodeProjection(weight, batches, policies)
+        packed, mxfp8 = getattr(attention, "mxfp8_projection", None), None
+        if packed is not None:
+            rows = [b for b in batches if b in mx_bf.MX_ROWS]
+            mxfp8 = mx_bf.PreparedMxProjection(packed, rows)
+        self.projection = DecodeProjection(weight, batches, policies, mxfp8)
         self.verify_projection = {}
         self.verify_warp = None
         self.verify_kda = {}
@@ -253,7 +270,7 @@ class Attention:
                 and torch.cuda.get_device_properties(
                     weight.device
                 ).multi_processor_count
-                == 152
+                in STANDALONE_SMS
             )
         else:
             heads = attention.num_local_heads
@@ -491,7 +508,8 @@ class Attention:
         self.run_core(projected, local, caches, metadata, slot_mapping, q)
         attention = self.layer.self_attn
         fused = getattr(attention, "gemm_rs_ar", None)
-        if fused is not None and fused.should_run(local):
+        rows = len(local)
+        if fused is not None and rows > self.split_oproj and fused.should_run(local):
             return fused.apply(local, attention.o_proj)
         return attention.o_proj(local)[0]
 
@@ -592,7 +610,7 @@ def dcp_box(
             q_heads=q_heads,
             q_bf16=dsa and not flashinfer,
             q_wire_bf16=use_wire,
-            partials=resolve_partials(partials, kind),
+            partials=resolve_partials(partials, kind, on_b300(runtime.device)),
         )
         setattr(runtime, name, box)
     return getattr(runtime, name)

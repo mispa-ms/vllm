@@ -134,7 +134,7 @@ def prepare(spec, target_model, model):
         or pc is None
         or pc.tensor_parallel_size != 8
         or pc.decode_context_parallel_size != 8
-        or pc.data_parallel_size not in (4, 6, 8)
+        or pc.data_parallel_size not in (4, 6, 7, 8)
         or pc.pipeline_parallel_size != 1
         or not pc.enable_expert_parallel
         or comm is None
@@ -146,7 +146,8 @@ def prepare(spec, target_model, model):
         return
     old = cache.values
     dp, cap = pc.data_parallel_size, old.shape[0]
-    if dp in (4, 8) and cap not in compact_seats(dp, k):
+    compact = cap in compact_seats(dp, k)
+    if dp != 6 and not compact:
         return
     if (
         old.shape[1:] != (k, 163840)
@@ -157,7 +158,7 @@ def prepare(spec, target_model, model):
     ):
         return
     writer = Publisher(comm.group, old.device, k, len(old))
-    if dp in (4, 8) and (cap != 16 or k == 5):
+    if compact and (cap != 16 or k == 5):
         writer.widths = tuple(range(8, cap + 1))
     if writer.mc:
         writer.values.copy_(old)

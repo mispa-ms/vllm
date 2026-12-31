@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 import threading
 import time
 from types import SimpleNamespace
@@ -1848,3 +1849,23 @@ def test_reset_running_requests_resumes_in_reporting_step():
     assert isinstance(resumed.kv_connector_metadata, MooncakeStoreConnectorMetadata)
     (meta,) = resumed.kv_connector_metadata.requests
     assert meta.can_save
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        MooncakeLookupResult(hit_length=16, junction_length=40),
+        MooncakeLookupResult(
+            hit_length=20,
+            tail_key_boundaries=(TailKeyBoundary(group_id=1, num_tokens=20),),
+            older_tail_boundaries=(TailKeyBoundary(group_id=1, num_tokens=12),),
+            junction_length=1024,
+        ),
+    ],
+)
+def test_lookup_response_round_trip_preserves_the_junction(result):
+    payload = protocol.encode_lookup_response(result)
+    assert protocol.decode_lookup_response(payload) == result
+    # Without a junction the wire format is unchanged.
+    plain = dataclasses.replace(result, junction_length=0)
+    assert len(protocol.encode_lookup_response(plain)) == len(payload) - 8

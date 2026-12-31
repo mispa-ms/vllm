@@ -217,7 +217,8 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return None
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        return self._kv_cache_config.transfer_group_ids
+        # Transfer groups may share a cache group (`transfer_per_layer`).
+        return tuple(dict.fromkeys(self._kv_cache_config.transfer_group_ids))
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

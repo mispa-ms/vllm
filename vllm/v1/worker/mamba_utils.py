@@ -1244,6 +1244,7 @@ class MambaSpecDecodeGPUContext:
         state_idx_gpu: torch.Tensor,
         new_num_computed_tokens_gpu: torch.Tensor,
         idx_mapping: torch.Tensor,
+        rows: tuple[int, int] | None = None,
     ) -> None:
         """V2 align postprocess: save the running state to the block-aligned
         position after spec-decode acceptance leaves the sequence non-aligned.
@@ -1254,6 +1255,9 @@ class MambaSpecDecodeGPUContext:
         `new_num_computed_tokens` already holds the post-step computed count
         (PRECOMPUTED_NEW_COMPUTED).
         `idx_mapping` maps batch row -> req-state slot (HAS_IDX_MAPPING).
+        `rows` = [first, last): the caller knows that no other row crosses a block
+        boundary in this step. Their programs would write nothing, but launching
+        them delays the kernels of the other streams.
         """
         if num_reqs == 0 or not self.is_initialized:
             return
@@ -1262,6 +1266,15 @@ class MambaSpecDecodeGPUContext:
         # decision buffer rather than only [:num_reqs].
         accepted_snapshot = self.num_accepted_tokens_snapshot
         accepted_snapshot.copy_(num_accepted_tokens_gpu)
+
+        if rows is not None:
+            first, last = rows
+            if first >= last:
+                return
+            # An even first row keeps the int64 view 16-byte aligned: one kernel.
+            first -= first % 2
+            idx_mapping = idx_mapping[first:last]
+            num_reqs = last - first
 
         total_states = self.num_states
         tiles = self._copy_tiles()

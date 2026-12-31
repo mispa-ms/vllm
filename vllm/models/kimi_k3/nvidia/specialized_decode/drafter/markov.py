@@ -45,6 +45,8 @@ from vllm.v1.worker.gpu.sample.gumbel import (
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
+from ..cutedsl.common.policy import STANDALONE_SMS
+
 logger = init_logger(__name__)
 
 # Vocabulary rows of markov_w2 a tile multiplies at a time (tensor-core N).
@@ -774,6 +776,9 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> 
     w1, w2 = head.markov_w1.weight, head.markov_w2.weight
     sharded = _sharded(spec, model, w2, head_hidden.device)
     if sharded is not None and sharded.serves(spec, num_reqs, n_spec):
+        one = getattr(spec, "_markov_one", None)
+        if one is not None and one.run(spec, sharded, num_reqs, head_hidden):
+            return True
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
         local = sharded.local_logits(model, sample_hidden)
         if local.shape[-1] == sharded.vs:
@@ -1484,9 +1489,7 @@ _SHARDED: dict = {}
 
 
 def _small_dcp8(spec, w2):
-    """The GB300 k5 draft shape whose 320 cooperative CTAs fit with eight rows."""
-    from ... import nvfp4_view
-
+    """The k5 draft shape whose 320 cooperative CTAs fit with eight rows."""
     config = getattr(spec, "vllm_config", None)
     if config is None or spec.num_speculative_steps != 5 or w2.shape != (163840, 512):
         return False
@@ -1498,7 +1501,6 @@ def _small_dcp8(spec, w2):
         and pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
         and pc.pipeline_parallel_size == pc.data_parallel_size == 1
         and not pc.enable_expert_parallel
-        and not nvfp4_view.enabled(config.model_config.hf_config)
         and not any(
             os.environ.get(key)
             for key in (STEPS_WARPS_ENV, STEPS_VT_ENV, STEPS_CTAS_ENV, STEPS_MODE_ENV)
@@ -2171,8 +2173,9 @@ class ShardedMarkovSteps:
             self.owner_meta is not None
             and self.owner_meta["SMALL_TP8"]
             and self.ctas == self.tiles == 320
-            and torch.cuda.get_device_properties(dev).multi_processor_count == 152
-            and "GB300" in torch.cuda.get_device_name(dev)
+            and torch.cuda.get_device_capability(dev) == (10, 3)
+            and torch.cuda.get_device_properties(dev).multi_processor_count
+            in STANDALONE_SMS
         ):
             return False
         self.fixed_counts = {

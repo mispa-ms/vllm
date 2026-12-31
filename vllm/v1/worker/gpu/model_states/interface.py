@@ -125,6 +125,11 @@ class ModelState(ABC):
             supported_tasks.append("realtime")
         return tuple(supported_tasks)
 
+    def set_forked_from(self, main: torch.cuda.Stream | None) -> None:
+        """The main stream, while the step's preparation runs on a side stream
+        (K31_STEP_PREP_OVERLAP); None after the join."""
+        return None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 

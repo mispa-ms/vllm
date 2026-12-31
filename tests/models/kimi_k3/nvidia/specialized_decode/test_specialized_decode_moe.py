@@ -663,6 +663,74 @@ def test_routed_experts_static_consumer_is_exact(batch, monkeypatch):
         assert torch.equal(outs[0].view(torch.int16), out.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "batch,claimed,down",
+    [
+        (12, 1, 12),
+        (18, 1, 8),
+        (24, 2, 6),
+        (30, 2, 6),
+        (48, 2, 3),
+        (54, 2, 3),
+        (60, 2, 3),
+    ],
+)
+def test_verify_experts_publish_the_same_rows(batch, claimed, down, monkeypatch):
+    """The experts of the standalone K=5 verify steps publish the same latent rows, bit
+    for bit: `direct` (`PreparedMoE.direct_verify`) as claimed up to 30 rows, claimed
+    as static past them. On the grid the shared down leaves on this GPU, with single-
+    and multi-token expert units; only this call's mailbox slot is written."""
+    from cutlass import Int32, Int64
+
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common import primitives
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.policy import (
+        STANDALONE_SMS,
+        STEP_CAP,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import (
+        experts_runtime as er,
+    )
+
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    if sms not in STANDALONE_SMS:
+        pytest.skip("the direct experts are sized for the standalone SM counts")
+    # One GPU: the multicast address is a local mailbox.
+    monkeypatch.setattr(primitives, "_CTX_UNICAST", True)
+    monkeypatch.setattr(er, "compile_experts", er.compile_experts.__wrapped__)
+    weights, parity, rank, empty = random_experts(batch), 1, 3, 0x7FFF
+    outs = []
+    static = batch > 30
+    for claims, direct in ((0 if static else claimed, False), (claimed, not static)):
+        mailbox = torch.full(
+            (3, 8, STEP_CAP, HIDDEN), empty, dtype=torch.int16, device=dev
+        )
+        box = Int64(mailbox.data_ptr()), Int32(parity), Int32(rank)
+        experts = er.PersistentExperts(*weights)
+        experts.grids[batch] = sms - down
+        experts.prepare(
+            batch, er.scratch(8, dev), mailbox, box, claimed=claims, direct=direct
+        )
+        gen = torch.Generator(device="cuda").manual_seed(900 + batch)
+        for pool in (EXPERTS, 64, 24) * 2:
+            x = torch.randn(batch, HIDDEN, generator=gen, device="cuda").bfloat16()
+            ids = torch.stack(
+                [
+                    torch.randperm(pool, generator=gen, device="cuda")[:TOPK]
+                    for _ in range(batch)
+                ]
+            ).int()
+            routes = torch.rand(batch, TOPK, generator=gen, device="cuda").bfloat16()
+            mailbox.fill_(empty)
+            experts.run(x, ids, routes)
+            outs.append(mailbox[parity, rank, :batch].clone())
+            mailbox[parity, rank, :batch] = empty
+            assert (mailbox == empty).all()
+    want, got = torch.stack(outs).chunk(2)
+    assert want.view(torch.bfloat16).isfinite().all() and want.count_nonzero() > 0
+    assert torch.equal(want, got)
+
+
 def binade_values(low, high):
     """Every BF16 value with magnitude in [2^low, 2^high), both signs."""
     values = bf16_patterns()
@@ -726,12 +794,12 @@ def test_wide_finalize_matches_reference(batch):
     rows = torch.randn(batch * TOPK, HIDDEN, generator=gen, device="cuda").bfloat16()
     weights = torch.rand(batch, TOPK, generator=gen, device="cuda").bfloat16()
     out = torch.empty(batch, HIDDEN, dtype=torch.bfloat16, device="cuda")
-    code = compile_finalize(batch, dev.index)
-    code(to_cute(rows), to_cute(weights), to_cute(out), stream(dev))
     acc = torch.zeros(batch, HIDDEN, device="cuda")
     for k in range(TOPK):
         acc += weights[:, k : k + 1].float() * rows.view(batch, TOPK, -1)[:, k].float()
     want = acc.bfloat16()
+    code = compile_finalize(batch, dev.index)  # may reset `rows` for the next step
+    code(to_cute(rows), to_cute(weights), to_cute(out), stream(dev))
     ulp = (want.float().abs() * 2**-7).clamp_min(2**-126)
     assert ((out.float() - want.float()).abs() <= ulp).all()
     assert (out == want).float().mean() > 0.99

@@ -2315,7 +2315,8 @@ def test_hybrid_sliding_window_group_disables_partial_hash_hits():
 def test_hybrid_dflash_drafter_group_keeps_partial_hash_hits():
     """A DFlash/DSpark drafter window keeps hybrid hits fine-grained. A hit
     below the drafter's window needs no drafter KV: the block it ends in is
-    allocated, not copied, and stays out of the prefix cache."""
+    allocated, not copied, and is cached only because a later hit reading it
+    whole reads past the hit."""
     hash_block_size = 2
     block_size = 2 * hash_block_size
     drafter_group = 2
@@ -2373,12 +2374,16 @@ def test_hybrid_dflash_drafter_group_keeps_partial_hash_hits():
     assert all(copy.dst_block_id != drafter_block_id for copy in copies)
     manager.block_pool.free_blocks(retained)
 
-    # Token 7 fills block 1: full attention caches it, the drafter does not.
+    # Token 7 fills block 1. A hit reading it whole ends at 8 or later and
+    # reads drafter KV from 8 on, above the hit at 6, so the drafter caches it.
     full_block_hash = BlockHashListWithBlockSize(
         req1.block_hashes, hash_block_size, block_size
     )[1]
     assert manager.block_pool.get_cached_block(full_block_hash, [0]) is not None
-    assert manager.block_pool.get_cached_block(full_block_hash, [drafter_group]) is None
+    assert (
+        manager.block_pool.get_cached_block(full_block_hash, [drafter_group])
+        is not None
+    )
 
 
 def test_hybrid_dflash_next_turn_shorter_than_the_window_hits_the_prompt_tail():

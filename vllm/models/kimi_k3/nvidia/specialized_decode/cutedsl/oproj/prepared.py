@@ -28,6 +28,7 @@ from ..common.policy import (
     W112,
     W112_ROWS,
     batch_table,
+    on_b300,
     tp16_low_latency,
 )
 from .consumer import OprojConsumer, OprojFused
@@ -211,6 +212,7 @@ def _compile_consumer(tp, nb, has_delta, front, cap, twoshot, groups, ordered, h
         has_delta=has_delta,
         ordered=ordered,
         helper=helper,
+        load_all=bool(twoshot) and tp == 8 and on_b300(),
     )
     extra = (_peers(tp, cap)[0], cutlass.Int64(0), cutlass.Int32(0)) if twoshot else ()
     box = _box(tp, cap, twoshot)

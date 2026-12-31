@@ -6,7 +6,7 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("rows", [12, 30], ids=lambda n: f"gate_{n}")
+@pytest.mark.parametrize("rows", [12, 30, 36], ids=lambda n: f"gate_{n}")
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
 def test_wide_shared_gate(seed, rows):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):

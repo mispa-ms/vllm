@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import platform
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
@@ -31,6 +32,8 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 # its traffic entirely.
 MAX_CHUNK_BYTES = 2**30  # 1GB
 _FP32_BYTES = 4
+# x86 hosts: the GPU reads host memory over PCIe.
+STAGE_PARAMS = platform.machine() == "x86_64"
 
 
 def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
@@ -386,7 +389,15 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
-        temperature = self.sampler.sampling_states.temperature.gpu
+        states = self.sampler.sampling_states
+        temperature, seeds = states.temperature.gpu, states.seeds.gpu
+        draft_temperature = states.draft_temperature.gpu
+        if STAGE_PARAMS:
+            # The kernels read these in every vocabulary block: take them off the
+            # host memory once.
+            same = draft_temperature is temperature
+            temperature, seeds = temperature.clone(), seeds.clone()
+            draft_temperature = temperature if same else draft_temperature.clone()
         restore_logits: Callable[[], None] | None = None
         watermarking_kwargs: dict[str, Any] = {}
         if draft_logits is not None:
@@ -414,10 +425,10 @@ class RejectionSampler:
                 expanded_idx_mapping,
                 expanded_local_pos,
                 temperature,
-                self.sampler.sampling_states.seeds.gpu,
+                seeds,
                 self.num_speculative_steps,
                 self.synthetic_conditional_rates,
-                draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
+                draft_temperature=draft_temperature,
                 use_fp64=self.sampler.use_fp64_gumbel,
                 use_block_verification=self.use_block_verification,
                 fly_window_size=self.fly_window_size,

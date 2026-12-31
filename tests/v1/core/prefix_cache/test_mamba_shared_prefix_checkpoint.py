@@ -69,14 +69,16 @@ def _stub(manager, block_size, hash_block_size):
     )
 
 
-def _prefill(manager, stub, request, *, external=0) -> list[int]:
+def _prefill(manager, stub, request, *, external=0, store_junction=0) -> list[int]:
     """Schedule `request` to completion the way `Scheduler.schedule()` does.
 
     Returns the chunk ends. Every boundary comes from the real splitter, so no
-    test in this file hard-codes one.
+    test in this file hard-codes one. `store_junction` is a junction a KV
+    connector found in its store (`MooncakeStoreScheduler`), kept when deeper
+    than the local one as the connector does.
     """
     blocks, local, junction = manager.get_computed_blocks(request)
-    request.shared_prefix_boundary = junction
+    request.shared_prefix_boundary = max(junction, store_junction)
     ends = []
     first = True
     while request.num_computed_tokens < request.num_tokens:
@@ -385,3 +387,101 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+# --------------------------------------------------------------------------
+# Store junction
+
+
+def _request(name, tokens, hash_block_size):
+    return make_request(
+        name, tokens, hash_block_size, sha256, num_hash_lookahead_tokens=1
+    )
+
+
+def _handed_off(manager, request_id) -> set[int]:
+    """Positions whose Mamba state was handed to a KV connector to store."""
+    offloads = manager.take_boundary_state_offloads().get(request_id, [])
+    return {num_tokens for _, _, num_tokens in offloads}
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_store_junction_is_checkpointed_and_handed_off(enabled):
+    """A junction the store connector found ends a chunk, and the Mamba state
+    there is handed off for the store, where siblings on any engine find it.
+    Nothing local backs it, so without the connector's junction no state is
+    left there."""
+    block_size, hash_block_size = 2048, 64
+    manager = _manager(block_size, hash_block_size)
+    stub = _stub(manager, block_size, hash_block_size)
+    store_junction = 3072
+    request = _request("b", PREFIX[:3500] + [-1] * 2000, hash_block_size)
+    assert manager.get_computed_blocks(request)[1:] == (0, 0)
+
+    ends = _prefill(
+        manager, stub, request, store_junction=store_junction if enabled else 0
+    )
+    assert (store_junction in ends) == enabled
+    assert (store_junction in _handed_off(manager, "b")) == enabled
+
+
+def test_a_chunk_grown_past_a_store_junction_unkeys_it():
+    """The leftover-budget fill grows a chunk that first ended at the junction
+    in the same step. Forward writes no state there, so the store NaN guard
+    (`unkey_uncomputed_states`) must drop that key and its hand-off, and
+    nothing may be stored as the state there."""
+    block_size, hash_block_size = 2048, 64
+    manager = _manager(block_size, hash_block_size)
+    stub = _stub(manager, block_size, hash_block_size)
+    n = len(PREFIX)
+    junction = 9 * 1024
+    assert junction % block_size
+    request = _request("r", PREFIX, hash_block_size)
+    # Prefill up to the chunk that ends at the junction.
+    _prefill_until(manager, stub, request, junction, store_junction=junction)
+    start = request.num_computed_tokens
+    num_new = Scheduler._mamba_block_aligned_split(stub, request, n - start)
+    assert start + num_new == junction
+    assert manager.allocate_slots(request, num_new) is not None
+    # Same step (num_computed_tokens unchanged): grow to the prompt end.
+    assert manager.allocate_slots(request, n - start) is not None
+
+    mamba = manager.coordinator.single_type_managers[1]
+    keyed = {
+        block.block_hash_num_tokens
+        for block in mamba.req_to_blocks["r"]
+        if not block.is_null and block.block_hash is not None
+    }
+    assert junction not in keyed
+    assert junction not in _handed_off(manager, "r")
+
+
+def _prefill_until(manager, stub, request, stop, *, store_junction=0) -> None:
+    """`_prefill` for the chunks that end before `stop`."""
+    blocks, local, junction = manager.get_computed_blocks(request)
+    request.shared_prefix_boundary = max(junction, store_junction)
+    first = True
+    while True:
+        new_local = local if first else 0
+        start = request.num_computed_tokens + new_local
+        num_new = Scheduler._mamba_block_aligned_split(
+            stub, request, request.num_tokens - start, new_local
+        )
+        if start + num_new >= stop:
+            return
+        assert (
+            manager.allocate_slots(
+                request,
+                num_new,
+                num_new_computed_tokens=new_local,
+                new_computed_blocks=blocks if first else None,
+                has_scheduled_reqs=False,
+            )
+            is not None
+        )
+        request.num_computed_tokens = start + num_new
+        _, retained = manager.take_kv_cache_block_copies()
+        if retained:
+            manager.block_pool.free_blocks(retained)
+        manager.new_step_starts()
+        first = False

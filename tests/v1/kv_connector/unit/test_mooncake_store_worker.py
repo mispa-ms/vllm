@@ -545,6 +545,7 @@ def _make_vllm_config(
         num_gpu_blocks=10,
         enable_prefix_caching=True,
         prefix_match_unit=prefix_match_unit,
+        enable_mamba_shared_prefix_checkpoint=False,
     )
     cache_config.get_resolved_kv_cache_layout = lambda: kv_cache_layout
     return SimpleNamespace(
@@ -3134,13 +3135,14 @@ def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
 
 @pytest.mark.parametrize(
     ("num_admitted_tokens", "drafter_keys"),
-    [(0, ["6130", "6131"]), (16, ["6131"]), (20, [])],
+    [(0, ["6130", "6131"]), (16, ["6131"]), (20, ["6131"]), (26, [])],
 )
 def test_store_skips_drafter_blocks_a_sub_block_hit_left_partly_unwritten(
     num_admitted_tokens, drafter_keys
 ):
     """A DFlash/DSpark drafter hit inside a block backs that block fresh, so
-    the store keeps only the drafter blocks the request wrote in full."""
+    the store keeps that block only if every later hit reading it whole reads
+    past the hit (7-token reach here)."""
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -5823,6 +5825,7 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             block_size=16,
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
+            enable_mamba_shared_prefix_checkpoint=False,
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_world_size, world_size=dcp_world_size
@@ -5894,7 +5897,10 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         ),
         kv_events_config=None,
         cache_config=SimpleNamespace(
-            block_size=32, enable_prefix_caching=True, prefix_match_unit=8
+            block_size=32,
+            enable_prefix_caching=True,
+            prefix_match_unit=8,
+            enable_mamba_shared_prefix_checkpoint=False,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
@@ -8297,3 +8303,38 @@ def test_gpu_segment_needs_a_buffer_mount(monkeypatch):
     segment = gpu_segment.GpuSegment()
     segment.mount(_PathMountStore(), "rdma")
     assert segment.buffer is None
+
+
+@pytest.mark.parametrize("junction_lookup", [True, False])
+def test_lookup_reports_the_junction_past_the_hit(junction_lookup):
+    """Attention KV is stored to 12 but the Mamba state only at 4: with
+    `--enable-mamba-shared-prefix-checkpoint` the lookup reports junction 12."""
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    worker = _make_bare_worker(block_size=16)
+    full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    mamba = mamba_layer(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        enable_prefix_caching=True,
+    )
+    worker._kv_cache_groups = [
+        make_kv_cache_group(["full"], full),
+        make_kv_cache_group(["mamba"], mamba),
+    ]
+    worker.hash_block_size = 4
+    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        worker._kv_cache_groups,
+        scheduler_block_size=16,
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+    )
+    worker._junction_lookup = junction_lookup
+    _rebuild_token_dbs(worker)
+    # Probe order: attention at 4, 8, 12, then Mamba at 4, 8, 12.
+    worker.store.batch_is_exist.return_value = [1, 1, 1, 1, 0, 0]
+
+    result = _lookup(worker, 13, _hashes(b"h0", b"h1", b"h2"))
+    assert result.hit_length == 4
+    assert result.junction_length == (12 if junction_lookup else 0)

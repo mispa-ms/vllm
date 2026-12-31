@@ -24,6 +24,8 @@ def _stage_verify_inputs(
     CAPACITY: tl.constexpr,
     REQS: tl.constexpr,
     STEPS: tl.constexpr,
+    remote=None,
+    ODD: tl.constexpr = None,
 ):
     # CTA zero stages metadata, including the rotating UVA seed buffer.
     # Each request contributes STEPS rows of 20480 elements, five head CTAs each.
@@ -42,6 +44,19 @@ def _stage_verify_inputs(
             m = k < STEPS - 1
             tl.store(out_rates + k, tl.load(rates + k, mask=m, other=0), mask=m)
         tl.store(out_seed + s, v, mask=s < CAPACITY)
+    elif ODD is not None:
+        # `pair._pair` in its rows' five tiles of 2048 words.
+        row, tile = (pid - 1) // 5, (pid - 1) % 5
+        col = tile * 2048 + tl.arange(0, 2048)
+        word = tl.load(head + row * 10240 + col)
+        word = tl.where(word == -2147483648, 0, word)
+        if ODD:
+            if tile == 0:
+                tl.store(remote + row * 12288 + 10240 + col, word)
+            else:
+                tl.store(out_head + row * 8192 + col - 2048, word)
+        else:
+            tl.store(out_head + row * 12288 + col, word)
     else:
         col = (pid - 1) * 4096 + tl.arange(0, 4096)
         tl.store(out_head + col, tl.load(head + col))
@@ -51,6 +66,7 @@ class VerifyGraph:
     """One uniform width, one TP8 cache, serial invocation on runner stream."""
 
     _stage = None
+    fused = False
 
     def __init__(self, verifier, n, capacity, stream, mode):
         k = verifier.k
@@ -59,6 +75,7 @@ class VerifyGraph:
         dev = verifier.device
         self.mode = mode
         self.verifier = verifier
+        self.fused = getattr(verifier, "fused", False)
         self.n = n
         with torch.cuda.stream(stream):
             idx = torch.arange(n, dtype=torch.int64, device=dev)
@@ -72,7 +89,7 @@ class VerifyGraph:
             self.steps = torch.arange(k + 1, dtype=torch.int32, device=dev).repeat(n)
             self.temp = torch.ones(capacity, dtype=torch.float32, device=dev)
 
-            def invoke():
+            def invoke(**out):
                 reqs = idx[:, None].expand(n, k + 1).contiguous().view(-1)
                 return verifier.verify(
                     self.head,
@@ -86,19 +103,37 @@ class VerifyGraph:
                     self.seed,
                     block=mode == "block",
                     rates=self.rates if mode == "synthetic" else None,
+                    **out,
                 )
+
+            def capture(**out):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=verifier.pool, stream=stream):
+                    outputs = invoke(**out)
+                return graph, outputs
 
             for _ in range(3):
                 invoke()
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, pool=verifier.pool, stream=stream):
-                self.outputs = invoke()
+            if self.fused:
+                # Two graphs in turn, each with outputs outside the shared pool: a
+                # result stays valid until the call after next.
+                self.spare = capture(out=verifier.new_outputs(n))
+                self.graph, self.outputs = capture(out=verifier.new_outputs(n))
+            else:
+                self.graph, self.outputs = capture()
 
             if n >= 8 and capacity <= verifier.max_reqs:
                 # Match the direct Triton launch in engram_pool/rdma.py. Compile
                 # after capture, with the graph buffers as aligned type examples.
-                dst = (self.head, self.ids, self.pos, self.idx, self.seed, self.rates)
-                self._capacity = (int(capacity), verifier.max_reqs, k + 1)
+                head = verifier.storage if self.fused else self.head
+                dst = (head, self.ids, self.pos, self.idx, self.seed, self.rates)
+                self._capacity = (
+                    int(capacity),
+                    verifier.max_reqs,
+                    k + 1,
+                    verifier.remote if self.fused else None,
+                    bool(verifier.rank % 2) if self.fused else None,
+                )
                 self._grid = 1 + 5 * r
                 self._dst = dst
                 compiled = _stage_verify_inputs.warmup(
@@ -153,7 +188,7 @@ class VerifyGraph:
                 None,
                 None,
                 None,
-                head,
+                head.view(torch.int32) if self.fused else head,
                 ids,
                 pos,
                 idx,
@@ -166,6 +201,12 @@ class VerifyGraph:
             for dst, src in pairs:
                 if src is not None:
                     dst.copy_(src, non_blocking=True)
+            if self.fused:
+                self.verifier.pair(self.head)
         self.graph.replay()
+        if self.fused:
+            last = self.graph, self.outputs
+            (self.graph, self.outputs), self.spare = self.spare, last
+            return last[1]
         # Request state updates can consume previous outputs asynchronously.
         return tuple(t.clone() for t in self.outputs)

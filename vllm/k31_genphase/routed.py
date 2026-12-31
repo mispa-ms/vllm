@@ -7,9 +7,11 @@ from .genphase_weights import convert, refill
 
 class Routed:
     def __init__(self, layer, ws, api):
-        if (ws.ep_size, ws.num_local_experts) not in ((64, 14), (48, 19), (32, 28)) or (
+        shapes = (64, 14), (56, 16), (48, 19), (32, 28)
+        if (ws.ep_size, ws.num_local_experts) not in shapes or (
             ws.hidden, ws.intermediate, ws.top_k) != (3584, 3072, 16):
-            raise ValueError("expected 896 routed experts on 32, 48 or 64 ranks and top-16")
+            raise ValueError(
+                "expected 896 routed experts on 32, 48, 56 or 64 ranks and top-16")
         self.api, self.ws = api, ws
         self.kw = api.weight_2d_kw(3584, 3072, wsf_e4=True)
         if self.kw not in (256, 512):

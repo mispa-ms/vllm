@@ -743,6 +743,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     Args:
         num_experts: Physical experts across EP ranks, redundant included.
+        num_empty_experts: The last of `num_experts` that hold no expert and never
+            receive a token.
         activation: Activation fused into the L1 epilogue.
         weight_format: Routed-expert precision, a row of the feature matrix.
         shared_experts: Shared MLP to fuse if it is unsharded and in one of
@@ -782,6 +784,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         weight_format: MegaMoEWeightFormat,
         shared_experts: nn.Module | None = None,
         num_logical_experts: int | None = None,
+        num_empty_experts: int = 0,
         fast_math: bool = True,
         max_num_tokens: int | None = None,
         l2_input_scale: float | None = None,
@@ -816,9 +819,12 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.prefix = prefix
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
+        self.num_empty_experts = num_empty_experts
         self.num_local_experts = num_local_experts
         self.experts_start_idx = experts_start_idx
-        self.experts_end_idx = experts_start_idx + num_local_experts
+        self.experts_end_idx = min(
+            experts_start_idx + num_local_experts, num_experts - num_empty_experts
+        )
         self.num_logical_experts = (
             num_logical_experts if num_logical_experts is not None else num_experts
         )
@@ -1296,10 +1302,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.ckpt_scales:
             self.x_static_scale = float(self.w13_input_scale.max()) or None
             # Local slot i holds physical expert experts_start_idx + i.
-            logical = torch.arange(
-                self.experts_start_idx,
-                self.experts_end_idx,
-                device=self.w2_input_scale.device,
+            logical = self.experts_start_idx + torch.arange(
+                self.num_local_experts, device=self.w2_input_scale.device
             )
             self._k31_a2_scales.copy_(
                 self.w2_input_scale[logical % self.num_logical_experts]

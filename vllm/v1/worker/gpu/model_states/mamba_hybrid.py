@@ -84,6 +84,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    # The step's batch rows that may cross a block boundary, when a subclass knows
+    # them (`run_fused_postprocess_align`); None: any row.
+    _boundary_rows: tuple[int, int] | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -490,12 +494,16 @@ class MambaHybridModelState(DefaultModelState):
                 self._mamba_state_idx_gpu,
                 num_computed_tokens,
                 idx_mapping,
+                **self._align_rows(),
             )
 
         self._publish_replayssm_trackers(
             idx_mapping,
             num_computed_tokens,
         )
+
+    def _align_rows(self) -> dict[str, tuple[int, int]]:
+        return {} if self._boundary_rows is None else {"rows": self._boundary_rows}
 
     def _publish_replayssm_trackers(
         self,

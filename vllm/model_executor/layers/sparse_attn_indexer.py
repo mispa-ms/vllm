@@ -1478,6 +1478,14 @@ def sparse_attn_indexer(
                     k_scale_cast = k_scale.view(
                         torch.int32 if mqa_logits_use_mx_scales() else torch.float32
                     ).squeeze(-1)
+                # Under DCP the rows score only this rank's KV shard, as in decode.
+                logits_width = chunk.max_seqlen_k
+                if deinterleave_idx is None:
+                    logits_width = dcp_decode_logits_width(
+                        logits_width,
+                        prefill_dcp_world_size,
+                        cp_kv_cache_interleave_size,
+                    )
                 # Chunks planned for fused_mqa_topk are not bounded by the logits
                 # budget: split their rows (budget-planned chunks, the only ones
                 # under pure DCP, are one window, so the merge below sees all
@@ -1531,7 +1539,7 @@ def sparse_attn_indexer(
                             chunk_weights,
                             cu_seqlen_ks[rows],
                             cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
+                            logits_width,
                             logits_dtype=logits_dtype,
                             # PF-IDX (VLLM_K31_IDX_SCHED)
                             schedule_meta=_k31_idx_schedule(

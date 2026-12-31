@@ -124,3 +124,51 @@ def _compiled_shared_col_reduce(peers: int, use_pdl: bool, device_idx: int, ctas
     a = Int64(1 << 20)
     with torch.accelerator.device_index(device_idx):
         return cute.compile(k, a, a, Int32(128), Int32(0), cuda.CUstream(0))
+
+
+class SlotReduce:
+    """Re-arm the slot two calls behind, then FP32-sum eight senders' [rows, 896] slots
+    into a stride-7168 BF16 buffer. The caller names the slots, so 4 of them need a call
+    count that is a multiple of 4 per graph."""
+
+    def __init__(self, ctas: int):
+        self.ctas = ctas
+
+    @cute.jit
+    def __call__(self, local: Int64, dirty: Int64, out_addr: Int64, rows: Int32, stream: cuda.CUstream):
+        self.kernel(local, dirty, out_addr, rows).launch(
+            grid=(self.ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, local: Int64, dirty: Int64, out_addr: Int64, rows: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        cute.arch.griddepcontrol_launch_dependents()
+        gtid = bid * THREADS + tid
+        nthr = self.ctas * THREADS
+        vecs = HIDDEN // PEERS // 8
+        col_bytes = Int64(rows) * Int64(HIDDEN // PEERS * 2)
+        for idx in cutlass.range(gtid, rows * Int32(HIDDEN // 8), nthr, unroll=1):
+            lamport.st_sentinel_v4(dirty + Int64(idx) * Int64(16))
+        for v in cutlass.range(gtid, rows * Int32(vecs), nthr, unroll=1):
+            row = v // Int32(vecs)
+            cv = v - row * Int32(vecs)
+            sums = [Float32(-0.0)] * 8
+            for sender in cutlass.range_constexpr(PEERS):
+                words = lamport.poll_v4(local + Int64(sender) * col_bytes + Int64(v) * Int64(16))
+                for pair in cutlass.range_constexpr(4):
+                    sums[2 * pair], sums[2 * pair + 1] = lamport.acc_bf16x2(
+                        words[pair], sums[2 * pair], sums[2 * pair + 1])
+            lamport.st_v4(
+                out_addr + Int64(row) * Int64(ROW_BYTES) + Int64(cv) * Int64(16),
+                lamport.pack_bf16x2(sums[0], sums[1]), lamport.pack_bf16x2(sums[2], sums[3]),
+                lamport.pack_bf16x2(sums[4], sums[5]), lamport.pack_bf16x2(sums[6], sums[7]))
+        # The next grid waits for this one only, so this one outlives the latent poll.
+        cute.arch.griddepcontrol_wait()
+
+
+@functools.cache
+def compile_slot_reduce(ctas: int, device_idx: int):
+    a = Int64(1 << 20)
+    with torch.accelerator.device_index(device_idx):
+        return cute.compile(SlotReduce(ctas), a, a, a, Int32(128), cuda.CUstream(0))

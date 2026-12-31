@@ -10,6 +10,8 @@
   the new residual is bit-exact. Both mailbox parities, repeated calls (re-arm),
   1-64 rows, with and without a residual; also against vLLM's own
   `fused_allreduce_rms_norm` (flashinfer) when it runs.
+- `draft_mc` (8 ranks): the multicast O and down projections and their norm against
+  the same reference on exact local products.
 - `Gather`: the context and logits gathers are byte copies of NCCL's
   all-gather (a sentinel pair (+0, -0) arrives as (+0, +0)); the in-place query
   gather fills head block `rank` of every rank's DCP q mailbox.
@@ -124,6 +126,77 @@ def _check_stock_ar_norm(comm, rank, world, device):
         for stock, ours in ((stock_res, ours_res), (stock_out, ours_out)):
             diff = (stock.float() - ours.float()).abs()
             assert bool((diff <= 2 * _bf16_ulp(stock.float())).all()), rows
+
+
+def _check_projection_mc(comm, tp, rank, world, device):
+    """The O and down projections multicast into the next norm (`draft_mc`). The local
+    products are exact in any order: integers, or one wide-range value per row, whose
+    sum over the ranks then depends on the rank order. The sites run back to back, so
+    both mailbox phases are reused without a host sync."""
+    from types import SimpleNamespace as Site
+
+    from vllm.models.kimi_k3.nvidia.specialized_decode import logits_shapes
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.policy import (
+        STANDALONE_SMS,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import draft_mc
+    from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.comm import HIDDEN
+
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    if world != 8 or sms not in STANDALONE_SMS:
+        return
+    gen = torch.Generator(device=device).manual_seed(77)  # the same on every rank
+
+    def integers(*shape):
+        draw = torch.randint(-3, 4, shape, generator=gen, device=device)
+        return draw.to(torch.bfloat16)
+
+    def one_hot(*shape):
+        on = dict(size=(*shape[:-1], 1), generator=gen, device=device)
+        value = torch.randn(**on) * torch.exp2(torch.randint(-10, 11, **on))
+        x = torch.zeros(shape, device=device)
+        return x.scatter_(-1, torch.randint(shape[-1], **on), value).to(torch.bfloat16)
+
+    def norm():
+        weight = 1 + 0.1 * torch.randn(HIDDEN, generator=gen, device=device)
+        return Site(weight=weight.to(torch.bfloat16), variance_epsilon=1e-5)
+
+    shards = [integers(world, HIDDEN, k) for k in (768, 1792) * 2]
+    ops = [Site(weight=shard[rank].contiguous()) for shard in shards]
+    norms = [norm() for _ in ops]
+    layers = [
+        Site(
+            self_attn=Site(o_proj=ops[2 * i]),
+            post_attention_layernorm=norms[2 * i],
+            mlp=Site(down_proj=ops[2 * i + 1]),
+            input_layernorm=norms[2 * i - 1],
+        )
+        for i in range(2)
+    ]
+    model = Site(layers=layers, norm=norms[-1])
+    # The drafter's own checks need the served model; its kernels do not.
+    draft_mc._plain = lambda model, device: True
+    logits_shapes.standalone_arnorm_rows = lambda tp, device, shard: (10, 15)
+    for rows in (10, 15):
+        plan = draft_mc.prepare(model, comm, tp, rows)
+        assert plan is not None, rows
+        got, want = [], []
+        for call in range(16):
+            site, draw = call % 4, (integers, one_hot)[call // 4 % 2]
+            shard = shards[site]
+            x = draw(world, rows, shard.shape[-1])
+            residual = 64 * integers(rows, HIDDEN)
+            products = torch.bmm(x.float(), shard.float().mT).to(torch.bfloat16)
+            reference = (list(products), residual, norms[site].weight, 1e-5)
+            want.append(_reference_ar_norm(*reference))
+            got.append((x[rank].contiguous(), residual, norms[site], site))
+        got = [plan.pair(site, x, res, norm) for x, res, norm, site in got]
+        for (out, new), (ref_out, ref_new) in zip(got, want):
+            assert torch.equal(new, ref_new), rows
+            diff = (out.float() - ref_out.float()).abs()
+            assert bool((diff <= _bf16_ulp(ref_out.float())).all()), rows
+        assert (plan.box.view(torch.int32) == draft_mc._SENT).all()
+        torch.distributed.barrier()
 
 
 def _check_gathers(comm, rank, world, device):
@@ -269,6 +342,7 @@ def _worker(rank, world, port, result):
         comm = DrafterComm(tp.device_group, device, world, rank, 163840 // world)
         _check_ar_norm(comm, rank, world, device)
         _check_stock_ar_norm(comm, rank, world, device)
+        _check_projection_mc(comm, tp, rank, world, device)
         _check_gathers(comm, rank, world, device)
         dcp = DraftDcp(tp.device_group, device, world, rank, 64 // world, ROWS_CAP)
         _check_query_gather(dcp, rank, world, device)

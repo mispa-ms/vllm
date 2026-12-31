@@ -807,11 +807,20 @@ class NodeRowExchange:
 
     def all_gather(self, parity, x, out):
         e = self.x[x.shape[1]]
-        box, peers = e["views"][parity]
-        s = self._s(x)
-        e["pub"](_view(x), peers, Int32(self.member * self.cap), s)
-        e["g"](box, _view(out), Int32(x.shape[0]), s)
+        peers = e["views"][parity][1]
+        e["pub"](_view(x), peers, Int32(self.member * self.cap), self._s(x))
+        return self.gather(parity, out)
+
+    def gather(self, parity, out):
+        """all_gather's reader: every member's rows, once stored at its `row_peers`."""
+        e, rows = self.x[out.shape[1]], out.shape[0] // self.p
+        e["g"](e["views"][parity][0], _view(out), Int32(rows), self._s(out))
         return out
+
+    def row_peers(self, parity, width):
+        """[P] int64: this member's rows in every member's slot `parity`, for a kernel
+        that stores them itself (as PublishRows: after its PDL wait, no -0.0)."""
+        return self.x[width]["peers"][parity] + self.member * self.cap * width * 2
 
     def all_gather_quant(self, parity, x, codes, scales):
         from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute_dynamic

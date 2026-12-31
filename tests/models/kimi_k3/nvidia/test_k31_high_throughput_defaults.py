@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from vllm import k31_served_defaults
+from vllm import envs, k31_served_defaults
 
 NAME = "VLLM_KIMI_K3_HIGH_THROUGHPUT"
 PREFILL = {"tp": 1, "pp": 4, "dp": 5, "seats": 32}
@@ -17,7 +17,7 @@ DEP32 = {"tp": 1, "dp": 32, "seats": 36}
 HYBRID = {"tp": 8, "dp": 4, "seats": 32}
 
 
-def _config(*, tp, dp, seats, dcp=None, pp=1, active=None, k=5):
+def _config(*, tp, dp, seats, dcp=None, pp=1, active=None, k=5, widths=None):
     return SimpleNamespace(
         model_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
         kv_transfer_config=None,
@@ -32,6 +32,9 @@ def _config(*, tp, dp, seats, dcp=None, pp=1, active=None, k=5):
             max_num_seqs=seats, max_num_active_seqs=active
         ),
         speculative_config=SimpleNamespace(num_speculative_tokens=k),
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=widths
+        ),
     )
 
 
@@ -71,19 +74,74 @@ def _apply(role, env, **pool):
                 "K31_D_NODE_TP4_FAMS": "mla,l0",
                 "K31_LMHEAD_TP4_CAP": "96",
                 "VLLM_K31_DEP_GENPHASE": "1",
+                "VLLM_K31_DSA_SPLIT_SELECT": "1",
             },
+        ),
+        (
+            "decode",
+            DEP32 | {"dp": 44, "active": 11},
+            {},
+            {"K31_LMHEAD_TP4_CAP": "96", "VLLM_K31_DEP_GENPHASE": "1"},
+        ),
+        (
+            "decode",
+            DEP32 | {"dp": 40, "active": 16},
+            {},
+            {
+                "K31_LMHEAD_TP4_CAP": "96",
+                "VLLM_K31_DEP_GENPHASE": "1",
+                "K31_STEP_PREP_OVERLAP": "1",
+                "VLLM_K31_DSA_SPLIT_SELECT": "1",
+                "VLLM_K31_DEP_STAGE_FRONT": "1",
+                "VLLM_K31_DEP_MLA_PUSH": "1",
+                "VLLM_K31_DEP_GP_TUNED": "1",
+            },
+        ),
+        (
+            "decode",
+            DEP32 | {"dp": 44, "active": 16},
+            {},
+            {"K31_LMHEAD_TP4_CAP": "96", "VLLM_K31_DEP_GENPHASE": "1"},
+        ),
+        (
+            "decode",
+            DEP32 | {"dp": 48, "active": 11},
+            {},
+            {"K31_LMHEAD_TP4_CAP": "96", "VLLM_K31_DEP_GENPHASE": "1"},
         ),
         (
             "decode",
             HYBRID,
             {"VLLM_KIMI_K3_HYBRID_EP_MOE": "1"},
-            {"VLLM_K31_MLA_REQ_OWNER": "30", "K31_HYB_KDA_B32": "1"},
+            {
+                "VLLM_K31_MLA_REQ_OWNER": "30",
+                "K31_HYB_KDA_B32": "1",
+                "VLLM_K31_HYB_GENPHASE_NARROW": "1",
+            },
+        ),
+        (
+            "decode",
+            HYBRID | {"dp": 6},
+            {"VLLM_KIMI_K3_HYBRID_EP_MOE": "1"},
+            {"VLLM_K31_MLA_REQ_OWNER": "30", "VLLM_K31_HYB_GENPHASE_NARROW": "1"},
         ),
         (
             "decode",
             HYBRID | {"seats": 16, "k": 7},
             {"VLLM_KIMI_K3_HYBRID_EP_MOE": "1"},
-            {"VLLM_K31_MLA_REQ_OWNER": "26"},
+            {"VLLM_K31_HYB_GENPHASE": "1"},
+        ),
+        (
+            "decode",
+            HYBRID | {"dp": 6, "seats": 16, "k": 7},
+            {"VLLM_KIMI_K3_HYBRID_EP_MOE": "1"},
+            {"VLLM_K31_HYB_GENPHASE": "1"},
+        ),
+        (
+            "decode",
+            HYBRID | {"dp": 7, "seats": 16, "k": 7},
+            {"VLLM_KIMI_K3_HYBRID_EP_MOE": "1"},
+            {"VLLM_K31_HYB_GENPHASE": "1"},
         ),
     ],
 )
@@ -98,12 +156,42 @@ def test_pool_shapes(role, pool, env, expected):
 
 
 @pytest.mark.parametrize(
+    "seats, k, widths, validated",
+    [
+        (32, 5, [32], (4,)),
+        (16, 7, [16], (4, 6, 7)),
+        (16, 7, [8, 16], ()),
+        (32, 5, [24, 32], ()),
+        (32, 5, None, ()),
+    ],
+)
+@pytest.mark.parametrize("dp", [4, 6, 7, 8, 32])
+def test_hybrid_switches_only_at_validated_shapes(dp, seats, k, widths, validated):
+    """A new hybrid pool shape must not turn these on before its own validation."""
+    pool = HYBRID | {"dp": dp, "seats": seats, "k": k, "widths": widths}
+    env = {"VLLM_PD_ROLE": "decode", "VLLM_KIMI_K3_HYBRID_EP_MOE": "1", NAME: "1"}
+    with mock.patch.dict(os.environ, env, clear=True):
+        k31_served_defaults.apply(_config(**pool))
+        on = [envs.K31_HP_BC, envs.K31_HP_BR, envs.K31_STEP_PREP_OVERLAP]
+        layer = ("GP_FUSED", "KDA_POST", "KDA_GATE", "KDA_SCAN_EARLY", "DSA_PROJ")
+        step = ("HYB_EMB_REPL", "HYB_SPEC_GLUE", "HYB_SPEC_FUSED", "DRF_MARKOV_ONE")
+        parts = [f"VLLM_K31_HYB_{p}" for p in layer] + [f"K31_{p}" for p in step]
+        one_stream = [getattr(envs, part) for part in parts]
+    assert on == [dp in validated] * 3
+    assert one_stream == [(dp, seats, widths) == (6, 16, [16])] * 9
+
+
+@pytest.mark.parametrize(
     ("role", "pool"),
     [
         ("prefill", PREFILL | {"pp": 1}),
         ("decode", DEP32 | {"dp": 28}),
+        ("decode", DEP32 | {"dp": 40}),
+        ("decode", DEP32 | {"dp": 44}),
+        ("decode", DEP32 | {"dp": 48}),
         ("decode", DEP32 | {"k": 7}),
         ("decode", HYBRID),  # without VLLM_KIMI_K3_HYBRID_EP_MOE
+        ("decode", HYBRID | {"dp": 6}),
         ("", DEP32),
     ],
 )

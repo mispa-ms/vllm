@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Extra TP8 mailbox shapes for K3.1 EP32/48/64 k5 and k7 target and draft logits."""
+"""Extra TP8 mailbox shapes for K3.1 EP32/48/56/64 k5 and k7 target and draft logits."""
 
 
 def small_seats(k):
@@ -17,7 +17,9 @@ def small_seats(k):
 
 
 def compact_seats(dp, k):
-    """Request capacities of the compact decode caches at EP32 and EP64."""
+    """Request capacities of the compact decode caches at EP32, EP48, EP56 and EP64."""
+    if dp == 6:
+        return (24, 32) if k == 5 else ()
     if dp != 4:
         return () if k == 5 else (16,)
     return small_seats(k) + ((24, 32, 40, 48, 64) if k == 5 else (16, 24, 32))
@@ -40,7 +42,7 @@ def _hybrid_config(tp, device, shard):
         and pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
         and pc.pipeline_parallel_size == 1
         and k in (5, 7)
-        and pc.data_parallel_size in (4, 6, 8)
+        and pc.data_parallel_size in (4, 6, 7, 8)
         and torch.cuda.get_device_capability(device) == (10, 3)
     ):
         return None
@@ -122,8 +124,10 @@ def wide_logits_batches(tp, device, shard, *, k=5):
         return ()
     dp, cap = cfg.parallel_config.data_parallel_size, cfg.scheduler_config.max_num_seqs
     first = 13 if k == 5 else 10
-    if dp == 4 or (k == 7 and dp == 8):
-        return tuple(range(first, cap + 1)) if cap in compact_seats(dp, k) else ()
+    if cap in compact_seats(dp, k):
+        return tuple(range(first, cap + 1))
+    if dp == 4 or (k == 7 and dp in (7, 8)):
+        return ()
     return tuple(range(first, min(16, cap) + 1))
 
 
@@ -137,11 +141,11 @@ def wide_logits_rows(tp, device, shard, *, draft):
 
 
 def hybrid_context_rows(tp, device, shard):
-    """Extra context projection rows for the EP32 and EP48 draft on DCP8."""
+    """Extra context projection rows for the EP32, EP48 and EP56 draft on DCP8."""
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    if cfg is None or cfg.parallel_config.data_parallel_size not in (4, 6):
+    if cfg is None or cfg.parallel_config.data_parallel_size not in (4, 6, 7):
         return ()
     return tuple(
         (k + 1) * b

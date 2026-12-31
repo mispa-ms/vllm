@@ -85,6 +85,11 @@ class KVConnector:
     def finalize_loaded_kv(self, scheduler_output: "SchedulerOutput") -> None:
         pass
 
+    def orders_step_prep(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether this step's preparation must follow the connector's work on the
+        main stream since the last draft, or runs kernels that wait for peers."""
+        return False
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -200,6 +205,8 @@ class ActiveKVConnector(KVConnector):
         self._model_thread = threading.get_ident()
         self._last_step_time = 0.0
         self._next_poll_time = 0.0
+        # A poll() since the last orders_step_prep() ended transfers.
+        self._polled_results = False
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
         if self._disabled:
@@ -213,6 +220,14 @@ class ActiveKVConnector(KVConnector):
         if self._disabled or scheduler_output.kv_connector_metadata is None:
             return
         self.kv_connector.finalize_loaded_kv(scheduler_output.kv_connector_metadata)
+
+    def orders_step_prep(self, scheduler_output: "SchedulerOutput") -> bool:
+        polled, self._polled_results = self._polled_results, False
+        metadata = scheduler_output.kv_connector_metadata
+        return polled or any(
+            getattr(m, "reqs_to_pair_exchange", None)
+            for m in (metadata, *(getattr(metadata, "metadata", None) or ()))
+        )
 
     def pre_forward(
         self,
@@ -396,6 +411,7 @@ class ActiveKVConnector(KVConnector):
                 results = self._build_transfer_output(transfer_results)
                 kv_checksums = self._checksum(transfer_results, set(), results)
                 if not results.is_empty():
+                    self._polled_results = True
                     # Metadata may also record these completions; the scheduler
                     # needs both in the same output.
                     results.kv_connector_worker_meta = (

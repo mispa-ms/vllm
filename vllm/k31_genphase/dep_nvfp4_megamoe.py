@@ -963,12 +963,18 @@ def _build_kernel(
     rms_norm: bool = False,
     attn_pf_shifted: bool = False,
     t3b_mcast: bool = False,
+    shared_rows: int = 0,
 ):
     if not IS_CUTLASS_DSL_AVAILABLE:
         raise RuntimeError("K31 NVFP4 MegaMoE requires CUTLASS CuTe DSL.")
     if _use_genphase_for(max_tokens, world_size):
         from .dep_nvfp4_genphase import build_k31_genphase_kernel
 
+        shared = {}
+        if shared_rows:
+            from .shared_fused import kernel_options
+
+            shared = kernel_options(shared_rows)
         logger.info_once(
             f"Kimi K3.1 NVFP4 MegaMoE ({_GENPHASE_ENV}=1): using Blackwell Gen-Phase kernel "
             f"(EP{world_size}, local_e={local_experts}, bucket={max_tokens}, wsf_e4={wsf_e4}, rms_norm={rms_norm}, pf_shifted={attn_pf_shifted})",
@@ -986,6 +992,7 @@ def _build_kernel(
             rms_norm=rms_norm,
             blind_pf_shifted=attn_pf_shifted,
             t3b_mcast=t3b_mcast,
+            **shared,
         )
     cluster3 = (tactic.cluster_shape_mn[0], tactic.cluster_shape_mn[1], 1)
     launch_clusters, pref_clusters, fb_clusters, _ = _launch_cluster_configuration(
@@ -1075,6 +1082,8 @@ class Nvfp4MegaMoeBucket(NamedTuple):
     tactic: Nvfp4MegaMoeTactic
     cute_views: dict
     wsf_e4_tactic: Nvfp4MegaMoeTactic
+    #: Buffer of `shared_fused.SharedSlots` when `kernel` also runs the shared expert.
+    shared_col_buf: torch.Tensor | None = None
 
 
 class Nvfp4MegaMoeWorkspace(NamedTuple):
@@ -1171,6 +1180,7 @@ def build_nvfp4_megamoe_workspace(
         ladder += (ring_rows,)
     wide_steps = bool(ctx_ring and ring_over is not None)
 
+    fused = _environment.get("TLLM_K31_L6_FUSED_SHARED_GP", "0") == "1"
     planned = []
     max_tmp_bytes = 0
     # c119 rings the buckets from ring_plan[1] up; TRTLLM_K31_NV_CTX_MOE_RING rings every prefill-tactic bucket
@@ -1187,7 +1197,9 @@ def build_nvfp4_megamoe_workspace(
                 tactic, ring_token_blocks=blocks, non_epilogue_registers=104
             )
         kernel = _build_kernel(
-            ep_size, num_local_experts, hidden, intermediate, top_k, max_t, situ, tactic
+            ep_size, num_local_experts, hidden, intermediate, top_k, max_t, situ,
+            tactic, wsf_e4=fused, rms_norm=fused, t3b_mcast=fused,
+            shared_rows=8 * max_t if fused else 0,
         )
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
         tmp_bytes = (
@@ -1215,7 +1227,9 @@ def build_nvfp4_megamoe_workspace(
         tw_sz = _pad_up(max_t * topkw_row_bytes, _REGION_ALIGN)
         comb_sz = _pad_up(max_t * combine_row_bytes, _REGION_ALIGN)
         sh_sz = _pad_up(shared_ws_bytes, _REGION_ALIGN)
-        total = act_sz + sf_sz + tw_sz + comb_sz + sh_sz
+        # Five rounds of 8 * max_t rows, 7168 BF16 each.
+        slots_sz = 5 * 8 * max_t * 7168 * 2 if fused else 0
+        total = act_sz + sf_sz + tw_sz + comb_sz + sh_sz + slots_sz
         symmetric_bytes += total
         local_bytes += local_ws_bytes
 
@@ -1242,6 +1256,9 @@ def build_nvfp4_megamoe_workspace(
         )
         off += comb_sz
         sh_t = base[off : off + shared_ws_bytes]
+        slots = None
+        if fused:
+            slots = base[off + sh_sz :].view(torch.bfloat16).view(-1, 7168)
 
         topk_idx = torch.full((max_t, top_k), -1, dtype=torch.int64, device=device)
         local_ws = torch.zeros(local_ws_bytes, dtype=torch.uint8, device=device)
@@ -1263,6 +1280,7 @@ def build_nvfp4_megamoe_workspace(
                 tactic=tactic,
                 cute_views={},
                 wsf_e4_tactic=_wsf_e4_tactic(max_t, tactic),
+                shared_col_buf=slots,
             )
         )
     logger.info_once(
@@ -1480,6 +1498,7 @@ def _compile_bucket(
     ckey=None,
 ):
     kernel = bucket.kernel
+    shared = "shared_output" in args
     if wsf_e4 or rms_norm or ((attn_pf_shifted or t3b_mcast) and _is_genphase_kernel(kernel)):
         kernel = _build_kernel(
             ws.ep_size,
@@ -1494,7 +1513,10 @@ def _compile_bucket(
             rms_norm=rms_norm,
             attn_pf_shifted=attn_pf_shifted,
             t3b_mcast=t3b_mcast,
+            shared_rows=8 * bucket.max_tokens if shared else 0,
         )
+    if shared:
+        bucket.cute_views["fused_kernel"] = kernel
     if (
         wsf_e4
         or _is_genphase_kernel(kernel)
@@ -1504,11 +1526,13 @@ def _compile_bucket(
     ):
         # O2 keeps the communication addresses in registers in the wide/ring/genphase buckets.
         if _environment.get("TLLM_K31_L6_INMEM_PTX_O2", "0").strip() == "1":
+            level = 3 if getattr(kernel, "_w6_ptx_o3", False) else 2
+            options = f"--opt-level 2 --ptxas-options=-O{level}"
             logger.info_once(
-                "[K31-L6] INMEM_PTX_O2 engaged on MegaMoE (--opt-level 2 --ptxas-options=-O2, zero-disk)",
+                f"[K31-L6] INMEM_PTX_O2 engaged on MegaMoE ({options}, zero-disk)",
                 key="k31_l6_inmem_ptx_o2_megamoe",
             )
-            compiled = cute_mod.compile(kernel, **args, options="--opt-level 2 --ptxas-options=-O2")
+            compiled = cute_mod.compile(kernel, **args, options=options)
         else:
             compiled = cute_mod.compile(kernel, **args, options="--opt-level 2")
     else:
@@ -1630,8 +1654,14 @@ def run_bucket(
     t3b_lat_mc: Optional[int] = None,
     t3b_tp_rank: int = 0,
     post_genphase_cb=None,
-) -> torch.Tensor:
-    """Reduce into the symmetric bucket output or directly into a complete, caller-owned chunk."""
+    shared_fused_args: Optional[dict] = None,
+    compile_only: bool = False,
+) -> Optional[torch.Tensor]:
+    """Reduce into the symmetric bucket output or directly into a complete, caller-owned chunk.
+
+    `shared_fused_args`: what `shared_fused.SharedInputs.args` returns, when the kernel
+    also runs the shared expert. `compile_only` returns before the launch.
+    """
     if output is not None and (
         output.shape != bucket.combine_output.shape
         or output.shape[0] != num_tokens
@@ -1685,6 +1715,12 @@ def run_bucket(
     use_rms = rms_weight is not None
     is_gp = _is_genphase_kernel(bucket.kernel)
     use_t3b_mcast = bool(t3b_lat_mc is not None and use_rms and is_gp)
+    if (bucket.shared_col_buf is not None) != (shared_fused_args is not None):
+        raise RuntimeError(
+            "this bucket has no kernel with the shared expert"
+            if shared_fused_args
+            else "this bucket needs the shared expert"
+        )
     ckey = _compile_key(ws, bucket, wsf_e4, use_rms, attn_pf_shifted, use_t3b_mcast)
     rkwargs = dict(
         activation=bv["activation"],
@@ -1716,12 +1752,18 @@ def run_bucket(
         rkwargs["t3b_lat_mc"] = cutlass.Int64(int(t3b_lat_mc))
         rkwargs["t3b_m_own"] = cutlass.Int32(int(num_tokens))
         rkwargs["t3b_tp_rank"] = cutlass.Int32(int(t3b_tp_rank))
+    if shared_fused_args is not None:
+        assert use_t3b_mcast and wsf_e4
+        ckey += ("shared_fused",)
+        rkwargs.update(shared_fused_args)
     compiled = _COMPILED_KERNELS.get(ckey)
     if compiled is None:
         compiled = _compile_bucket(
             cute_mod, ws, bucket, rkwargs, wsf_e4, use_rms, attn_pf_shifted, use_t3b_mcast, ckey=ckey
         )
         _COMPILED_KERNELS[ckey] = compiled
+    if compile_only:
+        return None
     compiled(**rkwargs)
     _tr_fn = _DEFERRED_TR_FNS.get(ckey) if use_t3b_mcast else None
     if _tr_fn is not None:

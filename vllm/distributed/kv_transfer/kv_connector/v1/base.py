@@ -829,10 +829,18 @@ class KVConnectorBase_V1(ABC):
     def take_deferred_recving(self) -> set[str]:
         """Scheduler side, at the start of each `schedule()`: requests whose
         finished loads this connector withheld from an earlier
-        `update_connector_output` and now reports finished (e.g. once a
-        post-transfer step of the load has been queued). They are handled like
-        `finished_recving` of a worker output. Default: none."""
+        `update_connector_output` (e.g. until a post-transfer step of the load
+        has been queued) or learned of since the last one, and now reports
+        finished. They are handled like `finished_recving` of a worker output.
+        Default: none."""
         return set()
+
+    def send_loads(self, fence_step_seq: int) -> None:
+        """Scheduler side: async loads were admitted without building a step.
+        A connector that can start them ahead of the next step's metadata, which
+        carries them in any case, does so once the GPU work before step
+        `fence_step_seq` is done. Default: no-op."""
+        return
 
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return

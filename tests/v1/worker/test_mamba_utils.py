@@ -1297,6 +1297,76 @@ class TestPostprocessMambaFusedKernel:
             msg="num_accepted_tokens mismatch",
         )
 
+    # Per row: the tokens accepted in the step and how far past a block boundary it
+    # ends. A row crosses the boundary if 0 <= past < accepted.
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            {},
+            {0: (1, 0)},  # only the bonus token, exactly onto the boundary
+            {3: (8, 0)},
+            {15: (8, 7)},  # every draft accepted, the first token crosses
+            {2: (8, 8), 6: (1, 1), 9: (3, -1)},  # next to the boundary: no row crosses
+            {5: (8, 7), 6: (1, 0)},
+            {1: (2, 1), 4: (8, 8), 10: (8, 3)},
+        ],
+    )
+    def test_align_rows_match_the_full_launch(self, device, test_config, rows):
+        """`rows` that hold every row crossing a block boundary give the result of
+        the launch over all rows; rows that miss one do not."""
+        num_reqs, blocks_per_req = 16, 4
+        cfg = replace(test_config, conv_width=12, max_num_reqs=num_reqs)
+        torch.manual_seed(7)
+        layer_names = [f"layer_{i}" for i in range(cfg.num_layers)]
+        kv_cache_config = _make_kv_cache_config(cfg, layer_names)
+        num_blocks = num_reqs * blocks_per_req
+        slots = torch.randperm(num_reqs, device=device)
+        block_table = torch.randperm(num_blocks, device=device).to(torch.int32)
+        block_table = block_table.view(num_reqs, blocks_per_req)
+        counts = torch.full((num_reqs,), 3, dtype=torch.int32, device=device)
+        computed = torch.full((num_reqs,), 45, dtype=torch.int32, device=device)
+        for row, (accepted, past) in rows.items():
+            counts[slots[row]] = accepted
+            computed[slots[row]] = 48 + past
+        crossing = [r for r, (accepted, past) in rows.items() if 0 <= past < accepted]
+        initial = _make_dual_states(cfg, layer_names, device, num_blocks=num_blocks)
+
+        def run(span):
+            conv = [state.clone() for state in initial[0]]
+            temporal = [state.clone() for state in initial[1]]
+            forward_context = {
+                name: _make_mock_attention(c, t)
+                for name, c, t in zip(layer_names, conv, temporal)
+            }
+            ctx = _make_gpu_ctx(cfg, kv_cache_config, device, forward_context)
+            ctx.initialize_from_forward_context(
+                kv_cache_config, forward_context, _COPY_FUNCS, [block_table]
+            )
+            accepted = counts.clone()
+            ctx.run_fused_postprocess_align(
+                num_reqs,
+                accepted,
+                torch.full((num_reqs,), 3, dtype=torch.int32, device=device),
+                computed,
+                slots,
+                **({} if span is None else {"rows": span}),
+            )
+            torch.accelerator.synchronize()
+            return [*conv, *temporal, accepted]
+
+        def equal(left, right):
+            return all(torch.equal(x, y) for x, y in zip(left, right, strict=True))
+
+        full = run(None)
+        assert equal(full, run((0, num_reqs)))
+        assert equal(full, run((0, 0))) == (not crossing)
+        if crossing:
+            first, last = min(crossing), max(crossing) + 1
+            assert equal(full, run((first, last)))
+            assert not equal(full, run((first, last - 1)))
+            # Two rows on: an odd first row is rounded down.
+            assert not equal(full, run((first + 2, min(last + 2, num_reqs))))
+
     def test_no_copy_when_not_needed(self, device, test_config):
         """Kernel should not modify state when no copy is needed."""
         cfg = test_config

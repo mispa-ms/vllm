@@ -48,6 +48,13 @@ def test_mega_moe_expert_counts_rejects_an_indivisible_layout():
         mega_moe_expert_counts(NUM_EXPERTS, 24, parallel_config(0), True)
 
 
+@pytest.mark.parametrize(("ep_size", "slots"), [(32, 28), (48, 19), (56, 16), (64, 14)])
+def test_mega_moe_expert_counts_without_eplb(ep_size, slots):
+    config = parallel_config(None, enable_eplb=False)
+    counts = mega_moe_expert_counts(NUM_EXPERTS, ep_size, config, False)
+    assert counts == (0, ep_size * slots, slots)
+
+
 class FakeMegaMoEExperts(nn.Module):
     pass
 

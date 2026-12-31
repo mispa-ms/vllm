@@ -169,7 +169,7 @@ def test_region_pull_ignores_allocation_padding(
     metadata.add_new_req_to_recv(
         request_id="request",
         local_block_ids=local,
-        local_num_computed_blocks=(0, cached, 0),
+        local_num_computed_blocks=(cached, 0),
         awaiting_kvs=True,
         kv_transfer_params={
             "remote_engine_id": "P",
@@ -246,7 +246,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         local,
         local,
         tp_size=8,
-        local_num_computed_blocks=(0, 1, 2),
+        local_num_computed_blocks=(1, 2),
         remote=RemoteMeta(
             [[10, 11, 12]],
             "localhost",
@@ -559,11 +559,17 @@ def test_needs_split_local_xfer_handles(use_mla, source_ranks, tp_ratio, expecte
 
 
 @pytest.mark.cpu_test
-def test_update_state_after_alloc_tracks_cached_blocks_per_group():
+@pytest.mark.parametrize(
+    "transfer_group_ids,expected", [((0, 1), (2, 1)), ((0, 1, 1), (2, 1, 1))]
+)
+def test_update_state_after_alloc_tracks_cached_blocks_per_group(
+    transfer_group_ids, expected
+):
     """Hybrid SWA+FA requests can have different prefix-cache-hit counts per
     KV cache group. Each group's count must be tracked independently rather
     than collapsed to a single scalar, or DCP read-phase alignment
-    (local_num_computed_blocks) would misalign one of the groups."""
+    (local_num_computed_blocks) would misalign one of the groups. Transfer
+    groups that share a cache group share its count."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
         NixlPullConnectorScheduler,
     )
@@ -578,7 +584,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
     scheduler.kv_cache_config = MagicMock(
-        select_transfer_block_ids=lambda block_ids: block_ids
+        select_transfer_block_ids=lambda block_ids: block_ids,
+        transfer_group_ids=transfer_group_ids,
     )
 
     def cached(block_id):
@@ -603,7 +610,7 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     _, _, local_num_computed_blocks, awaiting_kvs = scheduler._reqs_need_recv[
         request.request_id
     ]
-    assert local_num_computed_blocks == (2, 1)
+    assert local_num_computed_blocks == expected
     # There are external tokens to pull, so the scheduler parks the request and
     # is waiting to see it in finished_recving.
     assert awaiting_kvs is True

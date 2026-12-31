@@ -50,6 +50,15 @@ class SchedulerInterface(ABC):
     ) -> None:
         raise NotImplementedError
 
+    def can_start_kv_loads(self) -> bool:
+        """Whether `start_kv_loads` would find external KV known to be loadable."""
+        return False
+
+    def start_kv_loads(self) -> None:
+        """Start the async KV loads of waiting requests ahead of the next
+        `schedule()`, whose output carries their metadata."""
+        raise NotImplementedError
+
     @abstractmethod
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule the requests to process in this scheduling step.

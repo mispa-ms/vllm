@@ -57,6 +57,7 @@ from vllm.transformers_utils.config import maybe_register_config_serialize_by_va
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
@@ -288,6 +289,11 @@ class AsyncLLM(EngineClient):
                     "Frontend CPU profiling is disabled when multiple API server "
                     "processes share an engine."
                 )
+
+        # Processes that embed the engine without vLLM's API server have no other
+        # place that freezes the startup heap, and a full collection over it stalls
+        # every output stream.
+        freeze_gc_heap()
 
     @classmethod
     def from_vllm_config(

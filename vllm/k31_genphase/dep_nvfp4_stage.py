@@ -31,24 +31,34 @@ _QUANT_WIDE_FROM = 513
 _PAD_SLOTS_PER_CTA = 256
 
 
-def _nvfp4_block_ptx() -> str:
-    """PTX for one 16-BF16 block -> 8 packed E2M1 bytes + 1 E4M3FN scale byte (input_scale=1.0)."""
+def _nvfp4_block_ptx(from_fp32: bool = False) -> str:
+    """PTX for one 16-BF16 block -> 8 packed E2M1 bytes + 1 E4M3FN scale byte (input_scale=1.0).
+    An FP32 block is rounded to BF16 first."""
     lines = [
         ".reg .u32 w<8>, r, eb, exp, man, sb, o<2>;",
         ".reg .b16 e;",
         ".reg .b8 q<8>;",
         ".reg .f32 f<16>, amax, t, sf, sub_f, sf_f32, sc, ns, qt;",
         ".reg .pred pe0;",
-        "ld.global.v4.b32 {w0, w1, w2, w3}, [$0];",
-        "ld.global.v4.b32 {w4, w5, w6, w7}, [$0+16];",
     ]
-    for i in range(8):
+    if from_fp32:
+        for i in range(0, 16, 4):
+            f = ", ".join(f"f{j}" for j in range(i, i + 4))
+            lines.append(f"ld.global.v4.f32 {{{f}}}, [$0+{4 * i}];")
+        for i in range(16):
+            lines += [f"cvt.rn.bf16.f32 e, f{i};", f"cvt.f32.bf16 f{i}, e;"]
+    else:
         lines += [
-            f"shl.b32 r, w{i}, 16;",
-            f"mov.b32 f{2 * i}, r;",
-            f"and.b32 r, w{i}, 0xFFFF0000;",
-            f"mov.b32 f{2 * i + 1}, r;",
+            "ld.global.v4.b32 {w0, w1, w2, w3}, [$0];",
+            "ld.global.v4.b32 {w4, w5, w6, w7}, [$0+16];",
         ]
+        for i in range(8):
+            lines += [
+                f"shl.b32 r, w{i}, 16;",
+                f"mov.b32 f{2 * i}, r;",
+                f"and.b32 r, w{i}, 0xFFFF0000;",
+                f"mov.b32 f{2 * i + 1}, r;",
+            ]
     lines.append("abs.f32 amax, f0;")
     for i in range(1, 16):
         lines += [f"abs.f32 t, f{i};", "max.f32 amax, amax, t;"]
@@ -92,9 +102,6 @@ def _nvfp4_block_ptx() -> str:
         "st.global.v2.b32 [$1], {o0, o1};",
     ]
     return "{\n" + "\n".join(lines) + "\n}"
-
-
-_NVFP4_BLOCK_PTX = _nvfp4_block_ptx()
 
 
 if IS_CUTLASS_DSL_AVAILABLE:
@@ -200,8 +207,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
         )
 
     @dsl_user_op
-    def _nvfp4_quant_block(src, dst, sf_dst, rcp6, *, loc=None, ip=None):
-        """NVFP4 (E2M1 x E4M3FN per 16, scale=1.0) quantization of 16 BF16 values."""
+    def _nvfp4_quant_block(
+        src, dst, sf_dst, rcp6, from_fp32: bool = False, *, loc=None, ip=None
+    ):
+        """NVFP4 (E2M1 x E4M3FN per 16, scale=1.0) quantization of 16 BF16 values, or of
+        16 FP32 values rounded to BF16."""
         _asm(
             None,
             [
@@ -210,7 +220,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 _lv(sf_dst, loc=loc, ip=ip),
                 _fv(rcp6, loc=loc, ip=ip),
             ],
-            _NVFP4_BLOCK_PTX,
+            _nvfp4_block_ptx(from_fp32),
             "l,l,l,f",
             loc=loc,
             ip=ip,
@@ -241,6 +251,34 @@ if IS_CUTLASS_DSL_AVAILABLE:
             _red_global_add_i32(load_addr + Int64(slot) * Int64(4), Int32(1))
         return slot
 
+    @dsl_user_op
+    def _replica_of_row(row, count, *, loc=None, ip=None):
+        """The replica that `eplb_map_and_record` picks for a row: its Knuth hash
+        (unsigned 32 bits) modulo the expert's replica count."""
+        return Int32(
+            _asm(
+                T.i32(),
+                [Int32(v).ir_value(loc=loc, ip=ip) for v in (row, count)],
+                "{ .reg .u32 h; mul.lo.u32 h, $1, 0x9E3779B9; rem.u32 $0, h, $2; }",
+                "=r,r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @cute.jit
+    def _replica_slot(
+        slots_addr, replicas_addr, stride: cutlass.Constexpr, load_addr, load_rows, expert, row
+    ):
+        """`_physical_slot` with redundant experts: a [expert, stride] INT64 map whose
+        first `replicas[expert]` columns hold the slots of the expert."""
+        count = _ld_global_i32(replicas_addr + Int64(expert) * Int64(8))
+        entry = Int64(expert) * Int64(stride) + Int64(_replica_of_row(row, count))
+        slot = _ld_global_i32(slots_addr + entry * Int64(8))
+        if row < load_rows:
+            _red_global_add_i32(load_addr + Int64(slot) * Int64(4), Int32(1))
+        return slot
+
     class MegaMoeNvfp4StageKernel(RouteWideKernel):
         """Fused top-16 FP32 routing + NVFP4 group-16 quantization + int64/fp32 tail padding."""
 
@@ -253,8 +291,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
             cta0_early_pdl: bool = False,
             eplb: bool = False,
             l6_fast: bool = False,
+            map_stride: int = 1,
+            packed: bool = False,
         ) -> None:
             super().__init__(_ROUTE_TOKENS, _NUM_WARPS, use_pdl, WEIGHTS_FP32)
+            # `packed`: FP32 rows [logits | latent] of one projection, instead of dense
+            # FP32 logits and a dense BF16 latent.
+            assert not (packed and l6_fast)
+            self.packed = packed
+            if packed:
+                self.row_bytes = (NUM_EXPERTS + cols) * 4
             self.l6_fast = l6_fast
             if l6_fast:
                 # One route warp, seven independent 32-group quantization warps.
@@ -263,6 +309,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 self.topk_words = _WIDE_BIAS_WORDS + self.cand_words + TOP_K * 2
             self.cta0_early_pdl = bool(cta0_early_pdl)
             self.eplb = bool(eplb)
+            # Columns of the EPLB slot map: 1 + the number of redundant experts.
+            self.map_stride = map_stride
             if cols % _SF_VEC_SIZE:
                 raise ValueError(f"cols={cols} must be a multiple of {_SF_VEC_SIZE}")
             self.cols = cols
@@ -362,6 +410,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             load_addr: Int64,
             record_addr: Int64,
             unpadded_addr: Int64,
+            replicas_addr: Int64,
             row_offset: Int32,
             stream: cuda.CUstream,
         ) -> None:
@@ -399,6 +448,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     load_addr,
                     record_addr,
                     unpadded_addr,
+                    replicas_addr,
                     row_offset,
                 ).launch(
                     grid=(total_ctas, 1, 1),
@@ -429,6 +479,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             load_addr: Int64,
             record_addr: Int64,
             unpadded_addr: Int64,
+            replicas_addr: Int64,
             row_offset: Int32,
         ) -> None:
             tidx, _, _ = cute.arch.thread_idx()
@@ -499,9 +550,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                     cutlass.max(expert - self.first_short_expert, 0)
                                     // self.short_count
                                 )
-                            if cutlass.const_expr(self.eplb):
+                            if cutlass.const_expr(self.eplb and self.map_stride == 1):
                                 expert = _physical_slot(
                                     slots_addr, load_addr, load_rows, expert, row_offset + token
+                                )
+                            if cutlass.const_expr(self.eplb and self.map_stride > 1):
+                                expert = _replica_slot(
+                                    slots_addr, replicas_addr, self.map_stride, load_addr,
+                                    load_rows, expert, row_offset + token,
                                 )
                             ids_t[out] = ids_t.element_type(expert)
                             _st_global_b32(vals_addr + Int64(out * 4), weight_bits)
@@ -524,11 +580,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         row = r_begin + b // self.blocks_per_row
                         blk = b - (b // self.blocks_per_row) * self.blocks_per_row
                         elem = Int64(row) * Int64(self.cols) + Int64(blk * _SF_VEC_SIZE)
+                        src = x_addr + elem * Int64(2)
+                        if cutlass.const_expr(self.packed):
+                            src = x_addr + (
+                                Int64(row) * Int64(self.row_bytes)
+                                + Int64(blk * _SF_VEC_SIZE * 4)
+                            )
                         _nvfp4_quant_block(
-                            x_addr + elem * Int64(2),
+                            src,
                             xq_addr + (elem >> Int64(1)),
                             xsf_addr + Int64(row) * Int64(sf_stride) + Int64(blk),
                             rcp6,
+                            self.packed,
                         )
             else:
                 pad_cta = cta - route_ctas - quant_ctas
@@ -554,6 +617,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         cta0_early_pdl: bool = False,
         eplb: bool = False,
         l6_fast: bool = False,
+        map_stride: int = 1,
+        packed: bool = False,
     ):
         kernel = MegaMoeNvfp4StageKernel(
             cols,
@@ -563,6 +628,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             cta0_early_pdl=cta0_early_pdl,
             eplb=eplb,
             l6_fast=l6_fast,
+            map_stride=map_stride,
+            packed=packed,
         )
         dummy = Int64(1 << 20)
         ids_ptr = make_ptr(id_type, 1 << 20, cute.AddressSpace.gmem, assumed_align=16)
@@ -580,7 +647,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             dummy,
             dummy,
             Int64(0),
-            *(Int64(0),) * 4,
+            *(Int64(0),) * 5,
             Int32(0),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
@@ -603,6 +670,27 @@ def eplb_pointers(state):
     )
 
 
+def eplb_replica_pointers(state):
+    """Kernel arguments of `MegaMoeNvfp4StageKernel` for a layer's EPLB state with or
+    without redundant experts: slot map, load counters, record flag, real row count and
+    replica counts. All are updated in place."""
+    slots, replicas = state.logical_to_physical_map, state.logical_replica_count
+    assert slots.ndim == 2 and slots.shape[0] == NUM_EXPERTS and slots.is_contiguous()
+    assert replicas.shape == (NUM_EXPERTS,) and replicas.is_contiguous()
+    assert slots.dtype == replicas.dtype == torch.int64
+    assert state.expert_load_view.dtype == torch.int32
+    return tuple(
+        Int64(t.data_ptr())
+        for t in (
+            slots,
+            state.expert_load_view,
+            state.should_record_tensor,
+            state.num_unpadded_tokens_tensors[0],
+            replicas,
+        )
+    )
+
+
 def stage_static(logits, bias, x, bucket):
     m, cols = x.shape
     assert m == bucket.max_tokens and m in (8,16) and cols == 3584
@@ -619,4 +707,4 @@ def stage_static(logits, bias, x, bucket):
              Int64(logits.data_ptr()), Int64(bias.data_ptr()), ids_ptr,
              Int64(bucket.topk_weights.data_ptr()), Int64(0x3ff0000000000000),
              Int64(x.data_ptr()), Int64(bucket.activation.data_ptr()), Int64(bucket.activation_sf.data_ptr()),
-             Int64(0), *(Int64(0),) * 4, Int32(0), cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream))
+             Int64(0), *(Int64(0),) * 5, Int32(0), cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream))

@@ -331,7 +331,7 @@ class ReqMeta:
     local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
-    # Per-KV-cache-group logical blocks this rank already holds, i.e. its
+    # Per-transfer-group logical blocks this rank already holds, i.e. its
     # prefix-cache hit. Fixes where this rank's DCP slice starts relative to
     # the remote's; kept per-group since hybrid models (e.g. SWA+FA) can have
     # different cache-hit counts per group.

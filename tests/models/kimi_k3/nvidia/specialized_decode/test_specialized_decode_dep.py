@@ -227,6 +227,49 @@ def test_split_query_nvfp4(heads, batch):
     assert (mla.view(-1, NVFP4_ROW)[live] != 0).any(-1).all()
 
 
+@pytest.mark.parametrize("batch", [6, 48, 72, 96])
+def test_value_rows_to_members(batch):
+    """The value kernels with `members` store into every mailbox the rows they write
+    locally without it, the negative zeros made positive."""
+    import cutlass.cute as cute
+
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
+        to_cute,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.value import (
+        MlaGate,
+        MlaValue,
+        value_bmm,
+    )
+
+    q, members = 6, 4
+    torch.manual_seed(batch)
+    bf = dict(device="cuda", dtype=torch.bfloat16)
+    latent = torch.randn(batch, HEADS, 512, **bf)
+    w_uv = (torch.randn(HEADS, 128, 512, **bf) / 22).transpose(1, 2)
+    gate = torch.randn(batch, HEADS * 128, **bf)
+    gate[:, ::7] = -200  # a zero sigmoid: the negative values give negative zeros
+    lengths = torch.ones(batch // q, dtype=torch.int32, device="cuda")
+    lengths[-1] = batch == q  # an empty request
+    kernel, inputs = MlaValue, (latent, w_uv)
+    if value_bmm(HEADS, batch):
+        kernel, inputs = MlaGate, (torch.bmm(latent.transpose(0, 1), w_uv),)
+    args = (*(to_cute(t) for t in (*inputs, gate)), to_cute(lengths, 4))
+    local = torch.empty(batch, HEADS * 128, **bf)
+    boxes = torch.empty(members, batch, HEADS * 128, **bf)
+    boxes.view(torch.int32).fill_(-0x80000000)
+    peers = torch.tensor([box.data_ptr() for box in boxes], device="cuda")
+    s = stream(torch.device("cuda"))
+    for n, output in ((0, to_cute(local)), (members, to_cute(peers))):
+        cute.compile(kernel(HEADS, batch, q, n), *args, output, s)(*args, output, s)
+    torch.accelerator.synchronize()
+    assert ((local == 0) & local.signbit()).any()
+    expected = torch.where(local == 0, 0, local).view(torch.int16)
+    for box in boxes:
+        assert torch.equal(box.view(torch.int16), expected)
+
+
 def test_tp1_policies():
     """96 heads: padded to 128 for FlashInfer (fi_heads) and there the stock
     decode's kernel (trtllm-gen on fp8, prims_ts on nvfp4); unpadded 96 prims_ts

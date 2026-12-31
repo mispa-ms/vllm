@@ -253,11 +253,11 @@ def _overlap_step_prep(fn):
     are done with the buffers it writes."""
 
     @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        if not self._fork_step_prep():
-            return fn(self, *args, **kwargs)
+    def wrapper(self, scheduler_output, *args, **kwargs):
+        if not self._fork_step_prep(scheduler_output):
+            return fn(self, scheduler_output, *args, **kwargs)
         try:
-            return fn(self, *args, **kwargs)
+            return fn(self, scheduler_output, *args, **kwargs)
         finally:
             self._join_step_prep()  # the paths that run no forward
 
@@ -482,8 +482,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._drs_capturing = False
         self._np1_last_tensors: dict | None = None
         # K31_STEP_PREP_OVERLAP: the side stream, the main stream while the
-        # preparation is forked, and the last sampled batch (its tensors are used
-        # after the fork point: kept until the next preparation has allocated).
+        # preparation is forked, and the last batch, sampled or dummy (its tensors are
+        # used after the fork point: kept until the next preparation has allocated).
         self._prep_overlap = envs.K31_STEP_PREP_OVERLAP and self.dp_size > 1
         self._prep_stream: torch.cuda.Stream | None = None
         self._prep_main: torch.cuda.Stream | None = None
@@ -1459,13 +1459,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.kv_cache_config,
                         self.cudagraph_manager.capture_stream,
                     )
-                    if (
-                        not profile_only
-                        and self.dp_size in (4, 6, 8)
-                        and self.dcp_size == 8
-                        and getattr(self.speculator, "_markov_publisher", None)
-                        is not None
-                    ):
+                    if not profile_only and self.dcp_size == 8:
                         from .spec_decode.k31_peer import adapter
 
                         adapter.prepare(self)
@@ -2213,7 +2207,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
-    def _fork_step_prep(self) -> bool:
+    def _fork_step_prep(self, scheduler_output: SchedulerOutput) -> bool:
         if (
             not self._prep_overlap
             or self.speculator is None
@@ -2227,13 +2221,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return False
         take = getattr(self.speculator, "take_inputs_read", None)
         inputs_read = take() if take is not None else None
-        if inputs_read is None:
+        if self.kv_connector.orders_step_prep(scheduler_output) or inputs_read is None:
             return False
         if self._prep_stream is None:
             self._prep_stream = torch.cuda.Stream(self.device)
             logger.info("K31_STEP_PREP_OVERLAP engaged")
         self._prep_stream.wait_event(inputs_read)
         self._prep_main = torch.cuda.current_stream()
+        self.model_state.set_forked_from(self._prep_main)
         self.req_states.after_drafts = []
         torch.cuda.set_stream(self._prep_stream)
         return True
@@ -2243,6 +2238,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if main is None:
             return
         torch.cuda.set_stream(main)
+        self.model_state.set_forked_from(None)
         assert self._prep_stream is not None
         main.wait_stream(self._prep_stream)
         launches, self.req_states.after_drafts = self.req_states.after_drafts, None
@@ -2824,6 +2820,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
         )
+        if self._prep_overlap:
+            self._prep_last_batch = input_batch
         if _k31_ab.ENABLED:
             # P14 (b): the arm of the forward this state carries (sample_tokens pins it)
             self._k31_ab_pin = (self.execute_model_state, _k31_ab.step_arm())
@@ -2872,8 +2870,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         self.execute_model_state = None
-        if self._prep_overlap:
-            self._prep_last_batch = input_batch
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: hidden_states is None because this rank produced
@@ -3160,7 +3156,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch.num_reqs != 2
             or 2 not in getattr(self.speculator, "_direct_context_graphs", {})
             or self._drs_capturing
-            or getattr(self, "_k31_peer_verifier", None) is not None
+            or (self.dp_size > 1 and getattr(self, "_k31_peer_verifier", None))
             or self.batch_sharder is not None
             or type(self.rejection_sampler) is not RejectionSampler
             or self.rejection_sampler.sampler.req_states is not self.req_states

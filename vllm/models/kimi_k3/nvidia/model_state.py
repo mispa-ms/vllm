@@ -364,23 +364,27 @@ class KimiK3ModelState(MambaHybridModelState):
         self._post_sample_done = None
         pc = vllm_config.parallel_config
         spec = vllm_config.speculative_config
+        # The boundary commit (`_try_overlap_eager`) beside the drafter, at the
+        # shapes whose decode graphs use the deferred RecoverSSM. Every KV connector
+        # call of the step that reads or frees the state runs after the join.
         self._overlap_eager = (
-            vllm_config.kv_transfer_config is None
+            envs.K31_HP_BC
             and vllm_config.ec_transfer_config is None
             and spec is not None
             and spec.method == "dspark"
             and vllm_config.cache_config.use_kda_recoverssm
             and not self._use_replayssm_trackers
             and self._post_sample_side
-            and spec.num_speculative_tokens == 5
+            and spec.num_speculative_tokens in (5, 7)
             and pc.pipeline_parallel_size == 1
             and pc.tensor_parallel_size == pc.decode_context_parallel_size == 8
             and pc.enable_expert_parallel
-            and pc.data_parallel_size == 6
+            and pc.data_parallel_size > 1
             and pc.prefill_context_parallel_size == 1
             and torch.cuda.get_device_capability(device) == (10, 3)
         )
         self._eager_commit_done = None
+        self._narrow_align = envs.K31_HP_BR
         if model.specialized_decode_config is not None:
             model.build_specialized_decode()
             model.specialized_decode.bind_model_state(self)
@@ -402,17 +406,40 @@ class KimiK3ModelState(MambaHybridModelState):
                     return super().compute_sample_logits(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
+    def full_graph_returns_outputs(self) -> bool:
+        if not envs.K31_HYB_SPEC_GLUE:
+            return False
+        decode = self.language_model.specialized_decode
+        if getattr(decode, "hybrid", None) is None or decode.tp != 8:
+            raise ValueError("K31_HYB_SPEC_GLUE needs the hybrid TP8 decode")
+        # Two graphs of one shape would have to share one output buffer.
+        if decode.stem_cache is not None or decode.mla_owner is not None:
+            raise ValueError("K31_HYB_SPEC_GLUE does not serve twin decode graphs")
+        logger.info_once("K31_HYB_SPEC_GLUE: the target graph returns its own buffer")
+        return True
+
     def defer_to_logits_input(self, dp_sync_state, launch) -> bool:
         """K31_DRF_CTX_LMHEAD_FIRST: this step's node-parallel lm_head calls `launch`
-        once its input is gathered. False: the step does not run that lm_head."""
+        once its input is gathered, or in the hybrid decode the sampler forks the
+        context step behind the lm_head. False: fork it now."""
         from .specialized_decode.runtime import lmhead_tp4
 
+        if (
+            envs.K31_DRF_CTX_LMHEAD_FIRST
+            and lmhead_tp4.active() is None
+            and getattr(self.language_model.specialized_decode, "hybrid", None)
+        ):
+            return True
         if not envs.K31_DRF_CTX_LMHEAD_FIRST or not lmhead_tp4.verify_rows(
             dp_sync_state
         ):
             return False
         lmhead_tp4.on_verify_input(launch)
         return True
+
+    def set_forked_from(self, main) -> None:
+        if (owner := self._mla_owner) is not None:
+            owner.main = main
 
     def initialize_kv_cache(self, kv_cache_config, block_tables):
         super().initialize_kv_cache(kv_cache_config, block_tables)
@@ -456,6 +483,8 @@ class KimiK3ModelState(MambaHybridModelState):
 
     # -- Fused post-sample state update (K31_HP_PS) ---------------------------------
     def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        if self._narrow_align:
+            self._boundary_rows = self._step_boundary_rows(idx_mapping, num_sampled)
         enabled = self._post_sample_fused
         if enabled is None:
             enabled = self._post_sample_fused = _post_sample_fused_enabled()
@@ -464,6 +493,29 @@ class KimiK3ModelState(MambaHybridModelState):
         ):
             return
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+
+    def _step_boundary_rows(self, idx_mapping, num_sampled):
+        """The batch rows [first, last) that may cross a mamba block boundary in this
+        step, from the masks its RecoverSSM build made; None: not known (a row
+        outside the speculative ones, or a build without masks)."""
+        step = getattr(self.recoverssm, "_step", None)
+        if not step or isinstance(num_sampled, int):
+            return None
+        first, last = idx_mapping.shape[0], 0
+        for md in step:
+            commit = getattr(md, "recoverssm_commit", None)
+            deferred = getattr(md.recoverssm_context, "deferred", None)
+            rows = getattr(deferred, "boundary_rows", None)
+            if (
+                rows is None
+                or commit is None
+                or commit.request_indices is not None
+                or md.num_spec_decodes != idx_mapping.shape[0]
+            ):
+                return None
+            if rows[0] < rows[1]:
+                first, last = min(first, rows[0]), max(last, rows[1])
+        return (first, last) if first < last else (0, 0)
 
     def _fused_post_sample(self, idx_mapping, num_sampled, num_computed_tokens) -> bool:
         """The stock post-sample sequence of `MambaHybridModelState.postprocess_state`
@@ -485,7 +537,6 @@ class KimiK3ModelState(MambaHybridModelState):
         if found is None:
             if (
                 self._overlap_eager
-                and num_reqs in (8, 11, 12, 16)
                 and not self._use_replayssm_trackers
                 and not torch.cuda.is_current_stream_capturing()
                 and self._try_overlap_eager(
@@ -527,6 +578,7 @@ class KimiK3ModelState(MambaHybridModelState):
                 self._mamba_state_idx_gpu,
                 num_computed_tokens,
                 idx_mapping,
+                **self._align_rows(),
             )
         self._publish_replayssm_trackers(idx_mapping, num_computed_tokens)
         return True
@@ -563,6 +615,7 @@ class KimiK3ModelState(MambaHybridModelState):
                     self._mamba_state_idx_gpu,
                     num_computed_tokens,
                     idx_mapping,
+                    **self._align_rows(),
                 )
             self._publish_replayssm_trackers(idx_mapping, num_computed_tokens)
             done = torch.cuda.Event()
@@ -590,7 +643,7 @@ class KimiK3ModelState(MambaHybridModelState):
     def _try_overlap_eager(self, step, idx_mapping, num_sampled, num_computed_tokens):
         """Run the unmodified boundary commit alongside the independent drafter."""
         found = _post_sample_groups(step, idx_mapping.shape[0], allow_eager=True)
-        if found is None or found[1] != 6:
+        if found is None or found[1] not in (6, 8):
             return False
         eager = [md.recoverssm_context.deferred.eager for md in step]
         if not any(mask is not None for mask in eager):

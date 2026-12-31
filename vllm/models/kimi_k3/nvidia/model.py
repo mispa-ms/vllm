@@ -121,7 +121,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream, is_meta_module
 
@@ -547,7 +547,8 @@ def mega_moe_expert_counts(
 
     A layer the model registers with EPLB holds `num_redundant_experts` physical
     replicas beyond its logical experts; any other layer, such as the MTP
-    block's, holds only the logical experts.
+    block's, holds only the logical experts. Every rank holds as many experts:
+    without EPLB, empty slots at the end make up the difference.
     """
     num_redundant_experts = (
         (parallel_config.eplb_config.num_redundant_experts or 0)
@@ -555,6 +556,8 @@ def mega_moe_expert_counts(
         else 0
     )
     num_physical_experts = num_experts + num_redundant_experts
+    if not parallel_config.enable_eplb:
+        num_physical_experts = round_up(num_physical_experts, ep_size)
     if num_physical_experts % ep_size != 0:
         raise ValueError(
             f"Kimi K3 physical experts {num_physical_experts} "
@@ -785,6 +788,9 @@ class KimiMoE(nn.Module):
                 vllm_config,
                 max_num_tokens=max_num_tokens,
                 num_experts=self.n_physical_experts,
+                num_empty_experts=self.n_physical_experts
+                - num_experts
+                - self.n_redundant_experts,
                 num_local_experts=num_local_experts,
                 experts_start_idx=ep_rank * num_local_experts,
                 num_logical_experts=num_experts,

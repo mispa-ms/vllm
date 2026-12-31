@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -1120,6 +1121,195 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
                     new, ref = new[..., :state_len], ref[..., :state_len]
                 rel_err = (new.float() - ref.float()).norm() / ref.float().norm()
                 assert rel_err < 1e-2, (col, num_tokens, i, rel_err)
+    finally:
+        del engine
+        torch.accelerator.empty_cache()
+        cleanup_dist_env_and_memory()
+
+
+def _tiny_qwen3_next(path) -> str:
+    """A randomly initialized Qwen3-Next small enough for any GPU."""
+    config = {
+        "architectures": ["Qwen3NextForCausalLM"],
+        "model_type": "qwen3_next",
+        "vocab_size": 4096,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "hidden_act": "silu",
+        "max_position_embeddings": 16384,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "partial_rotary_factor": 0.25,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "shared_expert_intermediate_size": 128,
+        "decoder_sparse_step": 1,
+        "norm_topk_prob": True,
+        "mlp_only_layers": [],
+        "attention_bias": False,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+    }
+    (path / "config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@create_new_process_for_each_test()
+def test_shared_prefix_checkpoint_states_match_a_fresh_prefill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """`--enable-mamba-shared-prefix-checkpoint` stops a prefill chunk at a
+    KV-store junction (reported at 1792 here, forced as
+    `MooncakeStoreScheduler` does), and the Mamba state it checkpoints there
+    must be the state of a fresh prefill of that prefix, so requests resuming
+    there compute the same math. States are compared, so random weights
+    suffice.
+    """
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner as MRV2GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+        MambaHybridModelState,
+    )
+
+    B, UNIT = BLOCK_SIZE, 64
+    # Past the branch's last block boundary (1728), inside the shared 1800.
+    store_junction = 1792
+    assert store_junction % B and store_junction % UNIT == 0
+    tokens = [(i * 7919) % 4000 + 3 for i in range(1800)]
+    other = [(i * 104729) % 4000 + 3 for i in range(500)]
+    forced_junction: dict[int, int] = {}
+
+    steps: list[tuple[int, int]] = []
+    captured: dict[str, Any] = {}
+    original_preprocess_state = MambaHybridModelState.preprocess_state
+    original_execute_model = MRV2GPUModelRunner.execute_model
+    original_local_hit = Scheduler._get_local_prefix_cache_hit
+
+    def wrapped_preprocess_state(self, input_batch, block_tables, *args, **kwargs):
+        captured["block_tables"] = block_tables
+        captured["kv_cache_config"] = args[0] if args else kwargs["kv_cache_config"]
+        return original_preprocess_state(
+            self, input_batch, block_tables, *args, **kwargs
+        )
+
+    def column_states(runner, col: int) -> list[torch.Tensor]:
+        kv_cache_config = captured["kv_cache_config"]
+        forward_context = runner.vllm_config.compilation_config.static_forward_context
+        states: list[torch.Tensor] = []
+        with gpu_sync_allowed():
+            for group_ids in get_mamba_groups(kv_cache_config).values():
+                for group_id in group_ids:
+                    block_id = int(captured["block_tables"][group_id][0, col].item())
+                    for name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+                        states.extend(
+                            s[block_id].clone() for s in forward_context[name].kv_cache
+                        )
+        return states
+
+    def wrapped_execute_model(self, scheduler_output: SchedulerOutput, *args, **kw):
+        if not (captured.get("generating") and scheduler_output.num_scheduled_tokens):
+            return original_execute_model(self, scheduler_output, *args, **kw)
+        new = scheduler_output.scheduled_new_reqs
+        start = (
+            new[0].num_computed_tokens
+            if new
+            else scheduler_output.scheduled_cached_reqs.num_computed_tokens[0]
+        )
+        num_scheduled = next(iter(scheduler_output.num_scheduled_tokens.values()))
+        steps.append((start, num_scheduled))
+        ret = original_execute_model(self, scheduler_output, *args, **kw)
+        end = start + num_scheduled
+        if end in captured["snapshot_ends"]:
+            # The running block, holding the state after `end` tokens.
+            captured["snapshots"][end] = column_states(self, (end - 1) // B)
+        return ret
+
+    def wrapped_local_hit(self, request, *args, **kwargs):
+        blocks, num_local, junction, diverged = original_local_hit(
+            self, request, *args, **kwargs
+        )
+        forced = forced_junction.get(request.num_prompt_tokens, 0)
+        return blocks, num_local, max(junction, forced), diverged
+
+    monkeypatch.setattr(
+        MambaHybridModelState, "preprocess_state", wrapped_preprocess_state
+    )
+    monkeypatch.setattr(MRV2GPUModelRunner, "execute_model", wrapped_execute_model)
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", wrapped_local_hit)
+
+    engine = LLM(
+        model=_tiny_qwen3_next(tmp_path),
+        load_format="dummy",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        enable_prefix_caching=True,
+        enable_mamba_shared_prefix_checkpoint=True,
+        block_size=B,
+        prefix_match_unit=UNIT,
+        additional_config={"gdn_prefill_backend": "triton"},
+        max_num_batched_tokens=3072,
+        max_model_len=8 * B,
+        seed=42,
+    )
+    params = SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)
+    assert isinstance(engine.llm_engine.engine_core, InprocClient)
+    scheduler = engine.llm_engine.engine_core.engine_core.scheduler
+    assert isinstance(scheduler, Scheduler)
+    assert scheduler.mamba_shared_prefix_checkpoint, "the feature must be armed"
+
+    def prefill(prompt: list[int], snapshot_ends=(), llm=engine):
+        steps.clear()
+        captured["snapshot_ends"] = set(snapshot_ends)
+        captured["snapshots"] = {}
+        captured["generating"] = True
+        try:
+            llm.generate([TokensPrompt(prompt_token_ids=prompt)], params)
+        finally:
+            captured["generating"] = False
+        return [step for step in steps if step[0] < len(prompt)]
+
+    def fresh(prompt: list[int], end: int) -> list[torch.Tensor]:
+        assert scheduler.reset_prefix_cache()
+        prefill(prompt[:end], snapshot_ends=(end,))
+        return captured["snapshots"][end]
+
+    state_len = engine.llm_engine.model_config.hf_text_config.linear_conv_kernel_dim - 1
+
+    def assert_same_states(new, ref, what):
+        assert len(new) == len(ref) > 0, what
+        for i, (a, b) in enumerate(zip(new, ref)):
+            if i % 2 == 0:  # conv state: compare the window only
+                if not is_conv_state_dim_first():
+                    a, b = a.mT, b.mT
+                a, b = a[..., :state_len], b[..., :state_len]
+            rel_err = (a.float() - b.float()).norm() / b.float().norm()
+            assert rel_err < 1e-2, (what, i, rel_err)
+
+    try:
+        branch = tokens + other
+        forced_junction[len(branch)] = store_junction
+        ends = [s + n for s, n in prefill(branch, snapshot_ends=(store_junction,))]
+        assert store_junction in ends, ends
+        at_junction = captured["snapshots"][store_junction]
+        assert_same_states(at_junction, fresh(branch, store_junction), "junction")
     finally:
         del engine
         torch.accelerator.empty_cache()

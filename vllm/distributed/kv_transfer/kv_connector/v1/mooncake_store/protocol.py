@@ -19,7 +19,8 @@ Wire format (REQ/REP over IPC):
         Response: hit_length (u32 big-endian, first 4 bytes), followed by zero
                   or more 8-byte tail-key boundaries. Each entry is group_id
                   (u32), then boundary_tokens (u32). `OLDER_TAIL_FLAG` set in
-                  group_id marks an older stored tail.
+                  group_id marks an older stored tail; group_id
+                  `JUNCTION_GROUP_ID` carries `junction_length` instead.
 
       msg_type == RESET_MSG:
           (no payload frames)
@@ -51,11 +52,18 @@ RESP_ERR: bytes = b"\x00"
 TAIL_KEY_BOUNDARY_ENTRY_SIZE: int = 8
 # Set in group_id for `MooncakeLookupResult.older_tail_boundaries` entries.
 OLDER_TAIL_FLAG: int = 1 << 31
+# group_id of the entry carrying `MooncakeLookupResult.junction_length`; no
+# KV-cache group has this index.
+JUNCTION_GROUP_ID: int = OLDER_TAIL_FLAG - 1
 
 
 def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
     hit_length = result.hit_length.to_bytes(4, "big")
-    if not result.tail_key_boundaries and not result.older_tail_boundaries:
+    if (
+        not result.tail_key_boundaries
+        and not result.older_tail_boundaries
+        and not result.junction_length
+    ):
         return hit_length
 
     payload = bytearray(hit_length)
@@ -66,6 +74,9 @@ def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
         for boundary in boundaries:
             payload.extend((boundary.group_id | flag).to_bytes(4, "big"))
             payload.extend(boundary.num_tokens.to_bytes(4, "big"))
+    if result.junction_length:
+        payload.extend(JUNCTION_GROUP_ID.to_bytes(4, "big"))
+        payload.extend(result.junction_length.to_bytes(4, "big"))
     return bytes(payload)
 
 
@@ -79,11 +90,17 @@ def decode_lookup_response(payload: bytes) -> MooncakeLookupResult:
 
     boundaries: list[TailKeyBoundary] = []
     older: list[TailKeyBoundary] = []
+    junction_length = 0
     for offset in range(4, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE):
         group_id = int.from_bytes(payload[offset : offset + 4], "big")
+        num_tokens = int.from_bytes(payload[offset + 4 : offset + 8], "big")
+        if group_id == JUNCTION_GROUP_ID:
+            junction_length = num_tokens
+            continue
         boundary = TailKeyBoundary(
-            group_id=group_id & ~OLDER_TAIL_FLAG,
-            num_tokens=int.from_bytes(payload[offset + 4 : offset + 8], "big"),
+            group_id=group_id & ~OLDER_TAIL_FLAG, num_tokens=num_tokens
         )
         (older if group_id & OLDER_TAIL_FLAG else boundaries).append(boundary)
-    return MooncakeLookupResult(hit_length, tuple(boundaries), tuple(older))
+    return MooncakeLookupResult(
+        hit_length, tuple(boundaries), tuple(older), junction_length
+    )

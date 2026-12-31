@@ -31,6 +31,9 @@ class TailLaunch:
             Int32(m_group),
             stream,
         )
+        if self.slots is not None:
+            # Beside the poll. The projection waits for this sum.
+            self.slots.reduce(bi, shared_col_stride7168, stream)
         cfn = self._t3b_shadow_b64 if m_group <= 64 else (self._t3b_shadow_b256 if m_group > 128 else self._t3b_shadow_b128)
         mc_col = self._mb_mc[bi] + self.tp_rank * 896 * 2
         cfn(

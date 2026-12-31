@@ -138,6 +138,92 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+class PipelineLookahead:
+    """Times the batch that async scheduling keeps in front of a full pipeline.
+
+    With pipeline parallelism, async scheduling has pp_size + 1 batches in
+    flight: one per stage, and one waiting for the first stage so that it never
+    idles for the host. Formed as soon as a slot frees, that batch waits about
+    one stage time, and requests that arrive meanwhile miss it. This forms it
+    `margin_s` before the first stage is expected to free instead, which cuts
+    about (stage time - margin_s) from the time to first token of every request.
+
+    When all stages are busy they advance together: as one batch leaves the last
+    stage, the newest one enters the first. So the first stage frees one stage
+    time after the last output, and the time between consecutive outputs is a
+    sample of the stage time. The estimate is a low quantile of recent samples
+    for a similar number of tokens, because forming the batch too late idles the
+    first stage while too early only gives back part of the gain.
+    """
+
+    TOKENS_PER_BUCKET = 512
+    NUM_SAMPLES = 32
+    MIN_SAMPLES = 8
+    LOG_EVERY = 5000
+
+    def __init__(self, pp_size: int, margin_s: float) -> None:
+        self.pp_size = pp_size
+        self.margin_s = margin_s
+        self._samples: dict[int, deque[float]] = {}
+        self._last_output: float | None = None
+        self._last_full = False
+        self._num_held = 0
+        self._sum_held = 0.0
+
+    @classmethod
+    def from_config(
+        cls, vllm_config: VllmConfig, batch_queue_size: int
+    ) -> "PipelineLookahead | None":
+        pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        margin_ms = envs.VLLM_PP_LOOKAHEAD_MARGIN_MS
+        # Exactly one batch beyond the pipeline: deeper queues are asked for when
+        # the host round trip is longer than a step.
+        if margin_ms is None or pp_size <= 1 or batch_queue_size != pp_size + 1:
+            return None
+        logger.info(
+            "Pipeline lookahead batch is formed %.0f ms before the first of %d "
+            "stages frees.",
+            margin_ms,
+            pp_size,
+        )
+        return cls(pp_size, margin_ms / 1e3)
+
+    def record_output(self, num_tokens: int, num_in_flight: int) -> None:
+        """A batch of `num_tokens` left the pipeline, leaving `num_in_flight`."""
+        now = time.monotonic()
+        full = num_in_flight >= self.pp_size
+        if full and self._last_full and self._last_output is not None:
+            bucket = num_tokens // self.TOKENS_PER_BUCKET
+            samples = self._samples.setdefault(bucket, deque(maxlen=self.NUM_SAMPLES))
+            samples.append(now - self._last_output)
+        self._last_output = now
+        self._last_full = full
+
+    def form_batch_at(self, num_tokens: int) -> float | None:
+        """When to form the next batch, on time.monotonic()'s clock, while a batch
+        of `num_tokens` is in the first stage. None: right away."""
+        samples = self._samples.get(num_tokens // self.TOKENS_PER_BUCKET)
+        if (
+            self._last_output is None
+            or not self._last_full
+            or samples is None
+            or len(samples) < self.MIN_SAMPLES
+        ):
+            return None
+        stage_time = sorted(samples)[len(samples) // 5]
+        until = self._last_output + stage_time - self.margin_s
+        self._num_held += 1
+        self._sum_held += max(0.0, until - time.monotonic())
+        if self._num_held % self.LOG_EVERY == 0:
+            logger.info(
+                "Pipeline lookahead: held %d batches back by %.1f ms on average.",
+                self.LOG_EVERY,
+                1e3 * self._sum_held / self.LOG_EVERY,
+            )
+            self._sum_held = 0.0
+        return until
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -242,6 +328,10 @@ class EngineCore:
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        # PP + async scheduling: forms the batch beyond pp_size just in time.
+        self._pp_lookahead = PipelineLookahead.from_config(
+            vllm_config, self.batch_queue_size
+        )
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
         parallel_config = vllm_config.parallel_config
         self._pp_admission = (
@@ -738,16 +828,46 @@ class EngineCore:
             and self._handle_inputs_while_waiting(batch_queue[-1][0], stop_on_add=True)
         )
 
+    def _wait_for_first_stage(self, batch_queue: deque) -> None:
+        """PP with async scheduling, every stage busy: hold the next batch back
+        until the first stage is about to free, meanwhile taking new requests and
+        starting their KV loads."""
+        lookahead = self._pp_lookahead
+        if (
+            lookahead is None
+            or self.deferred_step is not None
+            or len(batch_queue) < lookahead.pp_size
+        ):
+            return
+        until = lookahead.form_batch_at(batch_queue[0][1].total_num_scheduled_tokens)
+        stop_when: Callable[[], bool] | None = self.scheduler.can_start_kv_loads
+        # Stops early once the oldest batch is done.
+        while (
+            until is not None
+            and until > time.monotonic()
+            and self._handle_inputs_while_waiting(
+                batch_queue[-1][0], until=until, stop_when=stop_when
+            )
+        ):
+            self.scheduler.start_kv_loads()
+            if self.scheduler.can_start_kv_loads():
+                stop_when = None  # No room for the others before the next batch.
+
     def _wait_for_output(self, future: Future[Any]) -> Any:
         """Wait for a step's model output, meanwhile handling inputs if possible."""
         self._handle_inputs_while_waiting(future)
         return future.result()
 
     def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
+        self,
+        future: Future[Any],
+        stop_on_add: bool = False,
+        until: float | None = None,
+        stop_when: Callable[[], bool] | None = None,
     ) -> bool:
-        """Handle inputs until the output is ready. Returns True if `stop_on_add`
-        and a request was added first."""
+        """Handle inputs until the output is ready, or until time.monotonic()
+        reaches `until`. Returns True if `stop_on_add` and a request was added
+        first, or once `stop_when()` holds."""
         return False
 
     def post_step(self, model_executed: bool) -> None:
@@ -782,6 +902,8 @@ class EngineCore:
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
         assert len(batch_queue) < self.batch_queue_size
+
+        self._wait_for_first_stage(batch_queue)
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
@@ -849,6 +971,10 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+        if self._pp_lookahead is not None:
+            self._pp_lookahead.record_output(
+                scheduler_output.total_num_scheduled_tokens, len(batch_queue)
+            )
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -2060,9 +2186,14 @@ class EngineCoreProc(EngineCore):
         return True
 
     def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
+        self,
+        future: Future[Any],
+        stop_on_add: bool = False,
+        until: float | None = None,
+        stop_when: Callable[[], bool] | None = None,
     ) -> bool:
-        """Handle new requests and aborts while waiting for a step's output."""
+        """Handle new requests and aborts while waiting for a step's output, or
+        until time.monotonic() reaches `until`."""
         poll: Callable[[], bool] | None = getattr(future, "poll", None)
         wait_briefly: Callable[[Sized, float], None] | None = getattr(
             future, "wait_briefly", None
@@ -2070,7 +2201,11 @@ class EngineCoreProc(EngineCore):
         if poll is not None and wait_briefly is not None:
             pending_inputs = self.input_queue.queue
             spin_deadline = time.monotonic() + _INPUT_SPIN_DURATION_S
+            if until is not None:
+                spin_deadline = min(spin_deadline, until)
             while not self._deferred_inputs and not poll():
+                if until is not None and time.monotonic() >= until:
+                    break
                 if pending_inputs:
                     req = self.input_queue.get_nowait()
                     # Some kinds of request must wait until the step completes.
@@ -2080,10 +2215,15 @@ class EngineCoreProc(EngineCore):
                             return True
                     else:
                         self._deferred_inputs.append(req)
-                elif time.monotonic() < spin_deadline:
+                elif stop_when is not None and stop_when():
+                    return True
+                elif (now := time.monotonic()) < spin_deadline:
                     # Spin on something cheaper than poll(), to leave the GIL
                     # free more of the time for the input and output threads.
-                    wait_briefly(pending_inputs, spin_deadline)
+                    deadline = spin_deadline
+                    if stop_when is not None:
+                        deadline = min(deadline, now + _INPUT_POLL_INTERVAL_S)
+                    wait_briefly(pending_inputs, deadline)
                 elif stop_on_add:
                     # A new request could use the free batch slot, so keep
                     # checking, but without holding the GIL.

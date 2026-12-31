@@ -3,6 +3,7 @@
 """Tests for EngineCoreProc handling inputs while waiting for a step's output."""
 
 import queue
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -136,6 +137,31 @@ def test_blocks_for_output_after_spin_period():
         assert engine._wait_for_output(future) == "output"
     assert future.waits == 0
     assert future.polls == 2
+    assert handled == [(ADD, "a")]
+
+
+def test_until_stops_the_wait():
+    """`until` ends the wait with the output not ready; requests that arrived
+    before it are handled."""
+    engine, handled = make_engine()
+    engine.input_queue.put((ADD, "a"))
+    future = PollableFuture(ready_after=10**9)
+    start = time.monotonic()
+    assert not engine._handle_inputs_while_waiting(future, until=start + 0.05)
+    assert time.monotonic() - start >= 0.05
+    assert not future.done()
+    assert handled == [(ADD, "a")]
+
+
+def test_stop_when_ends_the_wait():
+    """`stop_when` is checked after pending inputs, which can make it hold."""
+    engine, handled = make_engine()
+    engine.input_queue.put((ADD, "a"))
+    future = PollableFuture(ready_after=10**9)
+    assert engine._handle_inputs_while_waiting(
+        future, until=time.monotonic() + 60, stop_when=lambda: bool(handled)
+    )
+    assert not future.done()
     assert handled == [(ADD, "a")]
 
 

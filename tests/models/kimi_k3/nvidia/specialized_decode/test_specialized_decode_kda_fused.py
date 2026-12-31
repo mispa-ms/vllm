@@ -374,6 +374,9 @@ SPLIT_CASES = [
     (12, 50, 6),
     (96, 3, 6),
     (12, 16, 6),
+    # wf: KdaSplitOneWave, three and four items per SM
+    (12, 31, 5),
+    (12, 48, 5),
 ]
 
 

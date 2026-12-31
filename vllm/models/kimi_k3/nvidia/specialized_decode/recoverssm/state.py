@@ -497,6 +497,7 @@ def _build_deferred(
         if shared is not None:
             shared[1] = stage_key
     eager = None
+    near_rows: list[bool] | None = None
     # R2d exact mode: no align-mode eager commits (decode-time boundary
     # checkpoints would fold accepted tokens into the stale owner page).
     r2d = sys.modules.get(_R2D)
@@ -512,6 +513,7 @@ def _build_deferred(
             num_decode_draft_tokens_cpu, upper, block, r2d,
         )
         if dense is not None:
+            near_rows = dense
             if any(dense):
                 if (
                     2 <= num_spec_decodes <= 16
@@ -538,6 +540,7 @@ def _build_deferred(
                 low = end - query_lens[spec_rows].to(torch.int64) - margin
                 high = end + margin
                 near = (low < 0) | (low.clamp(min=0) // block != high // block)
+            near_rows = near.tolist()
             if bool(near.any()):
                 if drs_env_on() and torch.cuda.is_current_stream_capturing():
                     # K31_DRS composite of a boundary step: the same values from
@@ -558,9 +561,18 @@ def _build_deferred(
         eager=eager,
         context=context,
         state_indices=state_indices[:num_spec_decodes],
+        boundary_rows=_row_span(near_rows),
     )
     _join_step_peers(builder, deferred)
     return deferred
+
+
+def _row_span(rows: list[bool] | None) -> tuple[int, int] | None:
+    """The marked rows' span [first, last), (0, 0) without one."""
+    if rows is None:
+        return None
+    marked = [i for i, near in enumerate(rows) if near]
+    return (marked[0], marked[-1] + 1) if marked else (0, 0)
 
 
 # K31_S24FM: the deferred RecoverSSM of the current step's KDA cache groups.

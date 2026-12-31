@@ -1198,7 +1198,7 @@ def compile_shared(tp, batch, device, gate=False, front=None, wide_gate=False):
         args += (Int64(0), Int32(0), Int32(0))
     ring = 80 * 1024 if front is None else FRONT_RING[tp]
     if wide_gate:
-        assert gate and front is None and tp == 8 and batch in (12, 18, 24, 30)
+        assert gate and front is None and tp == 8 and batch in (12, 18, 24, 30, 36)
         ring = 160 * 1024
     kernel = SharedUmma(tp, batch, ring, gate, front, wide_gate)
     with torch.accelerator.device_index(device):

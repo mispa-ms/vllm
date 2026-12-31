@@ -42,6 +42,7 @@ import os
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -101,12 +102,18 @@ class MlaIn:
 
 
 class MlaOut:
-    """DepAttention.output replacement (o_proj column-parallel)."""
+    """DepAttention.output replacement (o_proj column-parallel). VLLM_K31_DEP_MLA_PUSH:
+    `core` (every batch of it a wide row count) stores its rows into the mailboxes, so
+    `x` is never written."""
 
-    def __init__(self, tp, site, shard, fallback):
+    def __init__(self, tp, site, shard, fallback, core):
         self.tp, self.site, self.parity, self.fallback = tp, site, site % 2, fallback
         self.w = shard
         self.mx = None
+        self.pushed = envs.VLLM_K31_DEP_MLA_PUSH
+        if self.pushed:
+            assert tp.wide.issuperset(core.pitches), (tp.wide, core.pitches)
+            core.peers = tp.o_ex.row_peers(self.parity, O_K)
 
     def run(self, x, out):
         tp, s = self.tp, x.shape[0]
@@ -115,7 +122,11 @@ class MlaOut:
                 return torch.mm(x, tp.pull_o(self.site).t(), out=out)
             return self.fallback.run(x, out)
         x = x if x.is_contiguous() else x.contiguous()
-        xg = tp.o_ex.all_gather(self.parity, x, tp.ag[: tp.p * s])
+        xg = tp.ag[: tp.p * s]
+        if self.pushed:
+            tp.o_ex.gather(self.parity, xg)
+        else:
+            tp.o_ex.all_gather(self.parity, x, xg)
         y = torch.mm(xg, self.w.t(), out=tp.y_o[: tp.p * s])
         return tp.o_ex.scatter_cols(self.parity, y, s, out)
 
@@ -394,7 +405,7 @@ class NodeTp4D:
                 si.copy_(w_in[m * ni : (m + 1) * ni])
                 so.copy_(w_o[m * no : (m + 1) * no])
                 att.projection = MlaIn(self, self.sites, si, att.projection)
-                att.output = MlaOut(self, self.sites, so, att.output)
+                att.output = MlaOut(self, self.sites, so, att.output, att.core)
                 self.mla.append(att)
                 self.sites += 1
         self.kda = []      # DepKda per kdao site
@@ -466,9 +477,9 @@ class NodeTp4D:
             self.buf = torch.empty(IN_ROWS * H, dtype=bf, device=dev)
         torch.accelerator.synchronize(dev)
         torch.distributed.barrier(group=self.group)
-        logger.info("TP4-BUILD K31_D_NODE_TP4: node member %d/%d, cap %d rows, families %s: %d MLA sites, %d KDA "
-                    "o_proj sites, dense %s", self.member, p, cap, sorted(FAMS), self.sites, len(self.kda),
-                    sorted(self.dense))
+        logger.info("TP4-BUILD K31_D_NODE_TP4: node member %d/%d, cap %d rows, families %s: %d MLA sites (values "
+                    "pushed %s), %d KDA o_proj sites, dense %s", self.member, p, cap, sorted(FAMS), self.sites,
+                    envs.VLLM_K31_DEP_MLA_PUSH, len(self.kda), sorted(self.dense))
         _TP[:] = [self]
 
     def _mla_views(self, store, site):

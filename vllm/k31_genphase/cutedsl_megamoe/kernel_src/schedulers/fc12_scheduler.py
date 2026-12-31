@@ -108,6 +108,7 @@ def shared_expert_problem_requirements() -> dict:
         "shared_expert": OptionalRequirement(bool),
         "shared_intermediate_gateup_size": OptionalRequirement(Optional[int]),
         "shared_output_size": OptionalRequirement(Optional[int]),
+        "shared_max_tokens": OptionalRequirement(Optional[int]),
         "max_tokens_per_rank": OptionalRequirement(StaticOrRuntimeIntegerType),
     }
 
@@ -163,13 +164,17 @@ class SharedExpertStreamMixin:
             raise ValueError("shared_expert is not supported with work_id_mode='cluster_launch_control'.")
         if self.cluster_shape_mn[1] != 1:
             raise ValueError("shared_expert tiles decode one token block per cluster; cluster N must be 1.")
+        _smt = problem_desc.get("shared_max_tokens")
+        tokens = _smt if _smt is not None else problem_desc.get("max_tokens_per_rank")
+        if type(tokens) is not int or tokens <= 0:
+            raise ValueError(f"shared_expert tiles need shared_max_tokens/max_tokens_per_rank > 0, got {tokens!r}.")
         sizes = []
-        for key in ("max_tokens_per_rank", "shared_intermediate_gateup_size", "shared_output_size"):
+        for key in ("shared_intermediate_gateup_size", "shared_output_size"):
             value = problem_desc.get(key)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"shared_expert tiles need {key} as a positive static int, got {value!r}.")
             sizes.append(value)
-        tokens, gateup, output = sizes
+        gateup, output = sizes
         cluster_m = self.cluster_shape_mn[0]
         feature_tile = cta_tile_m * cluster_m
         self._shared_tile_n = cta_tile_n

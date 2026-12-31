@@ -123,6 +123,8 @@ def _make_bare_scheduler(
     scheduler._load_start = None
     scheduler._last_step_seq = 0
     scheduler._early_loaded_req_ids = set()
+    scheduler._sent_loads = []
+    scheduler._taken_load_reports = set()
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
     scheduler._boundary_state_group_ids = frozenset({1})
@@ -389,7 +391,10 @@ def test_scheduler_projects_nonprefix_groups_and_mamba_ids():
         ),
         kv_events_config=None,
         cache_config=SimpleNamespace(
-            block_size=800, enable_prefix_caching=True, prefix_match_unit=None
+            block_size=800,
+            enable_prefix_caching=True,
+            prefix_match_unit=None,
+            enable_mamba_shared_prefix_checkpoint=False,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
@@ -1375,9 +1380,14 @@ def test_failed_load_skips_store_lookup_until_finished():
     assert scheduler._load_failed_req_ids == set()
 
 
-def test_early_load_report_replaces_step_output_report(monkeypatch):
-    """A load every rank reported early finishes once, and the request
-    loads again only after the step-output report of that load."""
+@pytest.mark.parametrize("at_schedule", [False, True])
+def test_early_load_report_replaces_step_output_report(monkeypatch, at_schedule):
+    """A load every rank reported early finishes once, with a step output or at
+    the start of schedule(), and the request loads again only after the
+    step-output report of that load. schedule() looks for reports only with the
+    lookahead hold."""
+    if at_schedule:
+        monkeypatch.setenv("VLLM_PP_LOOKAHEAD_MARGIN_MS", "45")
     with _load_done_configs(monkeypatch, num_ranks=2) as configs:
         scheduler = _make_bare_scheduler()
         scheduler.load_async = True
@@ -1397,8 +1407,11 @@ def test_early_load_report_replaces_step_output_report(monkeypatch):
         output = KVConnectorOutput()
         deadline = time.monotonic() + 5.0
         while output.finished_recving is None and time.monotonic() < deadline:
-            scheduler.update_connector_output(output)
+            output.finished_recving = scheduler.take_deferred_recving() or None
+            if at_schedule == bool(output.finished_recving):
+                scheduler.update_connector_output(output)
         assert output.finished_recving == {"req-0"}
+        assert not scheduler.take_deferred_recving()
 
         request = _make_admission_request()
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
@@ -1857,7 +1870,9 @@ def test_partial_tail_publishes_the_drafter_prompt_tail(
         completed_token_len=75,
         publish_partial_tail=True,
         prefill_end_tokens=prefill_end_tokens,
-        first_storable_blocks=scheduler._first_storable_blocks(num_admitted_tokens),
+        first_storable_blocks=scheduler._first_storable_blocks(
+            num_admitted_tokens, resumed=prefill_end_tokens > 75
+        ),
     )
 
     puts = _partial_tail_non_mamba_puts(coord, req_meta, [4, 16, 16])
@@ -2888,6 +2903,34 @@ def test_load_fence_tags_step_and_sends_loads():
     publisher.publish.assert_called_once_with(4, meta.requests)
 
 
+def test_loads_sent_ahead_of_a_step_go_out_once():
+    """send_loads() starts pending loads at once; the next step's metadata
+    carries them, for workers the message did not reach, but doesn't send them
+    again: a worker would take the third copy for a new load."""
+    publisher = MagicMock()
+    scheduler = _load_fence_scheduler(publisher)
+    scheduler._last_step_seq = 4
+    _make_pending_load_unfinished_request(
+        scheduler, num_tokens=48, block_hashes=[b"h0", b"h1", b"h2"]
+    )
+    scheduler.load_specs["req-0"] = LoadSpec(
+        vllm_cached_tokens=0, kvpool_cached_tokens=48, can_load=True
+    )
+    scheduler._load_done = MagicMock()
+    scheduler._load_done.expect.return_value = 7
+    scheduler.send_loads(2)
+    ((fence_step_seq, sent), _) = publisher.publish.call_args
+    assert (fence_step_seq, [m.load_seq for m in sent]) == (2, [7])
+
+    publisher.reset_mock()
+    for expected in (sent, []):
+        out = _make_pending_load_scheduler_output()
+        out.step_seq, out.oldest_unprocessed_step_seq = 5, 3
+        assert scheduler.build_connector_meta(out).requests == expected
+    publisher.publish.assert_not_called()
+    assert [m.fence_step_seq for m in sent] == [2]
+
+
 def test_load_fence_sends_nothing_for_steps_yet_to_be_built():
     """With nothing in flight a step without tokens waits for the next step
     that has some, which the workers have not recorded yet: its loads are
@@ -2943,3 +2986,167 @@ def test_load_fence_off_by_default():
     meta = scheduler.build_connector_meta(out)
     assert meta.step_seq is None
     assert all(fence is None for fence in _fences(meta))
+
+
+# --------------------------------------------------------------------------
+# `--enable-mamba-shared-prefix-checkpoint`: junction lookups, tail puts and
+# the consumed-tail drop.
+
+
+def _junction_lookup_request(shared_prefix_boundary=0):
+    return SimpleNamespace(
+        request_id="req-0",
+        num_tokens=45,
+        num_prompt_tokens=45,
+        block_hashes=[bytes([i]) for i in range(11)],
+        skip_reading_external_kv=False,
+        shared_prefix_boundary=shared_prefix_boundary,
+    )
+
+
+@pytest.mark.parametrize(
+    "enabled, local_junction, junction, expected",
+    [
+        # The store holds attention KV to 40 but Mamba state only to 16.
+        (True, 0, 40, 40),
+        (False, 0, 40, 0),
+        # A deeper local junction stays.
+        (True, 44, 40, 44),
+        # Not past the hit, or past the prompt: nothing to checkpoint.
+        (True, 0, 16, 0),
+        (True, 0, 48, 0),
+    ],
+)
+def test_lookup_junction_sets_the_shared_prefix_boundary(
+    enabled, local_junction, junction, expected
+):
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler.load_async = False
+    scheduler._shared_prefix_checkpoint = enabled
+    scheduler.client = SimpleNamespace(
+        lookup=lambda *args, **kwargs: MooncakeLookupResult(
+            16, junction_length=junction
+        )
+    )
+    request = _junction_lookup_request(local_junction)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (16, False)
+    assert request.shared_prefix_boundary == expected
+
+
+def test_lookup_junction_applies_without_tokens_to_load():
+    """A local hit as deep as the store's still takes the store junction."""
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler.load_async = False
+    scheduler._shared_prefix_checkpoint = True
+    scheduler.client = SimpleNamespace(
+        lookup=lambda *args, **kwargs: MooncakeLookupResult(16, junction_length=40)
+    )
+    request = _junction_lookup_request()
+
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+    assert request.shared_prefix_boundary == 40
+
+
+_PROMPT_TAIL_PUTS = [BoundaryPut(0, 17, 68), BoundaryPut(0, 18, 72)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "completed, mamba_tails, publish, expected, expected_off",
+    [
+        # A junction hand-off below the prompt checkpoint: the attention KV
+        # from the LCM floor 32 up to it, keyed at 36 and 40.
+        (40, [40], False, [BoundaryPut(0, 9, 36), BoundaryPut(0, 10, 40)], []),
+        # A junction off the attention block grid: one tail keyed at 52.
+        (52, [52], False, [BoundaryPut(0, 13, 52)], []),
+        # With the prompt checkpoint in the same save, both are published.
+        (
+            75,
+            [40, 72],
+            True,
+            [*_PROMPT_TAIL_PUTS, BoundaryPut(0, 9, 36), BoundaryPut(0, 10, 40)],
+            _PROMPT_TAIL_PUTS,
+        ),
+        # Not yet computed to the junction: nothing.
+        (36, [40], False, [], []),
+    ],
+)
+def test_shared_prefix_checkpoint_publishes_attention_up_to_each_mamba_tail(
+    completed, mamba_tails, publish, expected, expected_off
+):
+    groups = [
+        make_kv_cache_group(
+            ["attention"],
+            AttentionSpec(
+                block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+        ),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+            ),
+        ),
+    ]
+    coord = MooncakeStoreCoordinator(groups, 16, 4, enable_partial_hash_hits=True)
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=0,
+        block_ids=(list(range(1, 20)), [50, 51, 52, 53, 54]),
+        block_hashes=[BlockHash(bytes([i])) for i in range(18)],
+        num_prompt_tokens=75,
+        completed_token_len=completed,
+        boundary_puts=[BoundaryPut(1, 60 + i, n) for i, n in enumerate(mamba_tails)],
+        publish_partial_tail=publish,
+    )
+
+    assert _partial_tail_non_mamba_puts(coord, req_meta, [4, 16], True) == expected
+    # Off, a Mamba state below the prompt checkpoint adds nothing.
+    assert _partial_tail_non_mamba_puts(coord, req_meta, [4, 16]) == expected_off
+
+
+@pytest.mark.parametrize("junction_grid", [0, 8])
+def test_consumed_tails_on_the_junction_grid_are_kept(junction_grid):
+    """Siblings resume at a junction on the attention store's chunk grid, so
+    neither an older tail nor a loaded tail there is dropped."""
+    scheduler = _make_bare_scheduler(
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+        drop_consumed_tails=True,
+        keep_loaded_tail=True,
+    )
+    scheduler._shared_prefix_checkpoint = True
+    scheduler._junction_grid = junction_grid
+    loaded = (TailKeyBoundary(0, 24), TailKeyBoundary(1, 24))
+    older = (
+        TailKeyBoundary(1, 8),
+        TailKeyBoundary(0, 12),
+        TailKeyBoundary(1, 12),
+        TailKeyBoundary(1, 20),
+    )
+
+    req_meta = _load_tails_then_hand_off(
+        scheduler, loaded, [(1, 9, 44)], older_tail_boundaries=older
+    )
+
+    expected = [(1, 8), (0, 12), (1, 12), (1, 20)]
+    if junction_grid:
+        expected = [(g, b) for g, b in expected if b % junction_grid]
+    assert req_meta.remove_tail_keys == expected
+
+
+def test_a_loaded_tail_on_the_junction_grid_is_kept():
+    scheduler = _make_bare_scheduler(
+        hash_block_size=4, enable_partial_hash_hits=True, drop_consumed_tails=True
+    )
+    scheduler._shared_prefix_checkpoint = True
+    scheduler._junction_grid = 8
+    consumed = (TailKeyBoundary(0, 24), TailKeyBoundary(1, 24))
+
+    req_meta = _load_tails_then_hand_off(scheduler, consumed, [(1, 9, 44)])
+
+    assert req_meta.remove_tail_keys is None

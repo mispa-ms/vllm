@@ -105,7 +105,9 @@ def push(recv, peers, slot, token, column, words):
 
 
 @cute.jit
-def reduce(recv, gather, gather_mc, rank, token, column):
+def reduce(
+    recv, gather, gather_mc, rank, token, column, load_all: cutlass.Constexpr = False
+):
     """Owner of (token, column): the TP slots summed in FP32 in rank order, rounded
     once (no negative zero, the sentinel), multicast to every gather row; slots
     re-armed. Returns nothing; callers then poll `gather` like a one-slot mailbox."""
@@ -114,7 +116,9 @@ def reduce(recv, gather, gather_mc, rank, token, column):
     raw = zeros((tp, 4), Uint32)
     # Uint32 bit mask: TP32 fills all 32 bits (an Int32 (1 << 32) - 1 overflows).
     pending = Uint32((1 << tp) - 1)
-    if cutlass.const_expr(tp == 16 and envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY):
+    if cutlass.const_expr(
+        load_all or (tp == 16 and envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY)
+    ):
         # The first pass below checks each slot before it loads the next one:
         # tp load latencies in a row. Here every load is in flight before the
         # first check, and a slot that has landed is final until this thread

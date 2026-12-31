@@ -38,7 +38,7 @@ def hybrid(monkeypatch):
 
 
 @pytest.mark.parametrize("dp", [6, 8])
-@pytest.mark.parametrize("limit", [12, 13, 14, 15, 16, 32])
+@pytest.mark.parametrize("limit", [12, 13, 14, 15, 16, 20])
 def test_hybrid_logit_rows(hybrid, dp, limit):
     hybrid.parallel_config.data_parallel_size = dp
     hybrid.scheduler_config.max_num_seqs = limit
@@ -77,7 +77,7 @@ def test_other_shapes(hybrid, monkeypatch):
     assert not wide_logits_batches(8, "cuda", 20480)
 
 
-@pytest.mark.parametrize("dp", [4, 6, 8])
+@pytest.mark.parametrize("dp", [4, 6, 7, 8])
 @pytest.mark.parametrize("k", [4, 5, 6, 7, 8])
 @pytest.mark.parametrize(
     "cap", [8, 9, 10, 12, 13, 15, 16, 17, 24, 32, 33, 40, 48, 64, 65]
@@ -88,10 +88,10 @@ def test_extra_logit_rows(hybrid, dp, k, cap):
     hybrid.scheduler_config.max_num_seqs = cap
     for draft in (False, True):
         batches: tuple[int, ...] = ()
-        if k == 5 and dp != 4:
-            batches = (13, 14, 15, 16)
-        elif k == 5 and cap in (24, 32, 40, 48, 64):
+        if k == 5 and cap in compact_seats(dp, k):
             batches = tuple(range(13, 65))
+        elif k == 5 and dp != 4:
+            batches = (13, 14, 15, 16)
         elif k == 7 and (dp == 6 or cap in compact_seats(dp, k)):
             batches = tuple(range(10, 33 if dp == 4 else 17))
         rows = wide_logits_rows(8, "cuda", 20480, draft=draft)
@@ -116,7 +116,7 @@ def test_small_seats(hybrid, monkeypatch, k, small):
         assert small_seats(k) == ()
 
 
-@pytest.mark.parametrize("dp", [4, 6, 8])
+@pytest.mark.parametrize("dp", [4, 6, 7, 8])
 @pytest.mark.parametrize("k", [5, 6, 7])
 @pytest.mark.parametrize(
     "cap", [9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48, 50, 64]
@@ -126,11 +126,11 @@ def test_hybrid_context_rows(hybrid, dp, k, cap):
     hybrid.speculative_config.num_speculative_tokens = k
     hybrid.scheduler_config.max_num_seqs = cap
     expected: tuple[int, ...] = ()
-    if k == 5 and dp == 6:
-        expected = (84, 90, 96)
-    elif k == 5 and dp == 4 and cap in (24, 32, 40, 48, 64):
+    if k == 5 and dp in (4, 6) and cap in compact_seats(dp, k):
         expected = tuple(range(84, 385, 6))
-    elif k == 7 and (dp == 6 or dp == 4 and cap in (16, 24, 32)):
+    elif k == 5 and dp in (6, 7):
+        expected = (84, 90, 96)
+    elif k == 7 and (dp == 6 or dp != 8 and cap in compact_seats(dp, k)):
         expected = tuple(range(88, 257 if dp == 4 else 129, 8))
     assert hybrid_context_rows(8, "cuda", 20480) == tuple(
         n for n in expected if n <= (k + 1) * cap

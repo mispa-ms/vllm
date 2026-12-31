@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import weakref
 from collections.abc import Generator
 from dataclasses import dataclass
 from functools import partial
@@ -78,6 +79,37 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
     assert dispatch.call_args.kwargs["max_query_len"] == expected_bound
 
 
+def _idle_dp_step(monkeypatch, padded_desc, max_model_len, max_num_reqs, **attrs):
+    """A runner and the step of an idle DP rank, padded to `padded_desc`."""
+    runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        dp_size=1,
+        dcp_size=1,
+        max_model_len=max_model_len,
+        max_num_reqs=max_num_reqs,
+        input_buffers=InputBuffers(
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=padded_desc.num_tokens,
+            device=torch.device("cpu"),
+        ),
+        **attrs,
+    )
+    runner.gather_batch_req_state.return_value = (None, 1)
+    runner._execute_model_tail = partial(GPUModelRunner._execute_model_tail, runner)
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(return_value=(padded_desc, None)),
+    )
+    # What GPUWorker.execute_dummy_batch schedules: one request, one token.
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"_dummy_req_0": 1}
+    scheduler_output.total_num_scheduled_tokens = 1
+    return runner, scheduler_output
+
+
 class _StopAfterDummyBatch(Exception):
     pass
 
@@ -99,19 +131,15 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     """An idle DP rank schedules one dummy request, which the DP sync pads to
     the token count its peers agreed on. Kept as one request past
     max_model_len, its attention reads past its block-table row."""
-    runner = Mock(
-        lora_config=None,
-        is_encoder_decoder=False,
-        pcp_manager=None,
-        max_model_len=max_model_len,
-        max_num_reqs=max_num_reqs,
-        input_buffers=InputBuffers(
-            max_num_reqs=max_num_reqs,
-            max_num_tokens=padded_tokens,
-            device=torch.device("cpu"),
+    # A PIECEWISE descriptor leaves num_reqs to the caller.
+    runner, scheduler_output = _idle_dp_step(
+        monkeypatch,
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=padded_tokens, num_reqs=None
         ),
+        max_model_len,
+        max_num_reqs,
     )
-    runner.gather_batch_req_state.return_value = (None, 1)
     dummy_batches = []
 
     def stop(input_batch, *args):
@@ -119,20 +147,6 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
         raise _StopAfterDummyBatch
 
     runner.prepare_dummy_attn.side_effect = stop
-    # A PIECEWISE descriptor leaves num_reqs to the caller.
-    padded_desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=padded_tokens, num_reqs=None
-    )
-    monkeypatch.setattr(
-        model_runner_module,
-        "dispatch_cg_and_sync_dp",
-        Mock(return_value=(padded_desc, None)),
-    )
-    # What GPUWorker.execute_dummy_batch schedules: one request, one token.
-    scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.num_scheduled_tokens = {"_dummy_req_0": 1}
-    scheduler_output.total_num_scheduled_tokens = 1
-
     with pytest.raises(_StopAfterDummyBatch):
         GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True)
 
@@ -141,6 +155,39 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     assert sum(seq_lens) == padded_tokens
     assert max(seq_lens) <= max(max_model_len, -(-padded_tokens // max_num_reqs))
     assert batch.num_reqs == len(seq_lens) == expected_num_reqs
+
+
+def test_dummy_batch_outlives_its_step_with_step_prep_overlap(monkeypatch):
+    """One DP rank is busy, the others run dummy batches: the next step's preparation
+    allocates on its own stream while the main stream still indexes with the dummy
+    batch's tensors, so their memory must not be free yet."""
+    padded_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=1
+    )
+    runner, scheduler_output = _idle_dp_step(
+        monkeypatch,
+        padded_desc,
+        1024,
+        8,
+        _prep_overlap=True,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+        uses_inputs_embeds=False,
+        use_aux_hidden_state_outputs=False,
+        _drs_capturing=False,
+        decode_query_len=8,
+    )
+    runner.prepare_dummy_attn.return_value = ((), ())
+    runner.model_state.prepare_inputs.return_value = {}
+    runner.cudagraph_manager = Mock(_moon_graph=None)
+    runner.cudagraph_manager.run_fullgraph.return_value = torch.empty(8, 4)
+
+    GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True)
+    indices = weakref.ref(runner.execute_model_state.input_batch.logits_indices)
+    # `_dummy_run` takes the state and returns; drop also what the mocks recorded.
+    runner.execute_model_state = None
+    runner.reset_mock()
+
+    assert indices() is not None
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):

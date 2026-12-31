@@ -45,6 +45,7 @@ from .....helpers.iket_compat import iket
 from .....helpers.ptx_helpers import (
     cp_async_bulk_s2g,
     cp_reduce_async_bulk_add_bf16_s2g,
+    plus_zero_bf16x2,
     cvt_f32_to_fp8_to_f32,
     movmatrix_b16,
     red_add_relaxed_sys_v2_bf16x2,
@@ -892,6 +893,8 @@ class SharedEpilogueBindings:
     epi_args: GatedActEpilogueArgs
     tma_atom_fc2_output: Optional[cute.CopyAtom] = None  # set when the shared FC2 takes the TMA store
     fc2_tma_output: Optional[cute.Tensor] = None  # token-major (token, N_s, 1) view for that store
+    tray_base: Optional[cutlass.Int32] = None
+    tiles_per_rank: int = 14
 
     def __post_init__(self) -> None:
         if self.base.communication_enabled:
@@ -1059,6 +1062,11 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
         self.fc2_use_bulk = impl_desc["fc2_use_bulk"]
         self.communication_enabled = impl_desc["communication_enabled"]
+        # The shared expert has the epilogue without the MoE exchange.
+        self.pushes_shared_slots = (
+            not self.communication_enabled
+            and _environment.get("TLLM_K31_L6_FUSED_SHARED_SLOTS", "0") == "1"
+        )
         self.fc1_epi_flag_batch = impl_desc["fc1_epi_flag_batch"]
         self.fc2_epi_flag_batch = impl_desc["fc2_epi_flag_batch"]
         self.token_back_ready_granularity = impl_desc.get("token_back_ready_granularity", "expert")
@@ -1288,9 +1296,14 @@ class SwapABGatedActEpilogue(KernelComponent):
         stage_stride = self._EpilogueTokenTileSize * self._EpilogueFc2HiddenTileSize
         wire_dtype = self.combine_format.act_dtype
         if wire_dtype is cutlass.BFloat16:
-            shape = ((32, 2), (64, 2), n_stages)
-            stride = ((64, 2048), (1, 4096), stage_stride if n_stages > 1 else 0)
-            swizzle = (3, 4, 3)
+            if self.pushes_shared_slots:
+                shape = (self._EpilogueTokenTileSize, self._EpilogueFc2HiddenTileSize, n_stages)
+                stride = (self._EpilogueFc2HiddenTileSize, 1, stage_stride if n_stages > 1 else 0)
+                swizzle = (0, 4, 3)
+            else:
+                shape = ((32, 2), (64, 2), n_stages)
+                stride = ((64, 2048), (1, 4096), stage_stride if n_stages > 1 else 0)
+                swizzle = (3, 4, 3)
         elif wire_dtype.width == 8:
             shape = ((32, 2), 128, n_stages)
             stride = ((128, 4096), 1, stage_stride if n_stages > 1 else 0)
@@ -1471,8 +1484,10 @@ class SwapABGatedActEpilogue(KernelComponent):
                     None,
                     None,
                     None,
-                    None,
+                    peer_rank_ptr_mapper,
                     shared.epi_args,
+                    tray_base=shared.tray_base,
+                    tiles_per_rank=shared.tiles_per_rank,
                 )
             }
         fc1_epi = SwapABFc1Epilogue(
@@ -2591,9 +2606,13 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         optional_epi_args: GatedActEpilogueArgs,
         shared_target: Optional["SwapABFc2Epilogue"] = None,
         kernel_extension: Optional[BlockScaledSwapAbFc12Extension] = None,
+        tray_base: Optional[cutlass.Int32] = None,
+        tiles_per_rank: int = 14,
     ):
         self.base = base
         self.shared_target = shared_target
+        self.tray_base = tray_base
+        self.tiles_per_rank = int(tiles_per_rank)
         # Resolves the rows of an expert in the pools: the FC2 bias reads its scores through it.
         self.kernel_extension = kernel_extension
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
@@ -3554,6 +3573,11 @@ def fc2_tma_store_function(
     ):
         raise ValueError("FC2 TMA store requires a contiguous two-token by 32-hidden register fragment.")
 
+    if cutlass.const_expr(epi.pushes_shared_slots):
+        # The owner polls its slots for a -0.0 pair, so none is sent.
+        pairs = cute.recast_tensor(data_subtile, cutlass.Int32)
+        for i in cutlass.range_constexpr(cute.size(pairs)):
+            pairs[i] = plus_zero_bf16x2(pairs[i])
     stage_idx = epilogue_iter_idx % cutlass.Int32(epi.fc2_tma_stages)
     smem_stage = epi.smem_tensor[None, None, stage_idx]
     store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), data_subtile.element_type, num_bits_per_copy=128)
@@ -3570,28 +3594,48 @@ def fc2_tma_store_function(
         + work_tile_info.tile_n_idx * cutlass.Int32(epi.cta_tile_n)
         + subtile_idx * cutlass.Int32(epi._EpilogueTokenTileSize)
     ) // cutlass.Int32(epi._EpilogueTokenTileSize)
-    tiled_output = cute.flat_divide(epi.fc2_tma_output, (epi._EpilogueTokenTileSize, epi._EpilogueFc2HiddenTileSize))
-    gmem_subtile = tiled_output[None, None, token_tile_idx, work_tile_info.tile_m_idx, 0]
-    tma_smem_src, tma_gmem_dst = cpasync.tma_partition(
-        epi.tma_atom_fc2_output,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(smem_stage, 0, 2),
-        cute.group_modes(gmem_subtile, 0, 2),
-    )
-
     epilogue_barrier = epi._warpgroup_sync_barrier(epi.warpgroup_idx)
-    reads_in_flight = epi.fc2_tma_stages - 1
-    if cutlass.const_expr(epi.two_epilogue_warpgroups and epi.fc2_tma_stages > 1):
-        # Subtile parity gives each warpgroup every other stage, so it reuses one after fc2_tma_stages // 2 stores.
-        reads_in_flight = epi.fc2_tma_stages // 2 - 1
-    cute.arch.fence_proxy("async.shared", space="cta")
-    epilogue_barrier.arrive_and_wait()
-    if epi.warp_idx == cutlass.Int32(0):
-        cute.copy(epi.tma_atom_fc2_output, tma_smem_src, tma_gmem_dst)
-        cute.arch.cp_async_bulk_commit_group()
-        cute.arch.cp_async_bulk_wait_group(reads_in_flight, read=True)
-    epilogue_barrier.arrive_and_wait()
+    if cutlass.const_expr(epi.pushes_shared_slots):
+        cute.arch.fence_proxy("async.shared", space="cta")
+        epilogue_barrier.arrive_and_wait()
+        # Each TP rank contributes one 128-column fragment per tile, in its own slot of
+        # the peer: rows of 896 columns.
+        if epi.tidx < cutlass.Int32(64):
+            if subtile_idx * cutlass.Int32(64) + epi.tidx < work_tile_info.valid_tokens_in_cta_tile:
+                row = token_tile_idx * cutlass.Int32(64) + epi.tidx
+                block = work_tile_info.tile_m_idx
+                peer = block // cutlass.Int32(7)
+                col = (block - peer * cutlass.Int32(7)) * cutlass.Int32(128)
+                base = epi.fc2_output.iterator.toint()
+                offset = cutlass.Int64((row * cutlass.Int32(896) + col) * cutlass.Int32(2))
+                addr = epi.peer_rank_ptr_mapper.map(base, epi.tray_base + peer, offset)
+                dst = cute.make_ptr(cutlass.BFloat16, addr, cute.AddressSpace.gmem)
+                src = cute.slice_(smem_stage, (epi.tidx, None))
+                cp_async_bulk_s2g(dst, src.iterator, cutlass.Int32(256))
+                cute.arch.cp_async_bulk_commit_group()
+                cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+        epilogue_barrier.arrive_and_wait()
+    else:
+        tiled_output = cute.flat_divide(epi.fc2_tma_output, (epi._EpilogueTokenTileSize, epi._EpilogueFc2HiddenTileSize))
+        gmem_subtile = tiled_output[None, None, token_tile_idx, work_tile_info.tile_m_idx, 0]
+        tma_smem_src, tma_gmem_dst = cpasync.tma_partition(
+            epi.tma_atom_fc2_output,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(smem_stage, 0, 2),
+            cute.group_modes(gmem_subtile, 0, 2),
+        )
+        reads_in_flight = epi.fc2_tma_stages - 1
+        if cutlass.const_expr(epi.two_epilogue_warpgroups and epi.fc2_tma_stages > 1):
+            # Subtile parity gives each warpgroup every other stage, so it reuses one after fc2_tma_stages // 2 stores.
+            reads_in_flight = epi.fc2_tma_stages // 2 - 1
+        cute.arch.fence_proxy("async.shared", space="cta")
+        epilogue_barrier.arrive_and_wait()
+        if epi.warp_idx == cutlass.Int32(0):
+            cute.copy(epi.tma_atom_fc2_output, tma_smem_src, tma_gmem_dst)
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(reads_in_flight, read=True)
+        epilogue_barrier.arrive_and_wait()
 
 
 @cute.jit

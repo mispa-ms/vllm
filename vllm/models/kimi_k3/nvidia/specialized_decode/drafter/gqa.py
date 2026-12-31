@@ -25,6 +25,7 @@ import torch
 import triton
 import triton.language as tl
 
+from vllm import envs
 from vllm.compilation.decorators import ignore_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_dspark import (
@@ -357,7 +358,9 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             spec.vllm_config.speculative_config, "target_parallel_config", None
         )
         if (
-            spec.num_speculative_steps != 5
+            envs.K31_DRF_MARKOV_ONE
+            or envs.K31_HYB_SPEC_FUSED
+            or spec.num_speculative_steps != 5
             or pc is None
             or pc.data_parallel_size != 1
             or pc.enable_expert_parallel
@@ -365,9 +368,17 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             or pc.decode_context_parallel_size != 8
             or pc.pipeline_parallel_size != 1
         ):
-            return Qwen3DSparkForCausalLM.prepare_markov_cache(self, spec, target_model)
+            Qwen3DSparkForCausalLM.prepare_markov_cache(self, spec, target_model)
+            if envs.K31_HYB_SPEC_FUSED and not getattr(spec, "_markov_publisher", None):
+                raise ValueError(
+                    "K31_HYB_SPEC_FUSED needs the hybrid TP8 decode and multicast"
+                )
+            if envs.K31_DRF_MARKOV_ONE:
+                from .markov_one import prepare
 
-        from vllm import envs
+                prepare(spec, self)
+            return
+
         from vllm.logger import init_logger
 
         from .markov import _small_dcp8, why_not
@@ -423,6 +434,8 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         _after_loading(self)
+        if (one := getattr(self, "_markov_one", None)) is not None:
+            one.fill()
 
 
 def _gathered_fc(fc, prefix: str):

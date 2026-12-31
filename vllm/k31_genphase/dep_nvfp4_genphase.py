@@ -240,8 +240,10 @@ class _K31CoalescedSfGatedActEpilogue(_SwapABGatedActEpilogue):
                     None,
                     None,
                     None,
-                    None,
+                    peer_rank_ptr_mapper,
                     shared.epi_args,
+                    tray_base=shared.tray_base,
+                    tiles_per_rank=shared.tiles_per_rank,
                 )
             }
         fc1_epi = _K31CoalescedSfFc1Epilogue(
@@ -449,6 +451,13 @@ class _GenphaseE4Mainloop:
         trigger_dependents_when_drained: bool = False,
         progress_mbarrier=None,
         weight_bases=None,
+        shared_fc1_tma_a_tensor=None,
+        shared_fc1_tma_a_atom=None,
+        shared_fc1_tma_sfa_tensor=None,
+        shared_fc1_tma_sfa_atom=None,
+        shared_fc2_tma_a_atom=None,
+        shared_fc2_tma_sfa_atom=None,
+        shared_kernel_extension=None,
         **unused,
     ) -> None:
         multicast_mask = None
@@ -459,42 +468,83 @@ class _GenphaseE4Mainloop:
         a_cta_layout = cute.make_layout(cute.slice_(self.cluster_layout_vmnk, (0, 0, None, 0)).shape)
         fc1_a_exec_atom = make_executable_tma_atom_or_pair(fc1_tma_a_atom)
         fc2_a_exec_atom = make_executable_tma_atom_or_pair(fc2_tma_a_atom)
+        if cutlass.const_expr(self.mainloop.heterogeneous_shared):
+            shared_fc1_a_exec_atom = make_executable_tma_atom_or_pair(shared_fc1_tma_a_atom)
+            shared_fc1_sfa_exec_atom = make_executable_tma_atom_or_pair(shared_fc1_tma_sfa_atom)
+            shared_fc2_a_exec_atom = make_executable_tma_atom_or_pair(shared_fc2_tma_a_atom)
+            shared_fc2_sfa_exec_atom = make_executable_tma_atom_or_pair(shared_fc2_tma_sfa_atom)
 
+        _epdl: cutlass.Constexpr[int] = int(getattr(self.mainloop, "early_pdl", 0))
+        pdl_fired = Int32(0)
+        if cutlass.const_expr(trigger_dependents_when_drained and _epdl == 2):
+            cute.arch.griddepcontrol_launch_dependents()
+            pdl_fired = Int32(1)
         work_tile = sched_consumer.consume_work()
         if cutlass.const_expr(progress_mbarrier is not None):
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(progress_mbarrier)
         while work_tile.is_valid_tile:
             phase = work_tile.phase
-            if phase == Int32(BlockPhase.Linear1):
+            if cutlass.const_expr(self.mainloop.heterogeneous_shared):
+                if self.mainloop._is_shared_phase(phase):
+                    shared_kind = (
+                        self.mainloop.shared_tiled_mma,
+                        self.mainloop.shared_mma_tiler_mnk,
+                        shared_fc1_tma_a_tensor,
+                        shared_fc1_tma_a_atom,
+                        shared_fc1_tma_sfa_tensor,
+                        shared_fc1_tma_sfa_atom,
+                        self.mainloop.shared_a_smem_tensor,
+                        self.mainloop.shared_sfa_smem_tensor,
+                        shared_kernel_extension,
+                    )
+                    ab_pipeline_state = self.mainloop._issue_tma_a_tile(
+                        shared_kind,
+                        self.mainloop._select_shared_phase(phase, shared_fc1_a_exec_atom, shared_fc2_a_exec_atom),
+                        self.mainloop._select_shared_phase(phase, shared_fc1_sfa_exec_atom, shared_fc2_sfa_exec_atom),
+                        a_cta_layout,
+                        multicast_mask,
+                        work_tile,
+                        self.mainloop._phase_k_tile_count(phase),
+                        ab_pipeline,
+                        ab_pipeline_state,
+                        Int32(self.mainloop.shared_weight_tx_count),
+                    )
+                elif phase == Int32(BlockPhase.Linear1):
+                    ab_pipeline_state = self._load_e4_tile(
+                        work_tile, fc1_tma_a_tensor, fc1_tma_a_atom, fc1_a_exec_atom,
+                        fc1_tma_sfa_tensor, a_cta_layout, multicast_mask,
+                        self.intermediate_gateup_size, self.hidden_size,
+                        ab_pipeline, ab_pipeline_state, kernel_extension,
+                    )
+                else:
+                    if cutlass.const_expr(trigger_dependents_when_drained and _epdl == 1):
+                        if pdl_fired == Int32(0):
+                            cute.arch.griddepcontrol_launch_dependents()
+                            pdl_fired = Int32(1)
+                    ab_pipeline_state = self._load_e4_tile(
+                        work_tile, fc2_tma_a_tensor, fc2_tma_a_atom, fc2_a_exec_atom,
+                        fc2_tma_sfa_tensor, a_cta_layout, multicast_mask,
+                        self.hidden_size, self.intermediate_gateup_size // 2,
+                        ab_pipeline, ab_pipeline_state, kernel_extension,
+                    )
+            elif phase == Int32(BlockPhase.Linear1):
                 ab_pipeline_state = self._load_e4_tile(
-                    work_tile,
-                    fc1_tma_a_tensor,
-                    fc1_tma_a_atom,
-                    fc1_a_exec_atom,
-                    fc1_tma_sfa_tensor,
-                    a_cta_layout,
-                    multicast_mask,
-                    self.intermediate_gateup_size,
-                    self.hidden_size,
-                    ab_pipeline,
-                    ab_pipeline_state,
-                    kernel_extension,
+                    work_tile, fc1_tma_a_tensor, fc1_tma_a_atom, fc1_a_exec_atom,
+                    fc1_tma_sfa_tensor, a_cta_layout, multicast_mask,
+                    self.intermediate_gateup_size, self.hidden_size,
+                    ab_pipeline, ab_pipeline_state, kernel_extension,
                 )
             else:
+                if cutlass.const_expr(trigger_dependents_when_drained and _epdl == 1):
+                    if pdl_fired == Int32(0):
+                        cute.arch.griddepcontrol_launch_dependents()
+                        pdl_fired = Int32(1)
                 ab_pipeline_state = self._load_e4_tile(
-                    work_tile,
-                    fc2_tma_a_tensor,
-                    fc2_tma_a_atom,
-                    fc2_a_exec_atom,
-                    fc2_tma_sfa_tensor,
-                    a_cta_layout,
-                    multicast_mask,
-                    self.hidden_size,
-                    self.intermediate_gateup_size // 2,
-                    ab_pipeline,
-                    ab_pipeline_state,
-                    kernel_extension,
+                    work_tile, fc2_tma_a_tensor, fc2_tma_a_atom, fc2_a_exec_atom,
+                    fc2_tma_sfa_tensor, a_cta_layout, multicast_mask,
+                    self.hidden_size, self.intermediate_gateup_size // 2,
+                    ab_pipeline, ab_pipeline_state, kernel_extension,
                 )
             work_tile = sched_consumer.consume_work()
             if cutlass.const_expr(progress_mbarrier is not None):
@@ -502,7 +552,11 @@ class _GenphaseE4Mainloop:
                     cute.arch.mbarrier_arrive(progress_mbarrier)
 
         if cutlass.const_expr(trigger_dependents_when_drained):
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(_epdl > 0):
+                if pdl_fired == Int32(0):
+                    cute.arch.griddepcontrol_launch_dependents()
+            else:
+                cute.arch.griddepcontrol_launch_dependents()
         ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit
@@ -675,7 +729,8 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
         if self._rms_norm:
             if self.reduce_topk_in_kernel:
                 raise ValueError("rms_norm requires reduce_topk_in_kernel=False.")
-            _tr_c = int(_environment.get("TLLM_K31_MEGAMOE_TR_CLUSTER", "0"))
+            _w6_trc_raw = _environment.get("TLLM_K31_L6_W6_NEON_TR_CLUSTER", "").strip()
+            _tr_c = int(_w6_trc_raw) if _w6_trc_raw not in ("", "0") else int(_environment.get("TLLM_K31_MEGAMOE_TR_CLUSTER", "0"))
             _tr_o = _environment.get("TLLM_K31_MEGAMOE_TR_OUTLIVE", "0").strip() == "1"
             self._tr_cluster = _tr_c
             self._tr_outlive = _tr_o
@@ -689,10 +744,11 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
                     self.topk,
                     num_experts=self.adaptive_route_experts or self.expert_count,
                     rms_cluster=(_tr_c if _tr_c > 0 else 2),
-                    outlive_producer=self.shared_expert or _tr_o,
+                    outlive_producer=_tr_o,
                     early_pdl=True,
                     use_multicast_push=True,
                     l6_fast=True,
+                    wait_producer_before_mcast=bool(self.shared_expert),
                 )
             else:
                 self._topk_reduce = TopkReduce(
@@ -928,6 +984,21 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
             n += "_t4skipf"
         if self._w2d_kw > 0:
             n += f"_w2dk{self._w2d_kw}"
+        if int(getattr(self.token_comm, "w5_pf_ctas", 0)) > 0:
+            n += (
+                f"_w5tcpf{int(self.token_comm.w5_pf_ctas)}m{int(self.token_comm.w5_pf_mb)}"
+                f"s{int(self.token_comm.w5_pf_sf_all)}h{int(self.token_comm.w5_pf_shared)}"
+                f"e{int(self.token_comm.w5_pf_early_exit)}w{int(self.token_comm.w5_pf_warps)}"
+                f"c{int(self.token_comm.w5_pf_chunk_bytes) >> 10}"
+            )
+            if getattr(self.token_comm, "w6_pf_stripe", False):
+                n += "_w6str14"
+            if int(getattr(self.token_comm, "w6_pf_order", 0)) != 0:
+                n += f"_w6ord{int(self.token_comm.w6_pf_order)}"
+            if int(getattr(self.token_comm, "w6_pf_poll_mask", -1)) >= 0:
+                n += f"_w6pm{int(self.token_comm.w6_pf_poll_mask)}"
+        if getattr(self, "_w6_ptx_o3", False):
+            n += "_w6o3"
         return n
 
     @cute.jit
@@ -954,6 +1025,13 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
         t3b_lat_mc: Optional[cutlass.Int64] = None,
         t3b_m_own: Optional[cutlass.Int32] = None,
         t3b_tp_rank: Optional[cutlass.Int32] = None,
+        shared_activation: Optional[cute.Tensor] = None,
+        shared_activation_sf: Optional[cute.Tensor] = None,
+        shared_fc1_weight: Optional[cute.Tensor] = None,
+        shared_fc1_weight_sf: Optional[cute.Tensor] = None,
+        shared_fc2_weight: Optional[cute.Tensor] = None,
+        shared_fc2_weight_sf: Optional[cute.Tensor] = None,
+        shared_output: Optional[cute.Tensor] = None,
     ) -> None:
         if cutlass.const_expr(self._wsf_e4):
             fc1_sf_view = cute.make_tensor(
@@ -986,9 +1064,31 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
                 fc1_alpha=fc1_alpha,
                 fc2_alpha=fc2_alpha,
                 fc1_norm_const=fc1_norm_const,
+                shared_activation=shared_activation,
+                shared_activation_sf=shared_activation_sf,
+                shared_fc1_weight=shared_fc1_weight,
+                shared_fc1_weight_sf=shared_fc1_weight_sf,
+                shared_fc2_weight=shared_fc2_weight,
+                shared_fc2_weight_sf=shared_fc2_weight_sf,
+                shared_output=shared_output,
             )
             return
 
+        orig_tc = self.token_comm
+        if cutlass.const_expr(int(getattr(orig_tc, "w5_pf_ctas", 0)) > 0):
+            _fc1_tb = int(self.local_expert_count * self.intermediate_gateup_size * self.hidden_size * int(self.a_dtype.width) // 8)
+            _w1_b = min(int(getattr(orig_tc, "w5_pf_mb", 64)) << 20, _fc1_tb)
+            _sf1_tb = int(self.local_expert_count * (self.intermediate_gateup_size // 128) * (128 * round_up(self.hidden_size // self.sf_vec_size, 4) // 4)) if self._wsf_e4 else (_fc1_tb // 8)
+            _sf2_tb = int(self.local_expert_count * (self.hidden_size // 128) * (128 * round_up((self.intermediate_gateup_size // 2) // self.sf_vec_size, 4) // 4)) if self._wsf_e4 else (_fc1_tb // 16)
+            _sh1_p = Int64(shared_fc1_weight.iterator.toint()) if (self.shared_expert and shared_fc1_weight is not None) else Int64(0)
+            _sh1_b = Int32(min(32 << 20, int(self.shared_intermediate_gateup_size * self.shared_hidden_size))) if (self.shared_expert and shared_fc1_weight is not None) else Int32(0)
+            _sh2_p = Int64(shared_fc2_weight.iterator.toint()) if (self.shared_expert and shared_fc2_weight is not None) else Int64(0)
+            _sh2_b = Int32(min(16 << 20, int(self.shared_output_size * (self.shared_intermediate_gateup_size // 2)))) if (self.shared_expert and shared_fc2_weight is not None) else Int32(0)
+            _w5_tup = (Int64(fc1_weight.iterator.toint()), Int64(fc1_weight_sf.iterator.toint()), Int64(fc2_weight_sf.iterator.toint()), _sh1_p, _sh2_p, Int32(_w1_b), Int32(_sf1_tb), Int32(_sf2_tb), _sh1_b, _sh2_b)
+            class _R4BoundTC:
+                def __getattr__(self_tc, a): return getattr(orig_tc, a)
+                def launch(self_tc, *la, **lk): return orig_tc.launch(*la, w5_pf_args=_w5_tup, **lk)
+            self.token_comm = _R4BoundTC()
         orig_tr = self._topk_reduce
 
         t3b_mcast_flag = self._t3b_mcast
@@ -1040,8 +1140,16 @@ class K31GenphaseMegaMoEKernel(BlockScaledSwapAbGenphaseMoeKernel):
             fc1_alpha=fc1_alpha,
             fc2_alpha=fc2_alpha,
             fc1_norm_const=fc1_norm_const,
+            shared_activation=shared_activation,
+            shared_activation_sf=shared_activation_sf,
+            shared_fc1_weight=shared_fc1_weight,
+            shared_fc1_weight_sf=shared_fc1_weight_sf,
+            shared_fc2_weight=shared_fc2_weight,
+            shared_fc2_weight_sf=shared_fc2_weight_sf,
+            shared_output=shared_output,
         )
         self._topk_reduce = orig_tr
+        self.token_comm = orig_tc
 
     @cute.jit
     def launch_deferred_t3b_reduce(
@@ -1091,6 +1199,12 @@ def build_k31_genphase_kernel(
     rms_norm: bool = False,
     blind_pf_shifted: bool = False,
     t3b_mcast: bool = False,
+    shared_expert: bool = False,
+    shared_max_tokens: Optional[int] = None,
+    shared_hidden: int = 7168,
+    shared_gateup: int = 3072,
+    shared_output: int = 7168,
+    shared_act_sf_kmajor: bool = False,
 ) -> K31GenphaseMegaMoEKernel:
     """Construct K3.1 SM103 Blackwell Gen-Phase MegaMoE kernel with proven EP32 GB300 settings."""
     from vllm.k31_genphase.support import _SF_PADDING_BLOCK
@@ -1100,7 +1214,7 @@ def build_k31_genphase_kernel(
         GenphaseTokenComm,
     )
 
-    is_ep64 = world_size >= 64
+    is_ep64 = world_size >= 56
     t4_master = _environment.get("TLLM_K31_T4_DEP_MEGAMOE_OPT", "0").strip() == "1"
     t4_high_batch = (
         hidden == 3584
@@ -1153,6 +1267,12 @@ def build_k31_genphase_kernel(
     BlockScaledSwapAbFc12MainloopGenSpecialized.dynamic_token_tx = True
     BlockScaledSwapAbFc12MainloopGenSpecialized.weight_cache_policy = 0x12F0000000000000
     BlockScaledSwapAbFc12MainloopGenSpecialized.tile_prefetch_mask = 0
+    BlockScaledSwapAbFc12MainloopGenSpecialized.early_pdl = int(_environment.get("MEGA_GENPHASE_EARLY_PDL", "0"))
+    BlockScaledSwapAbGenphaseMoeKernel.fast_tail = _environment.get("MEGA_GENPHASE_FAST_TAIL", "0").strip() == "1"
+    BlockScaledSwapAbGenphaseMoeKernel.relaxed_cluster_barrier = _environment.get("MEGA_GENPHASE_RELAXED_CBAR", "0").strip() == "1"
+    BlockScaledSwapAbGenphaseMoeKernel.late_pf_skip = _environment.get("MEGA_GENPHASE_LATE_PF_SKIP", "0").strip() == "1"
+    if "MEGA_GENPHASE_L2PF_MB" in _environment and "TLLM_K31_MEGAMOE_GENPHASE_L2PF_MB" not in _environment:
+        l2pf_mb = int(_environment["MEGA_GENPHASE_L2PF_MB"].strip())
     BlockScaledSwapAbGenphaseMoeKernel.l2_prefetch_budget_bytes = l2pf_mb << 20
     BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_bytes = blind_mb << 20
     _attn_pf_on = bool(blind_pf_shifted) and (
@@ -1177,46 +1297,151 @@ def build_k31_genphase_kernel(
     BlockScaledSwapAbGenphaseMoeKernel.early_cluster_barrier = early_cbar
     BlockScaledSwapAbGenphaseMoeKernel.prefetch_early = True
     BlockScaledSwapAbGenphaseMoeKernel.other_warp_register_count = other_regs
-    BlockScaledSwapAbGenphaseMoeKernel.pusher_cta_count = pushers
-    GenphaseTokenComm.sf_pusher_cta_count = sf_pushers
+    _prev_cls_pushers = BlockScaledSwapAbGenphaseMoeKernel.pusher_cta_count
+    _prev_cls_sf_pushers = GenphaseTokenComm.sf_pusher_cta_count
+    _prev_cls_pusher_stripe = GenphaseTokenComm.pusher_stripe_ctas
+    _prev_cls_blind_waves = BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_waves
+    _prev_cls_blind_wave_ns = BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_wave_ns
+    _prev_cls_other_regs = BlockScaledSwapAbGenphaseMoeKernel.other_warp_register_count
+    _prev_cls_tc_v3 = {
+        attr: getattr(GenphaseTokenComm, attr)
+        for attr in (
+            "compact_exchange",
+            "par_sort",
+            "fast_helper",
+            "ex_refine_ctas",
+            "late_pdl",
+            "no_tail_sync",
+            "active_peer_bitscan",
+            "ring_rotate_peers",
+            "single_pass_exchange",
+            "peer_split_pushers",
+            "sf_plain_single_publish",
+            "sf_plain_early_refine",
+            "pushers_first",
+            "direct_refine",
+            "plain_refine_parts",
+            "exch_v3",
+            "helper_v3",
+            "compact_smem",
+            "pusher_overlap",
+            "fast_spin",
+        )
+    }
     GenphaseTokenComm.pdl_first = _environment.get("TRTLLM_ENABLE_PDL", "1").strip() != "0"
+
+    def _env_bool(k31_key: str, mega_key: str, default: bool = False) -> bool:
+        if k31_key in _environment:
+            return _environment[k31_key].strip() == "1"
+        if mega_key in _environment:
+            return _environment[mega_key].strip() == "1"
+        return default
+
+    def _env_int(k31_key: str, mega_key: str, default: int) -> int:
+        if k31_key in _environment and _environment[k31_key].strip():
+            return int(_environment[k31_key].strip())
+        if mega_key in _environment and _environment[mega_key].strip():
+            return int(_environment[mega_key].strip())
+        return default
+
+    # Explicit MEGA_GENPHASE_* overrides for TokenComm v3 + BW62 (strictly default-OFF;
+    # TLLM_K31_MEGAMOE_GENPHASE_PUSHERS/SF_PUSHERS take precedence).
+    if "MEGA_GENPHASE_SF_PLAIN" in _environment and "TLLM_K31_L6_GP_SF_PLAIN" not in _environment:
+        sf_plain = _environment["MEGA_GENPHASE_SF_PLAIN"].strip() == "1"
+    if "MEGA_GENPHASE_EARLY_PUB" in _environment and "TLLM_K31_L6_TC_EARLY_PUB" not in _environment:
+        early_pub = _environment["MEGA_GENPHASE_EARLY_PUB"].strip() == "1"
+    if (
+        "MEGA_GENPHASE_PUSHERS" in _environment
+        and "TLLM_K31_T4_DEP_PUSHERS" not in _environment
+        and "TLLM_K31_MEGAMOE_GENPHASE_PUSHERS" not in _environment
+    ):
+        pushers = int(_environment["MEGA_GENPHASE_PUSHERS"].strip())
+    if (
+        "MEGA_GENPHASE_SF_PUSHERS" in _environment
+        and "TLLM_K31_T4_DEP_SF_PUSHERS" not in _environment
+        and "TLLM_K31_MEGAMOE_GENPHASE_SF_PUSHERS" not in _environment
+    ):
+        sf_pushers = int(_environment["MEGA_GENPHASE_SF_PUSHERS"].strip())
+    if "MEGA_GENPHASE_CLAIM_GATE" in _environment and "TLLM_K31_MEGAMOE_GENPHASE_CLAIM_GATE" not in _environment:
+        claim_gate = _environment["MEGA_GENPHASE_CLAIM_GATE"].strip() == "1"
+
     ex_peers_default = "4" if (t4_tc_opt and world_size >= 32) else "1"
-    ex_peers = int(_environment.get("TLLM_K31_T4_DEP_EX_PEERS", _environment.get("TLLM_K31_MEGAMOE_GENPHASE_EXCHANGE_PEERS", ex_peers_default)) if t4_tc_opt else _environment.get("TLLM_K31_MEGAMOE_GENPHASE_EXCHANGE_PEERS", "1"))
+    _mega_ex = _environment.get("MEGA_GENPHASE_EXCHANGE_PEERS", "").strip()
+    ex_peers = int(
+        _environment.get(
+            "TLLM_K31_T4_DEP_EX_PEERS",
+            _environment.get(
+                "TLLM_K31_MEGAMOE_GENPHASE_EXCHANGE_PEERS",
+                _mega_ex if _mega_ex else ex_peers_default,
+            ),
+        )
+        if t4_tc_opt
+        else _environment.get(
+            "TLLM_K31_MEGAMOE_GENPHASE_EXCHANGE_PEERS",
+            _mega_ex if _mega_ex else "1",
+        )
+    )
     tcw_default = "1" if ex_peers > 1 else "2"
     tcw = int(_environment.get("TLLM_K31_MEGAMOE_GENPHASE_TCW", tcw_default))
+
+    # MR !273 @ 5542002d TokenComm v3 + BW62 knobs (ALL strictly default-OFF)
+    v3_late_pdl = _env_bool("TLLM_K31_MR273_TC_LATE_PDL", "MEGA_GENPHASE_TC_LATE_PDL", False)
+    v3_nts = _env_bool("TLLM_K31_MR273_NO_TAIL_SYNC", "MEGA_GENPHASE_NO_TAIL_SYNC", False)
+    v3_pbs = _env_bool("TLLM_K31_MR273_PEER_BITSCAN", "MEGA_GENPHASE_PEER_BITSCAN", False)
+    v3_rrp = _env_bool("TLLM_K31_MR273_RING_ROTATE", "MEGA_GENPHASE_RING_ROTATE", False)
+    v3_spex = _env_bool("TLLM_K31_MR273_SINGLE_PASS_EXCH", "MEGA_GENPHASE_SINGLE_PASS_EXCH", False)
+    v3_psp = _env_bool("TLLM_K31_MR273_PEER_SPLIT", "MEGA_GENPHASE_PEER_SPLIT", False)
+    v3_sfagg = _env_bool("TLLM_K31_MR273_SF_AGG", "MEGA_GENPHASE_SF_AGG", False)
+    v3_sfer = _env_bool("TLLM_K31_MR273_SF_EARLY_REFINE", "MEGA_GENPHASE_SF_EARLY_REFINE", False)
+    v3_pfirst = _env_bool("TLLM_K31_MR273_PUSHERS_FIRST", "MEGA_GENPHASE_PUSHERS_FIRST", False)
+    v3_dr = _env_int("TLLM_K31_MR273_DIRECT_REFINE", "MEGA_GENPHASE_DIRECT_REFINE", 0)
+    v3_prp = _env_int("TLLM_K31_MR273_PLAIN_REFINE_PARTS", "MEGA_GENPHASE_PLAIN_REFINE_PARTS", 1)
+    v3_exch_v3 = _env_bool("TLLM_K31_MR273_EXCH_V3", "MEGA_GENPHASE_EXCH_V3", False)
+    v3_helper_v3 = _env_bool("TLLM_K31_MR273_HELPER_V3", "MEGA_GENPHASE_HELPER_V3", False)
+    v3_compact_smem = _env_bool("TLLM_K31_MR273_COMPACT_SMEM", "MEGA_GENPHASE_COMPACT_SMEM", False)
+    v3_pusher_overlap = _env_bool("TLLM_K31_MR273_PUSHER_OVERLAP", "MEGA_GENPHASE_PUSHER_OVERLAP", False)
+    v3_fast_spin = _env_bool("TLLM_K31_MR273_FAST_SPIN", "MEGA_GENPHASE_FAST_SPIN", False)
+    v3_blind_waves = _env_int("TLLM_K31_MR273_BLIND_WAVES", "MEGA_GENPHASE_BLIND_WAVES", 0)
+    v3_blind_wave_ns = _env_int("TLLM_K31_MR273_BLIND_WAVE_NS", "MEGA_GENPHASE_BLIND_WAVE_NS", 0)
+    v3_epi_wg = _env_int("TLLM_K31_MR273_EPI_WG", "MEGA_GENPHASE_EPI_WG", 1)
+    v3_epi_pf_mb_raw = _environment.get(
+        "TLLM_K31_MR273_EPI_PF_MB", _environment.get("MEGA_GENPHASE_EPI_PF_MB", "")
+    ).strip()
+    v3_epi_pf_mb = int(v3_epi_pf_mb_raw) if v3_epi_pf_mb_raw else None
+    if v3_epi_wg == 2 and other_regs > 72:
+        other_regs = 72
+        BlockScaledSwapAbGenphaseMoeKernel.other_warp_register_count = other_regs
+
+    # v3_exch_v3 / v3_helper_v3 prerequisites: compact_exchange & par_sort (& fast_helper for helper_v3)
+    v3_compact_ex = _env_bool("TLLM_K31_MEGAMOE_GENPHASE_COMPACT_EXCHANGE", "MEGA_GENPHASE_COMPACT_EXCHANGE", False) or v3_exch_v3 or v3_helper_v3
+    v3_par_sort = _env_bool("TLLM_K31_MEGAMOE_GENPHASE_PAR_SORT", "MEGA_GENPHASE_PAR_SORT", False) or v3_exch_v3 or v3_helper_v3
+    v3_fast_helper = _env_bool("TLLM_K31_MEGAMOE_FAST_HELPER", "MEGA_GENPHASE_FAST_HELPER", False) or v3_helper_v3
+    v3_ex_refine = int(_environment.get("TLLM_K31_MEGAMOE_EX_REFINE", "0"))
+    _pusher_stripe = _env_bool("TLLM_K31_MEGAMOE_GENPHASE_PUSHER_STRIPE", "MEGA_GENPHASE_PUSHER_STRIPE", False)
+
     GenphaseTokenComm.helper_2d_poll = helper_2d
     GenphaseTokenComm.peers_per_exchange_cta = ex_peers
     GenphaseTokenComm.launch_cluster_width = tcw
-    GenphaseTokenComm.compact_exchange = _environment.get("TLLM_K31_MEGAMOE_GENPHASE_COMPACT_EXCHANGE", "0").strip() == "1"
-    GenphaseTokenComm.par_sort = _environment.get("TLLM_K31_MEGAMOE_GENPHASE_PAR_SORT", "0").strip() == "1"
-    GenphaseTokenComm.fast_helper = _environment.get("TLLM_K31_MEGAMOE_FAST_HELPER", "0").strip() == "1"
-    GenphaseTokenComm.ex_refine_ctas = int(_environment.get("TLLM_K31_MEGAMOE_EX_REFINE", "0"))
-    GenphaseTokenComm.pusher_stripe_ctas = _environment.get("TLLM_K31_MEGAMOE_GENPHASE_PUSHER_STRIPE", "0").strip() == "1"
     GenphaseTokenComm.phase_prof = _environment.get("MEGA_GENPHASE_PHASE_PROF", "0").strip() == "1"
     GenphaseTokenComm.early_payload_publish = early_pub
-    # MR !273 (bangyus/cutedsl_megamoe!273, cddba11) strictly default-OFF TokenComm v2 + mainloop/epilogue levers
-    mr273_nts = _environment.get("TLLM_K31_MR273_NO_TAIL_SYNC", _environment.get("MEGA_GENPHASE_NO_TAIL_SYNC", "0")).strip() == "1"
-    mr273_pbs = _environment.get("TLLM_K31_MR273_PEER_BITSCAN", _environment.get("MEGA_GENPHASE_PEER_BITSCAN", "0")).strip() == "1"
-    mr273_rrp = _environment.get("TLLM_K31_MR273_RING_ROTATE", _environment.get("MEGA_GENPHASE_RING_ROTATE", "0")).strip() == "1"
-    mr273_spex = _environment.get("TLLM_K31_MR273_SINGLE_PASS_EXCH", _environment.get("MEGA_GENPHASE_SINGLE_PASS_EXCH", "0")).strip() == "1"
-    mr273_psp = _environment.get("TLLM_K31_MR273_PEER_SPLIT", _environment.get("MEGA_GENPHASE_PEER_SPLIT", "0")).strip() == "1"
-    mr273_sfagg = _environment.get("TLLM_K31_MR273_SF_AGG", _environment.get("MEGA_GENPHASE_SF_AGG", "0")).strip() == "1"
-    mr273_sfer = _environment.get("TLLM_K31_MR273_SF_EARLY_REFINE", _environment.get("MEGA_GENPHASE_SF_EARLY_REFINE", "0")).strip() == "1"
-    mr273_pfirst = _environment.get("TLLM_K31_MR273_PUSHERS_FIRST", _environment.get("MEGA_GENPHASE_PUSHERS_FIRST", "0")).strip() == "1"
-    mr273_epi_wg = int(_environment.get("TLLM_K31_MR273_EPI_WG", "1").strip() or "1")
-    _epf_raw = _environment.get("TLLM_K31_MR273_EPI_PF_MB", "").strip()
-    mr273_epi_pf_mb = int(_epf_raw) if _epf_raw != "" else None
-    _bfc1_raw = _environment.get("TLLM_K31_MR273_BLIND_FC1", "").strip()
-    if _bfc1_raw in ("0", "1"):
-        BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_fc1 = (_bfc1_raw == "1")
-    GenphaseTokenComm.no_tail_sync = mr273_nts
-    GenphaseTokenComm.active_peer_bitscan = mr273_pbs
-    GenphaseTokenComm.ring_rotate_peers = mr273_rrp
-    GenphaseTokenComm.single_pass_exchange = mr273_spex
-    GenphaseTokenComm.peer_split_pushers = mr273_psp
-    GenphaseTokenComm.sf_plain_single_publish = mr273_sfagg
-    GenphaseTokenComm.sf_plain_early_refine = mr273_sfer
-    GenphaseTokenComm.pushers_first = mr273_pfirst
+    if (
+        BlockScaledSwapAbGenphaseMoeKernel.fast_tail
+        or BlockScaledSwapAbGenphaseMoeKernel.relaxed_cluster_barrier
+        or BlockScaledSwapAbGenphaseMoeKernel.late_pf_skip
+        or BlockScaledSwapAbFc12MainloopGenSpecialized.early_pdl > 0
+        or _environment.get("MEGA_GENPHASE_REDUCE_V2", "0").strip() == "1"
+    ):
+        from vllm.k31_genphase.support import logger as _k31_c4_logger
+        _k31_c4_logger.info_once(
+            f"[K31-L6] MR273_c4bb90fb ENGAGED: rv2={_environment.get('MEGA_GENPHASE_REDUCE_V2', '0')} "
+            f"rb={_environment.get('MEGA_GENPHASE_REDUCE_BATCH', '0')} "
+            f"ftail={int(BlockScaledSwapAbGenphaseMoeKernel.fast_tail)} "
+            f"epdl={BlockScaledSwapAbFc12MainloopGenSpecialized.early_pdl} "
+            f"rcbar={int(BlockScaledSwapAbGenphaseMoeKernel.relaxed_cluster_barrier)} "
+            f"lpfs={int(BlockScaledSwapAbGenphaseMoeKernel.late_pf_skip)} "
+            f"l2pf_mb={l2pf_mb} blind_mb={blind_mb} trc={_environment.get('TLLM_K31_MEGAMOE_TR_CLUSTER', '0')}",
+            key="k31_l6_mr273_c4bb90fb_engaged",
+        )
     if early_pub or sf_plain:
         from vllm.k31_genphase.support import logger as _k31_l6_logger
         _k31_l6_logger.info_once(
@@ -1240,11 +1465,25 @@ def build_k31_genphase_kernel(
             topk_index_dtype=cutlass.Int64,
             max_tokens_per_rank=max_tokens,
             apply_topk_at_fc1=False,
+            **(
+                dict(
+                    shared_expert=True,
+                    shared_quant_kind=QuantKind.mxfp8_e4m3.value,
+                    shared_hidden_size=int(shared_hidden),
+                    shared_intermediate_gateup_size=int(shared_gateup),
+                    shared_output_size=int(shared_output),
+                    shared_max_tokens=int(shared_max_tokens) if shared_max_tokens is not None else int(max_tokens),
+                    shared_act_sf_kmajor=bool(shared_act_sf_kmajor),
+                )
+                if shared_expert
+                else {}
+            ),
         )
     )
     # Restrict specialization to small K31 E4 + RMS decode kernels (widened under default-OFF T4 switches).
     eligible = (
-        local_experts in (14, 15, 16) and hidden == 3584 and intermediate == 3072
+        local_experts in ((14, 15, 16, 19) if shared_expert else (14, 15, 16))
+        and hidden == 3584 and intermediate == 3072
         and max_tokens <= 32 and wsf_e4 and rms_norm
     )
     t4_wide_eligible = (
@@ -1315,14 +1554,40 @@ def build_k31_genphase_kernel(
             reduce_topk_in_kernel=False,
             claim_gate_on_tma_a=l6_claim_gate,
             sf_plain_transport=sf_plain,
-            **({"epilogue_warpgroups": mr273_epi_wg} if mr273_epi_wg == 2 else {}),
-            **({"epilogue_entry_prefetch_mb": mr273_epi_pf_mb} if mr273_epi_pf_mb is not None else {}),
+            **({"shared_l2_position": "early"} if shared_expert else {}),
+            **({'epilogue_warpgroups': v3_epi_wg} if v3_epi_wg == 2 else {}),
+            **({'epilogue_entry_prefetch_mb': v3_epi_pf_mb} if v3_epi_pf_mb is not None else {}),
         )
     )
     _prev_sf_in_acc = _environment.get("MEGA_TMEM_SF_IN_ACC")
     if t4_n256:
         _environment["MEGA_TMEM_SF_IN_ACC"] = "1"
     try:
+        BlockScaledSwapAbGenphaseMoeKernel.pusher_cta_count = pushers
+        BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_waves = v3_blind_waves
+        BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_wave_ns = v3_blind_wave_ns
+        GenphaseTokenComm.sf_pusher_cta_count = sf_pushers
+        GenphaseTokenComm.pusher_stripe_ctas = _pusher_stripe
+        GenphaseTokenComm.compact_exchange = v3_compact_ex
+        GenphaseTokenComm.par_sort = v3_par_sort
+        GenphaseTokenComm.fast_helper = v3_fast_helper
+        GenphaseTokenComm.ex_refine_ctas = v3_ex_refine
+        GenphaseTokenComm.late_pdl = v3_late_pdl
+        GenphaseTokenComm.no_tail_sync = v3_nts
+        GenphaseTokenComm.active_peer_bitscan = v3_pbs
+        GenphaseTokenComm.ring_rotate_peers = v3_rrp
+        GenphaseTokenComm.single_pass_exchange = v3_spex
+        GenphaseTokenComm.peer_split_pushers = v3_psp
+        GenphaseTokenComm.sf_plain_single_publish = bool(v3_sfagg and sf_plain)
+        GenphaseTokenComm.sf_plain_early_refine = bool(v3_sfer and sf_plain)
+        GenphaseTokenComm.pushers_first = v3_pfirst
+        GenphaseTokenComm.direct_refine = v3_dr
+        GenphaseTokenComm.plain_refine_parts = v3_prp
+        GenphaseTokenComm.exch_v3 = v3_exch_v3
+        GenphaseTokenComm.helper_v3 = v3_helper_v3
+        GenphaseTokenComm.compact_smem = v3_compact_smem
+        GenphaseTokenComm.pusher_overlap = v3_pusher_overlap
+        GenphaseTokenComm.fast_spin = v3_fast_spin
         kernel = K31GenphaseMegaMoEKernel(
             problem,
             impl,
@@ -1334,6 +1599,14 @@ def build_k31_genphase_kernel(
             w2d_kw=weight_2d_kw(hidden, intermediate, wsf_e4=wsf_e4),
         )
     finally:
+        BlockScaledSwapAbGenphaseMoeKernel.pusher_cta_count = _prev_cls_pushers
+        BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_waves = _prev_cls_blind_waves
+        BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_wave_ns = _prev_cls_blind_wave_ns
+        BlockScaledSwapAbGenphaseMoeKernel.other_warp_register_count = _prev_cls_other_regs
+        GenphaseTokenComm.sf_pusher_cta_count = _prev_cls_sf_pushers
+        GenphaseTokenComm.pusher_stripe_ctas = _prev_cls_pusher_stripe
+        for _k_tc, _v_tc in _prev_cls_tc_v3.items():
+            setattr(GenphaseTokenComm, _k_tc, _v_tc)
         if t4_n256:
             if _prev_sf_in_acc is None:
                 _environment.pop("MEGA_TMEM_SF_IN_ACC", None)
@@ -1377,7 +1650,7 @@ def build_k31_genphase_kernel(
             f"l2pf_mb={l2pf_mb}, blind_pf_shifted={blind_pf_shifted}, e4_sw={e4_sw}, master={master})",
             key="astra_gp8_ep64_skipped",
         )
-    kernel.other_warp_register_count = min(other_regs, 72) if mr273_epi_wg == 2 else other_regs
+    kernel.other_warp_register_count = other_regs
     kernel.blind_prefetch_bytes = blind_mb << 20
     kernel.blind_prefetch_offset_bytes = max(0, blind_off_mb) << 20
     kernel.l2_prefetch_budget_bytes = l2pf_mb << 20
@@ -1387,25 +1660,65 @@ def build_k31_genphase_kernel(
     kernel.early_cluster_barrier = early_cbar
     kernel.pusher_cta_count = pushers
     kernel.token_comm.sf_pusher_cta_count = sf_pushers
+    kernel.token_comm.pusher_stripe_ctas = _pusher_stripe
     kernel.token_comm.helper_2d_poll = helper_2d
     kernel.token_comm.peers_per_exchange_cta = ex_peers
     kernel.token_comm.launch_cluster_width = tcw
     kernel.token_comm.early_payload_publish = early_pub
-    kernel.token_comm.no_tail_sync = mr273_nts
-    kernel.token_comm.active_peer_bitscan = mr273_pbs
-    kernel.token_comm.ring_rotate_peers = mr273_rrp
-    kernel.token_comm.single_pass_exchange = mr273_spex
-    kernel.token_comm.peer_split_pushers = mr273_psp
-    kernel.token_comm.sf_plain_single_publish = mr273_sfagg
-    kernel.token_comm.sf_plain_early_refine = mr273_sfer
-    kernel.token_comm.pushers_first = mr273_pfirst
-    if any((mr273_nts, mr273_pbs, mr273_rrp, mr273_spex, mr273_psp, mr273_sfagg, mr273_sfer, mr273_pfirst, mr273_epi_wg == 2, mr273_epi_pf_mb is not None, _bfc1_raw in ("0", "1"))):
-        from vllm.k31_genphase.support import logger as _k31_mr273_log
-        _k31_mr273_log.info_once(
-            f"[K31-MR273] engaged ep={world_size} le={local_experts} M={max_tokens} lc={launch_c} "
-            f"2wg={int(mr273_epi_wg==2)} epipf={mr273_epi_pf_mb} nts={int(mr273_nts)} pbs={int(mr273_pbs)} "
-            f"rrp={int(mr273_rrp)} spex={int(mr273_spex)} psp={int(mr273_psp)} sfagg={int(mr273_sfagg)} "
-            f"sfer={int(mr273_sfer)} pfirst={int(mr273_pfirst)} bfc1={int(BlockScaledSwapAbGenphaseMoeKernel.blind_prefetch_fc1)}",
-            key=f"k31_mr273_{world_size}_{local_experts}_{max_tokens}_{mr273_epi_wg}",
+    kernel.blind_prefetch_waves = v3_blind_waves
+    kernel.blind_prefetch_wave_ns = v3_blind_wave_ns
+    kernel.token_comm.compact_exchange = v3_compact_ex
+    kernel.token_comm.par_sort = v3_par_sort
+    kernel.token_comm.fast_helper = v3_fast_helper
+    kernel.token_comm.ex_refine_ctas = v3_ex_refine
+    kernel.token_comm.late_pdl = v3_late_pdl
+    kernel.token_comm.no_tail_sync = v3_nts
+    kernel.token_comm.active_peer_bitscan = v3_pbs
+    kernel.token_comm.ring_rotate_peers = v3_rrp
+    kernel.token_comm.single_pass_exchange = v3_spex
+    kernel.token_comm.peer_split_pushers = v3_psp
+    kernel.token_comm.sf_plain_single_publish = bool(v3_sfagg and sf_plain)
+    kernel.token_comm.sf_plain_early_refine = bool(v3_sfer and sf_plain)
+    kernel.token_comm.pushers_first = v3_pfirst
+    kernel.token_comm.direct_refine = v3_dr
+    kernel.token_comm.plain_refine_parts = v3_prp
+    kernel.token_comm.exch_v3 = v3_exch_v3
+    kernel.token_comm.helper_v3 = v3_helper_v3
+    kernel.token_comm.compact_smem = v3_compact_smem
+    kernel.token_comm.pusher_overlap = v3_pusher_overlap
+    kernel.token_comm.fast_spin = v3_fast_spin
+    _w5c = int(_environment.get("TLLM_K31_L6_W5_TC_PF_CTAS", "0").strip() or "0")
+    if _w5c > 0:
+        kernel.token_comm.w5_pf_ctas = _w5c
+        kernel.token_comm.w5_pf_mb = int(_environment.get("TLLM_K31_L6_W5_TC_PF_MB", "64").strip() or "64")
+        kernel.token_comm.w5_pf_sf_all = _environment.get("TLLM_K31_L6_W5_TC_PF_SF_ALL", "1").strip() == "1"
+        kernel.token_comm.w5_pf_shared = int(_environment.get("TLLM_K31_L6_W5_TC_PF_SHARED", "1").strip() or "1")
+        kernel.token_comm.w5_pf_early_exit = _environment.get("TLLM_K31_L6_W5_TC_PF_EE", "1").strip() == "1"
+        kernel.token_comm.w5_pf_wave_chunks = int(_environment.get("TLLM_K31_L6_W5_TC_PF_WC", "4").strip() or "4")
+        kernel.token_comm.w5_pf_warps = int(_environment.get("TLLM_K31_L6_W5_TC_PF_WARPS", "1").strip() or "1")
+        _w5_ck = int(_environment.get("TLLM_K31_L6_W5_TC_PF_CHUNK_KB", "64").strip() or "64") << 10
+        kernel.token_comm.w5_pf_chunk_bytes = _w5_ck
+        kernel.token_comm.w6_pf_stripe = (
+            _environment.get("TLLM_K31_L6_W6_NEON_TC_PF_STRIPE", "0").strip() == "1"
+            and intermediate == 3072 and hidden == 3584 and _w5_ck == 65536
+        )
+        kernel.token_comm.w6_pf_order = int(_environment.get("TLLM_K31_L6_W6_NEON_TC_PF_ORDER", "0").strip() or "0")
+        _w6_pm_r = _environment.get("TLLM_K31_L6_W6_NEON_TC_PF_POLL_MASK", "").strip()
+        kernel.token_comm.w6_pf_poll_mask = int(_w6_pm_r) if _w6_pm_r != "" else -1
+    kernel._w6_ptx_o3 = _environment.get("TLLM_K31_L6_W6_NEON_PTX_O3", "0").strip() == "1"
+    if any((
+        v3_late_pdl, v3_nts, v3_pbs, v3_rrp, v3_spex, v3_psp, v3_sfagg, v3_sfer,
+        v3_pfirst, v3_dr, v3_prp > 1, v3_exch_v3, v3_helper_v3, v3_compact_smem,
+        v3_pusher_overlap, v3_fast_spin, v3_blind_waves > 1, v3_epi_wg == 2, v3_epi_pf_mb is not None,
+    )):
+        from vllm.k31_genphase.support import logger as _k31_v3_logger
+        _k31_v3_logger.info_once(
+            f"[K31-MR273-V3] engaged ep={world_size} le={local_experts} M={max_tokens} "
+            f"lc={launch_c} exp={ex_peers} dr={kernel.token_comm.direct_refine_mode} prp={kernel.token_comm.refine_parts_per_block} "
+            f"exv3={int(kernel.token_comm.use_exch_v3)} hv3={int(kernel.token_comm.use_helper_v3)} "
+            f"csmem={int(kernel.token_comm.use_compact_smem)} povl={int(v3_pusher_overlap)} fspin={int(v3_fast_spin)} "
+            f"nts={int(kernel.token_comm.ready_counters_never_reset)} sfagg={int(kernel.token_comm.sf_plain_single_publish)} "
+            f"psp={int(v3_psp)} lpdl={int(v3_late_pdl)} bw={v3_blind_waves}x{v3_blind_wave_ns}ns cg={int(l6_claim_gate)}",
+            key=f"k31_mr273_v3_{world_size}_{local_experts}_{max_tokens}_{kernel.name()}",
         )
     return kernel

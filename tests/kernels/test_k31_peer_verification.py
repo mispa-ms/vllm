@@ -59,8 +59,9 @@ def runner_and_batch(n, k=7):
 
 @pytest.mark.parametrize(
     "n,k,dp",
-    [(n, 7, dp) for n in (*range(1, 18), 24, 31, 32) for dp in (4, 6, 8)]
-    + [(n, 5, 4) for n in (1, 8, 16, 32, 40, 48, 63, 64)],
+    [(n, 7, dp) for n in (*range(1, 18), 24, 31, 32) for dp in (4, 6, 7, 8)]
+    + [(n, 5, 4) for n in (1, 8, 16, 32, 40, 48, 63, 64)]
+    + [(n, k, 1) for n in (3, 7, 16, 31, 64) for k in (4, 5)],
 )
 @pytest.mark.parametrize("mode", MODES)
 def test_peer_eligibility(n, k, dp, mode):
@@ -234,7 +235,7 @@ def test_peer_graph_widths(cap):
 
 
 @pytest.mark.parametrize("n", [8, 11])
-@pytest.mark.parametrize("dp", [4, 6, 8])
+@pytest.mark.parametrize("dp", [4, 6, 7, 8])
 def test_peer_padding_uses_live_width(n, dp):
     r, b = runner_and_batch(n)
     r.dp_size = dp
@@ -247,7 +248,7 @@ def test_peer_padding_uses_live_width(n, dp):
     assert not adapter.allowed(r, b, None)
 
 
-@pytest.mark.parametrize("dp,k", [(4, 6), (8, 5), (8, 6), (7, 7), (9, 7)])
+@pytest.mark.parametrize("dp,k", [(1, 7), (4, 6), (7, 5), (8, 5), (8, 6), (9, 7)])
 def test_peer_rejects_unsupported_wide_configs(dp, k):
     r, b = runner_and_batch(8)
     r.dp_size = dp

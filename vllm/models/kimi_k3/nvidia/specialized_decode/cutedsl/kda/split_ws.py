@@ -133,6 +133,9 @@ class KdaSplitWS(KdaFusedWS):
     # Shared-memory operand block (bulk-stored), prep CTAs per SM, and whether the
     # second F_B weight half is loaded before the grid dependency wait.
     GLOBAL_BLOCK, PREP_MIN_BLOCKS, EARLY_FB2 = False, 4, True
+    # Operand 4 is the forget gate of every head, rounded to BF16 by its producer,
+    # instead of the 128 factors that F_B expands here.
+    PRECOMPUTED_GATE = False
     # Prep-latency options (KdaSplitPS sets them; the same values reach the same
     # registers and shared rows, only load forms and issue order change):
     # - SMEM_DECAYS: with GLOBAL_BLOCK, the gate decays cross threads through
@@ -296,7 +299,8 @@ class KdaSplitWS(KdaFusedWS):
             elif kind == 3:
                 copy_g2s(at(gs, t, 0), at(gate, token, head * K), K * 2, sbar)
             else:
-                copy_g2s(at(fas, t, 0), at(f_a, token, 0), K * 2, sbar)
+                offset = head * K if cutlass.const_expr(self.PRECOMPUTED_GATE) else 0
+                copy_g2s(at(fas, t, 0), at(f_a, token, offset), K * 2, sbar)
 
     @cute.jit
     def block_views(self, base):
@@ -401,9 +405,10 @@ class KdaSplitWS(KdaFusedWS):
             decays = xv_s[blk, None, None]  # rows t < T, overwritten later
         wr = cute.make_rmem_tensor((8, 4), Uint32)
         wr2 = cute.make_rmem_tensor((8, 4), Uint32)
-        self.fb_load(f_b, wr, head, warp, 0, group_id, quarter, lane)
-        if cutlass.const_expr(self.EARLY_FB2):
-            self.fb_load(f_b, wr2, head, warp, 1, group_id, quarter, lane)
+        if cutlass.const_expr(not self.PRECOMPUTED_GATE):
+            self.fb_load(f_b, wr, head, warp, 0, group_id, quarter, lane)
+            if cutlass.const_expr(self.EARLY_FB2):
+                self.fb_load(f_b, wr2, head, warp, 1, group_id, quarter, lane)
         all_coeff = [
             [Float32(weights[part_, i, head * K + c]) for i in range(4)]
             for part_ in range(3)
@@ -528,31 +533,35 @@ class KdaSplitWS(KdaFusedWS):
             # Gate projection: the decays (into the chunk vector rows) and raw
             # gates (records).
             for m in cutlass.range_constexpr(2):
-                if cutlass.const_expr(m == 1):
-                    if cutlass.const_expr(self.EARLY_FB2):
-                        for chunk in cutlass.range_constexpr(8):
-                            for e_ in cutlass.range_constexpr(4):
-                                wr[chunk, e_] = wr2[chunk, e_]
-                    else:
-                        self.fb_load(f_b, wr, head, warp, 1, group_id, quarter, lane)
-                chains: cutlass.Constexpr = 4 if self.gate_mode == 1 else 1
-                acc = zeros((chains, 4), Float32)
-                for chunk in cutlass.range_constexpr(8):
-                    chain: cutlass.Constexpr = chunk // 2 if self.gate_mode == 1 else 0
-                    wa = tuple(wr[chunk, e] for e in range(4))
-                    ab = load_shared_u32x2(
-                        at(fas, group_id % T, 16 * chunk + 4 * quarter)
-                    )
-                    mma_into(acc[chain, None], wa, ab, bf16=True)
+                if cutlass.const_expr(not self.PRECOMPUTED_GATE):
+                    if cutlass.const_expr(m == 1):
+                        if cutlass.const_expr(self.EARLY_FB2):
+                            for chunk in cutlass.range_constexpr(8):
+                                for e_ in cutlass.range_constexpr(4):
+                                    wr[chunk, e_] = wr2[chunk, e_]
+                        else:
+                            self.fb_load(f_b, wr, head, warp, 1, group_id, quarter, lane)
+                    chains: cutlass.Constexpr = 4 if self.gate_mode == 1 else 1
+                    acc = zeros((chains, 4), Float32)
+                    for chunk in cutlass.range_constexpr(8):
+                        chain: cutlass.Constexpr = chunk // 2 if self.gate_mode == 1 else 0
+                        wa = tuple(wr[chunk, e] for e in range(4))
+                        ab = load_shared_u32x2(
+                            at(fas, group_id % T, 16 * chunk + 4 * quarter)
+                        )
+                        mma_into(acc[chain, None], wa, ab, bf16=True)
                 for e in cutlass.range_constexpr(4):
                     t = 2 * quarter + e % 2
                     feature = 32 * warp + 16 * m + group_id + 8 * (e // 2)
-                    value = acc[0, e]
-                    if cutlass.const_expr(self.gate_mode == 1):
-                        value = Float32(0) + (
-                            ((value + acc[1, e]) + acc[2, e]) + acc[3, e]
-                        )
-                    raw_g = Float32(BFloat16(value))
+                    if cutlass.const_expr(self.PRECOMPUTED_GATE):
+                        raw_g = Float32(fas[t % T, feature])
+                    else:
+                        value = acc[0, e]
+                        if cutlass.const_expr(self.gate_mode == 1):
+                            value = Float32(0) + (
+                                ((value + acc[1, e]) + acc[2, e]) + acc[3, e]
+                            )
+                        raw_g = Float32(BFloat16(value))
                     if t < T:
                         dt = dts[m][e // 2]
                         decays[t, feature] = self.decay(a, raw_g, dt, lower_bound)
@@ -889,23 +898,28 @@ class KdaSplitWF(KdaSplitWS):
             rstd = reciprocal(sqrt_approx(variance))
             sigmoid_gate = triton_sigmoid(Float32(g_s[b, t, c]))
             result = o_s[b, t, c] * rstd * nw * sigmoid_gate
-            # Round before scaling, exactly as in the materialized BF16 path.
-            value = Float32(BFloat16(result))
-            amax = warp_abs_max(value)
-            if cutlass.const_expr(T == 6 and self.heads == 12 and self.items == 120):
-                exponent, inv = bf16_mx_scale(amax)
+            if cutlass.const_expr(not self.QUANT_OUT):
+                output[token + t, head * K + c] = BFloat16(result)
             else:
-                exponent, inv = mx_scale(amax)
-            # Widening BF16 to FP32 places its bits in the upper half.
-            # Move them down and keep the low code of the PTX pair.
-            word = Uint32(float_bits(value)) >> 16
-            pair = bf16x2_e4m3x2(word, inv)
-            codes, scales = args[QUANT_ARG], args[QUANT_ARG + 1]
-            codes[token + t, head * K + c] = Uint8(pair & 255)
-            if lane == 0:
-                cols: cutlass.Constexpr = padded_cols(output.shape[1])
-                idx = scale_index(token + t, head * 4 + c // 32, cols)
-                scales[idx] = Uint8(exponent)
+                # Round before scaling, exactly as in the materialized BF16 path.
+                value = Float32(BFloat16(result))
+                amax = warp_abs_max(value)
+                if cutlass.const_expr(
+                    T == 6 and self.heads == 12 and self.items == 120
+                ):
+                    exponent, inv = bf16_mx_scale(amax)
+                else:
+                    exponent, inv = mx_scale(amax)
+                # Widening BF16 to FP32 places its bits in the upper half.
+                # Move them down and keep the low code of the PTX pair.
+                word = Uint32(float_bits(value)) >> 16
+                pair = bf16x2_e4m3x2(word, inv)
+                codes, scales = args[QUANT_ARG], args[QUANT_ARG + 1]
+                codes[token + t, head * K + c] = Uint8(pair & 255)
+                if lane == 0:
+                    cols: cutlass.Constexpr = padded_cols(output.shape[1])
+                    idx = scale_index(token + t, head * 4 + c // 32, cols)
+                    scales[idx] = Uint8(exponent)
 
     @cute.jit
     def epilogue(self, args, t_g, j, b, head, token, o_s, g_s, out_sums, nw):
@@ -1145,13 +1159,16 @@ class KdaSplitWF(KdaSplitWS):
     def striped_dots(self, history, xv_s, dots, base_row, lane_in):
         """The 2q dot products of the ROWS history rows, four columns per pass."""
         T: cutlass.Constexpr = self.tokens
-        assert T == 6 or T == 8
+        assert T in (5, 6, 8)
         W: cutlass.Constexpr = 4
-        for stripe in cutlass.range_constexpr(2 * T // W):
-            acc = zeros((4, W, 2), Float32)
+        for stripe in cutlass.range_constexpr(-(-2 * T // W)):
+            # Five tokens leave two columns: all four rows then share a reduction.
+            cols: cutlass.Constexpr = min(W, 2 * T - stripe * W)
+            rows: cutlass.Constexpr = 8 // cols
+            acc = zeros((4, cols, 2), Float32)
             for c in cutlass.range_constexpr(CHUNKS):
                 key = 4 * (lane_in + LANES * c)
-                for jj in cutlass.range_constexpr(W):
+                for jj in cutlass.range_constexpr(cols):
                     x4 = load_shared_f32x4(at(xv_s, 0, stripe * W + jj, key))
                     for rr in cutlass.range_constexpr(4):
                         r = rr
@@ -1165,12 +1182,12 @@ class KdaSplitWF(KdaSplitWS):
                                 (acc[rr, jj, 0], acc[rr, jj, 1]),
                             )
                             acc[rr, jj, 0], acc[rr, jj, 1] = pair
-            for pair_row in cutlass.range_constexpr(2):
+            for group in cutlass.range_constexpr(ROWS // rows):
                 red = [Float32(0) for _ in range(8)]
-                for rr in cutlass.range_constexpr(2):
-                    for jj in cutlass.range_constexpr(W):
-                        r = 2 * pair_row + rr
-                        red[rr * W + jj] = acc[r, jj, 0] + acc[r, jj, 1]
+                for rr in cutlass.range_constexpr(rows):
+                    for jj in cutlass.range_constexpr(cols):
+                        r = rows * group + rr
+                        red[rr * cols + jj] = acc[r, jj, 0] + acc[r, jj, 1]
                 size = 8
                 for offset in (4, 2, 1):
                     size //= 2
@@ -1181,8 +1198,8 @@ class KdaSplitWF(KdaSplitWS):
                         red[i] = keep + cute.arch.shuffle_sync_bfly(
                             send, offset
                         )
-                row = base_row + self.ROW_GROUP * (2 * pair_row + lane_in // W)
-                dots[row, stripe * W + lane_in % W] = red[0]
+                row = base_row + self.ROW_GROUP * (rows * group + lane_in // cols)
+                dots[row, stripe * W + lane_in % cols] = red[0]
 
     @cute.jit
     def solve_row(self, args, c, head, rec, dots, ops):

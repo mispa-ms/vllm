@@ -38,6 +38,7 @@ class Tail(TailLaunch):
         self.shared = torch.empty((rows,7168),dtype=torch.bfloat16,device=self.device)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=rt.group)
+        self.slots = None  # SharedSlots of the shared expert inside the routed kernel
         self._t3b_poll_fast = t3b.compile_latent_poll_fast(False,True,128,self.device.index)
         # The shared rows are read in whole token tiles, so rows holds whole tiles.
         tactic = {6: sk.SplitKTactic(64,16,2,7), 8: sk.SplitKTactic(64,16,2,7), 9: sk.SplitKTactic(64,32,2,7),

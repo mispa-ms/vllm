@@ -228,10 +228,13 @@ def test_dcp8_single_item_score_dispatch(monkeypatch):
 
 @pytest.mark.parametrize(
     "q,rows,cap",
-    [(6, (78, 84, 90), 96), (8, (80, 88), 96), (8, (80, 88), 128)],
+    [(6, (78, 84, 90), 96), (8, (80, 88), 96), (8, (80, 88), 128), (8, (128,), 128)],
 )
 @pytest.mark.parametrize("interleave", [1, 2])
-def test_cache_preparation_before_forward(monkeypatch, q, rows, cap, interleave):
+@pytest.mark.parametrize("partials", ["bf16", "proj"])
+def test_cache_preparation_before_forward(
+    monkeypatch, q, rows, cap, interleave, partials
+):
     pytest.importorskip("cutlass")
     from vllm.models.kimi_k3.nvidia import dsa
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import prepared
@@ -253,9 +256,9 @@ def test_cache_preparation_before_forward(monkeypatch, q, rows, cap, interleave)
     monkeypatch.setattr(prepared, "layout", lambda _: None)
     monkeypatch.setattr(prepared, "fused_indexer_unsupported", lambda *_: False)
     monkeypatch.setattr(prepared, "bf16_dsa_exchange", lambda *a, **kw: False)
-    monkeypatch.setattr(prepared, "compile_core", lambda *a, **kw: None)
+    monkeypatch.setattr(prepared, "compile_core", lambda *a, **kw: kw)
     monkeypatch.setattr(
-        prepared, "FusedIndexer", lambda *a, **kw: NS(warp_max_scores={}, **kw)
+        prepared, "FusedIndexer", lambda *a, **kw: NS(warp_max_scores={(128, 8)}, **kw)
     )
     shapes = [(r, q) for r in rows]
     buf = torch.empty(1)
@@ -264,7 +267,7 @@ def test_cache_preparation_before_forward(monkeypatch, q, rows, cap, interleave)
         cap=cap,
         q_heads=128,
         q_mc=True,
-        mailbox=lambda _: NS(format="bf16"),
+        mailbox=lambda _: NS(format=partials),
         q=torch.empty((2, cap, 128, 576), dtype=torch.uint8),
     )
     op = NS(
@@ -277,6 +280,7 @@ def test_cache_preparation_before_forward(monkeypatch, q, rows, cap, interleave)
         logits_dtype=torch.bfloat16,
         heads=12,
         dcp=8,
+        peers=None,
         standalone_tp8=False, ax08_default=True,
         shapes=shapes,
         split=dict.fromkeys(shapes, True),
@@ -299,4 +303,40 @@ def test_cache_preparation_before_forward(monkeypatch, q, rows, cap, interleave)
     prepared.PreparedDsa.prepare_cache(op, torch.empty(1, 1280, dtype=torch.uint8))
     assert idx._cp_kv_cache_interleave_size is None
     enabled = stage.fused.quad_rows if q == 8 else stage.fused.paired_wait_rows
-    assert enabled == (set(rows) if interleave == 1 else set())
+    # The indexer and query kernels of 128 rows are the same for both exchanges.
+    full = rows == (128,)
+    on = full or (interleave == 1 and partials == "bf16")
+    assert enabled == (set(rows) if on else set())
+    assert {kw["partials"] for kw in op.kernels.values()} == {partials}
+    assert {kw["strip_uk"] for kw in op.kernels.values()} == {full}
+
+
+def test_projected_dsa_exchange_is_opt_in(monkeypatch):
+    pytest.importorskip("cutlass")
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla import dcp
+    from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import hybrid
+
+    def formats(**kw):
+        runtime = NS(**{"q": 8, "wide": (64, 128), "dsa_pair_rows": (128,), **kw})
+        spec = dcp.resolve_partials(hybrid._dsa_partials(runtime), "dsa")
+        return [dcp.partials_for(spec, rows) for rows in (8, 64, 120, 128)]
+
+    name = "VLLM_K31_HYB_DSA_PROJ"
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("VLLM_K31_MLA_REQ_OWNER", raising=False)
+    assert formats() == formats(dsa_pair_rows=()) == ["bf16"] * 4
+    monkeypatch.setenv(name, "1")
+    assert formats() == ["bf16"] * 3 + ["proj"]
+    for bad in (dict(q=6), dict(wide=()), dict(wide=(192,)), dict(dsa_pair_rows=())):
+        with pytest.raises(RuntimeError, match=name):
+            formats(**bad)
+    monkeypatch.setenv("VLLM_K31_MLA_REQ_OWNER", "40")
+    with pytest.raises(RuntimeError, match=name):
+        formats()
+    # Every CTA pushes, then merges 11 rows of its head: at most one CTA per SM. The
+    # wider steps keep their pushing CTAs.
+    for rows, grid, value_rows in ((128, (12, 12, 1), 11), (160, (12, 12, 1), 0)):
+        value = dcp.DcpValue(
+            12, 8, rows, 152, 8, partials="proj", per_row=True, preprojected=True
+        )
+        assert (value.grid, value.value_rows) == (grid, value_rows)

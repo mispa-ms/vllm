@@ -317,11 +317,20 @@ if TYPE_CHECKING:
     VLLM_K31_HYB_TPMOE_MX: bool = True
     VLLM_K31_HYB_FOLD: bool = True
     VLLM_K31_HYB_GENPHASE: bool = False
+    VLLM_K31_HYB_GENPHASE_NARROW: bool = False
+    VLLM_K31_HYB_GP_FUSED: bool = False
+    VLLM_K31_HYB_KDA_POST: bool = False
+    VLLM_K31_HYB_KDA_GATE: bool = False
+    VLLM_K31_HYB_KDA_SCAN_EARLY: bool = False
     VLLM_K31_MLA_REQ_OWNER: int = 0
     VLLM_K31_MLA_REQ_MOVE: bool = False
     VLLM_K31_DSA_SPLIT_SELECT: bool = False
+    VLLM_K31_HYB_DSA_PROJ: bool = False
     VLLM_K31_GENPHASE_EPLB: bool = False
     VLLM_K31_DEP_GENPHASE: bool = False
+    VLLM_K31_DEP_GP_TUNED: bool = False
+    VLLM_K31_DEP_STAGE_FRONT: bool = False
+    VLLM_K31_DEP_MLA_PUSH: bool = False
     K31_MXFP8_TACTICS: bool = False
     K31_MXFP8_TACTICS_HYB: bool = False
     K31_MXFP8_FASTQ: bool = False
@@ -341,7 +350,13 @@ if TYPE_CHECKING:
     K31_PCTX: bool = True
     K31_DRF_CTX_EARLY: bool = False
     K31_DRF_CTX_LMHEAD_FIRST: bool = False
+    K31_HP_BC: bool = False
+    K31_HP_BR: bool = False
     K31_STEP_PREP_OVERLAP: bool = False
+    K31_HYB_EMB_REPL: bool = False
+    K31_HYB_SPEC_GLUE: bool = False
+    K31_HYB_SPEC_FUSED: bool = False
+    K31_DRF_MARKOV_ONE: bool = False
     K31_DRF_NODE_MARKOV: bool = False
     K31_KFREE_COPY_TILES: int = 16
     VLLM_K31_MM_EXACT_TOKENS: bool = False
@@ -351,6 +366,7 @@ if TYPE_CHECKING:
     VLLM_MLA_FUSED_Q_ABSORB: bool = False
     VLLM_LONG_PREFILL_FILL_BUDGET: bool = False
     VLLM_SHORT_PREFILL_FIRST: str = ""
+    VLLM_PP_LOOKAHEAD_MARGIN_MS: float | None = None
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -2620,6 +2636,42 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # re-tiled copy of the expert weights. An unsupported layout keeps the MegaMoE
     # path on every rank. Default: off.
     "VLLM_K31_HYB_GENPHASE": lambda: os.getenv("VLLM_K31_HYB_GENPHASE", "0") == "1",
+    # With VLLM_K31_HYB_GENPHASE and data-parallel size 4: the decode graphs narrower
+    # than max_num_seqs in decode_cudagraph_capture_request_sizes (24, 32, 40 or 48
+    # requests at K=5; 8, 16 or 24 at K=7) run the same kernels as the widest one, over
+    # communication buffers of their own. A step takes the smallest graph that holds
+    # every DP group's requests. Default: off (only the widest graph runs them).
+    "VLLM_K31_HYB_GENPHASE_NARROW": lambda: (
+        os.getenv("VLLM_K31_HYB_GENPHASE_NARROW", "0") == "1"
+    ),
+    # With VLLM_K31_HYB_GENPHASE, 16 requests per data-parallel group at K=7 on 48,
+    # 56 or 64 GPUs and no expert rebalancing: the routed MoE kernel also computes the
+    # shared expert, behind a routing stage that takes one pass over the 896 scores.
+    # Each GPU's partial of the shared output goes to a slot of its own and the owner
+    # sums the eight in FP32, rounding once. The shared expert's MXFP8 intermediate
+    # comes straight from FP32 instead of a BF16 copy. Any other layout stops the
+    # start-up. Keeps a second copy of the shared gate/up weights (about 1 GB).
+    # Default: off.
+    "VLLM_K31_HYB_GP_FUSED": lambda: os.getenv("VLLM_K31_HYB_GP_FUSED", "0") == "1",
+    # With VLLM_K31_HYB_GENPHASE: in the 64- and 128-row decode graphs (8 and 16
+    # requests at K=7) the KDA output projection pushes its TP partial straight into the
+    # kernel that reduces it, updates the attention residual and quantizes the MoE
+    # input. Same math; the FP32 sum of the partials may round differently.
+    # Default: off.
+    "VLLM_K31_HYB_KDA_POST": lambda: os.getenv("VLLM_K31_HYB_KDA_POST", "0") == "1",
+    # With VLLM_K31_HYB_GENPHASE: in the 64- and 128-row decode graphs one kernel
+    # computes the KDA input projection and the whole forget gate, and the scan reads
+    # the finished gate. The gate projection reads the BF16 input instead of its MXFP8
+    # form. Default: off.
+    "VLLM_K31_HYB_KDA_GATE": lambda: os.getenv("VLLM_K31_HYB_KDA_GATE", "0") == "1",
+    # With VLLM_K31_HYB_KDA_GATE: in the 128-row decode graph (16 requests at K=7) that
+    # kernel lets the KDA scan start as soon as its last weight load is issued instead
+    # of after its last matrix product. Launch order only, so the results are bitwise
+    # the same. Start-up stops without such a graph; the 64-row graph is unchanged.
+    # Default: off.
+    "VLLM_K31_HYB_KDA_SCAN_EARLY": lambda: (
+        os.getenv("VLLM_K31_HYB_KDA_SCAN_EARLY", "0") == "1"
+    ),
     # Kimi K3 hybrid decode with TP = DCP and the FP8 FlashInfer MLA cache: one GPU
     # of the group runs all 96 heads of a request's sparse attention over a copy of
     # its cache, instead of every GPU 1/TP of the heads over 1/TP of the tokens.
@@ -2644,6 +2696,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K31_DSA_SPLIT_SELECT": lambda: (
         os.getenv("VLLM_K31_DSA_SPLIT_SELECT", "0") == "1"
     ),
+    # With VLLM_K31_HYB_GENPHASE and 16 requests per data-parallel group at K=7: in the
+    # 128-row decode graph each GPU of the TP8 DCP8 group applies the MLA output
+    # up-projection to its partial attention rows before it sends them, so 128 instead
+    # of 512 BF16 values per head and row cross NVLink. The FP32 merge and its softmax
+    # weights stay; the BF16 roundings fall at other points, so not the same bits. Keeps
+    # the group's up-projection weights on every GPU (about 0.3 GB). Any other layout,
+    # and VLLM_K31_MLA_REQ_OWNER, stops the start-up. Default: off.
+    "VLLM_K31_HYB_DSA_PROJ": lambda: os.getenv("VLLM_K31_HYB_DSA_PROJ", "0") == "1",
     # The fused MoE kernel chain under dynamic (async) EPLB without redundant experts:
     # its kernels read the EPLB expert map and record the expert load, and each commit
     # refills the moved experts of the re-tiled weight copy. Default: off (the chain
@@ -2659,6 +2719,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it off where ranks hold 12 or more long requests. An unsupported deployment keeps
     # the MegaMoE path on every rank. Default: off.
     "VLLM_K31_DEP_GENPHASE": lambda: os.getenv("VLLM_K31_DEP_GENPHASE", "0") == "1",
+    # With VLLM_K31_DEP_GENPHASE: the routed expert kernel uses the transport and weight
+    # prefetch settings of VLLM_K31_HYB_GP_FUSED. Bitwise the same. Default: off.
+    "VLLM_K31_DEP_GP_TUNED": lambda: os.getenv("VLLM_K31_DEP_GP_TUNED", "0") == "1",
+    # With VLLM_K31_DEP_GENPHASE: the routing and quantization kernel reads the router
+    # logits and the experts' input straight from the FP32 output of their projection,
+    # without a copy kernel in between, at more than 24 rows per rank. Bitwise the
+    # same. Default: off.
+    "VLLM_K31_DEP_STAGE_FRONT": lambda: (
+        os.getenv("VLLM_K31_DEP_STAGE_FRONT", "0") == "1"
+    ),
+    # Kimi K3.1 decode with TP 1 and the MLA output projections split over the 4 ranks
+    # of a node (K31_D_NODE_TP4): the kernel that computes a layer's attention values
+    # also sends them to the 4 ranks, instead of a second kernel. Bitwise the same
+    # results. No effect without that split. Default: off.
+    "VLLM_K31_DEP_MLA_PUSH": lambda: os.getenv("VLLM_K31_DEP_MLA_PUSH", "0") == "1",
     # MXFP8 linear layers take the CTA tactic measured for their decode batch
     # instead of the FlashInfer default. Scheduling only, bitwise the same.
     # _HYB adds the tactics of the hybrid decode's TP8 slices. Default: on under
@@ -2783,19 +2858,56 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # K31_DRF_CTX_LMHEAD_FIRST: with K31_DRF_CTX_EARLY, on steps whose verify
     # lm_head runs over the ranks of one host (K31_LMHEAD_TP4), fork the drafter's
     # context step when that lm_head has its input instead of before it. The
-    # lm_head then takes its processors first and the context step the rest. Same
+    # lm_head then takes its processors first and the context step the rest. In the
+    # hybrid decode without K31_LMHEAD_TP4: fork it behind the verify lm_head. Same
     # graph and inputs; only the fork point moves. "1" enables it. Default: "0".
     "K31_DRF_CTX_LMHEAD_FIRST": lambda: (
         os.getenv("K31_DRF_CTX_LMHEAD_FIRST", "0") == "1"
     ),
+    # K31_HP_BC: in the Kimi K3 hybrid decode engines (TP8 x DCP8 with expert and data
+    # parallelism), a step with a request near a mamba block boundary runs its
+    # boundary commit on a side stream beside the drafter instead of before it. Same
+    # kernels and values. "1" enables it. Default: "0"; the Kimi K3 serving defaults
+    # set "1" at the pool shapes validated with it.
+    "K31_HP_BC": lambda: os.getenv("K31_HP_BC", "0") == "1",
+    # K31_HP_BR: the Kimi K3 align postprocess launches only the rows near a mamba
+    # block boundary; it has nothing to write for the others. "1" enables it.
+    # Default: "0"; set with K31_HP_BC by the Kimi K3 serving defaults.
+    "K31_HP_BR": lambda: os.getenv("K31_HP_BR", "0") == "1",
     # K31_STEP_PREP_OVERLAP: with DSpark drafting in FULL CUDA graphs at data
     # parallelism > 1, run the next step's input and metadata preparation on a
     # side stream beside the drafter's lm_head and sampling. It starts when the
     # draft layers have read the buffers both share; the launches that touch the
-    # new draft tokens stay on the main stream. "1" enables it. Default: "0".
+    # new draft tokens stay on the main stream. "1" enables it. Default: "0"; set with
+    # K31_HP_BC by the Kimi K3 serving defaults.
     "K31_STEP_PREP_OVERLAP": lambda: (
         os.getenv("K31_STEP_PREP_OVERLAP", "0") == "1"
     ),
+    # K31_HYB_EMB_REPL: in the Kimi K3 hybrid decode (tensor parallelism inside data
+    # and expert parallelism), every GPU holds the whole token embedding table (about
+    # 2.2 GiB, taken from the KV cache) and looks its rows up locally, for the target
+    # and for a drafter that shares the table, instead of the vocab-parallel lookup and
+    # its all-reduce. Bitwise equal. "1" enables it. Default: "0".
+    "K31_HYB_EMB_REPL": lambda: os.getenv("K31_HYB_EMB_REPL", "0") == "1",
+    # K31_HYB_SPEC_GLUE: in the Kimi K3 hybrid TP8 decode, the step from the target's
+    # CUDA graph to the peer verification without its copies: the graph keeps its own
+    # output tensors, the lm_head reads them in place when every row is verified, and
+    # the verification starts without the barrier that its previous call's last one
+    # already gives. Bitwise equal. "1" enables it. Default: "0".
+    "K31_HYB_SPEC_GLUE": lambda: os.getenv("K31_HYB_SPEC_GLUE", "0") == "1",
+    # K31_HYB_SPEC_FUSED: in the Kimi K3 hybrid TP8 decode, the peer verification with
+    # fewer launches: the lm_head shard goes straight to the ranks that verify it, the
+    # packet exchanges wait for the TP group inside the kernel that reads the packets,
+    # and two output buffers in turn replace the copies of the outputs. Same math and
+    # bits. "1" enables it. Default: "0".
+    "K31_HYB_SPEC_FUSED": lambda: os.getenv("K31_HYB_SPEC_FUSED", "0") == "1",
+    # K31_DRF_MARKOV_ONE: in the Kimi K3 hybrid TP8 decode with 16 seats and 7 draft
+    # tokens, a full batch's DSpark Markov steps run in one cooperative launch: the
+    # previous tokens' biases come from a table built at load (6.25 GiB per GPU, taken
+    # from the KV cache), and the draft logits go only to the ranks that verify them.
+    # Same math as the step launches. Any other deployment fails at start. "1" enables
+    # it. Default: "0".
+    "K31_DRF_MARKOV_ONE": lambda: os.getenv("K31_DRF_MARKOV_ONE", "0") == "1",
     # K31_DRF_NODE_MARKOV: with K31_LMHEAD_TP4, the DSpark drafter's FULL graphs keep
     # the draft logits on each data-parallel rank's vocabulary shard: every rank of a
     # host runs the Markov steps on its shard for all the host's requests, and stores
@@ -2856,6 +2968,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # A WAITING request that has waited 120 s goes ahead of the short ones, so
     # a long prompt is delayed by at most that bound rather than starved.
     "VLLM_SHORT_PREFILL_FIRST": lambda: os.getenv("VLLM_SHORT_PREFILL_FIRST", ""),
+    # Pipeline parallelism with async scheduling: form the batch that waits in
+    # front of the first stage this many milliseconds before that stage is
+    # expected to free, instead of as soon as the previous output arrives. New
+    # requests then wait about one stage time less for their first token. The
+    # margin has to cover scheduling and the workers' input preparation, or the
+    # first stage idles. Unset (the default) forms the batch right away.
+    "VLLM_PP_LOOKAHEAD_MARGIN_MS": lambda: (
+        float(v) if (v := os.getenv("VLLM_PP_LOOKAHEAD_MARGIN_MS")) else None
+    ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
@@ -3900,6 +4021,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_RUST_FRONTEND",
         "VLLM_USE_RUST_BENCH",
         "VLLM_RUST_FRONTEND_PATH",
+        # When a batch is formed, not what it runs.
+        "VLLM_PP_LOOKAHEAD_MARGIN_MS",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
@@ -4011,11 +4134,20 @@ def compile_factors() -> dict[str, object]:
         "VLLM_K31_HYB_TPMOE_MX",
         "VLLM_K31_HYB_FOLD",
         "VLLM_K31_HYB_GENPHASE",
+        "VLLM_K31_HYB_GENPHASE_NARROW",
+        "VLLM_K31_HYB_GP_FUSED",
+        "VLLM_K31_HYB_KDA_POST",
+        "VLLM_K31_HYB_KDA_GATE",
+        "VLLM_K31_HYB_KDA_SCAN_EARLY",
         "VLLM_K31_MLA_REQ_OWNER",
         "VLLM_K31_MLA_REQ_MOVE",
         "VLLM_K31_DSA_SPLIT_SELECT",
+        "VLLM_K31_HYB_DSA_PROJ",
         "VLLM_K31_GENPHASE_EPLB",
         "VLLM_K31_DEP_GENPHASE",
+        "VLLM_K31_DEP_GP_TUNED",
+        "VLLM_K31_DEP_STAGE_FRONT",
+        "VLLM_K31_DEP_MLA_PUSH",
         "K31_MXFP8_TACTICS",
         "K31_MXFP8_TACTICS_HYB",
         "K31_MXFP8_FASTQ",
@@ -4035,7 +4167,13 @@ def compile_factors() -> dict[str, object]:
         "K31_PCTX",
         "K31_DRF_CTX_EARLY",
         "K31_DRF_CTX_LMHEAD_FIRST",
+        "K31_HP_BC",
+        "K31_HP_BR",
         "K31_STEP_PREP_OVERLAP",
+        "K31_HYB_EMB_REPL",
+        "K31_HYB_SPEC_GLUE",
+        "K31_HYB_SPEC_FUSED",
+        "K31_DRF_MARKOV_ONE",
         "K31_DRF_NODE_MARKOV",
         "K31_KFREE_COPY_TILES",
         "VLLM_K31_MM_EXACT_TOKENS",

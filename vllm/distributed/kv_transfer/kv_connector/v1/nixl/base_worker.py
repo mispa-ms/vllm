@@ -1689,7 +1689,7 @@ class NixlBaseConnectorWorker:
                 "block)"
             )
         config = self.kv_cache_config
-        if config.transfer_group_ids != tuple(range(len(config.kv_cache_groups))):
+        if set(config.transfer_group_ids) != set(range(len(config.kv_cache_groups))):
             problems.append("every KV cache group must be a transfer group")
         # A head-sharded draft at DCP 1 holds every token on every rank: it is
         # pulled whole from the rank owning its heads, not pair-exchanged.
@@ -2868,13 +2868,12 @@ class NixlBaseConnectorWorker:
                 self.dcp_rank,
                 sorted(self._dcp_replicated_draft_groups),
             )
-        # On every rank: checks the partner and logs the buffers and memory.
-        exchanger.warm_up()
         try:
             dcp_cpu_group = get_dcp_group().cpu_group
         except AssertionError:
             dcp_cpu_group = None  # no DCP group (unit tests): NCCL inline
-        if dcp_pair_exchange.install_transport(
+        # On every rank: checks the peers and logs the buffers and memory.
+        if dcp_pair_exchange.warm_up_transport(
             exchanger,
             self._dcp_pair_transport,
             dcp_cpu_group,
@@ -3506,6 +3505,28 @@ class NixlBaseConnectorWorker:
         if meta.region_num_blocks is not None:
             meta.region_num_blocks = [n * split for n in meta.region_num_blocks]
 
+    def _remote_draft_positions(self, pairs: _RegionPairs | None) -> dict[int, int]:
+        """The position, among a peer's paired regions, of the one that feeds
+        each local head-sharded draft region (the region itself without
+        `pairs`).
+
+        Several local regions may read one remote region: a prefill that gives
+        each draft layer its own cache group overlays their pages at one
+        address, while a decoder that groups them lays the pages side by
+        side. Their block ids then tell the layers apart."""
+        if pairs is None:
+            return {region: region for region in self._head_sharded_draft_regions}
+        positions: dict[int, int] = {}
+        for remote, local in zip(pairs.remote, pairs.local, strict=True):
+            if local not in self._head_sharded_draft_regions:
+                continue
+            if positions.setdefault(local, remote) != remote:
+                raise NotImplementedError(
+                    f"NIXL sub-block draft reads: local region {local} pairs with "
+                    f"remote regions {positions[local]} and {remote}"
+                )
+        return positions
+
     def _draft_head_dlists(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -3544,12 +3565,7 @@ class NixlBaseConnectorWorker:
         peer = self._sub_block_peers[engine_id]
         sub_blocks, remote_block = peer.sub_blocks, peer.block_size
         page_lens = self._remote_sub_block_pages[(engine_id, remote_pp_rank)]
-        # Remote position of each local region (identity on a PP=1 peer).
-        pos = (
-            {local: i for i, local in enumerate(pairs.partner)}
-            if pairs is not None
-            else {r: r for r in self._head_sharded_draft_regions}
-        )
+        pos = self._remote_draft_positions(pairs)
         local_block = self.block_size
         assert remote_block == sub_blocks * local_block
         region_num_blocks = nixl_agent_meta.region_num_blocks
@@ -3635,11 +3651,7 @@ class NixlBaseConnectorWorker:
                 )
                 for descs in local
             ]
-        pos = (
-            {local: i for i, local in enumerate(pairs.partner)}
-            if pairs is not None
-            else {r: r for r in regions}
-        )
+        pos = self._remote_draft_positions(pairs)
         stage = self._draft_head_stage.setdefault(engine_id, remote_pp_rank)
         if stage != remote_pp_rank:
             raise NotImplementedError(
@@ -4130,7 +4142,7 @@ class NixlBaseConnectorWorker:
             else blocks_data,
             mem_type=remote_mem_type,
         )
-        held_draft = self._head_sharded_draft_regions & set(pairs.partner)
+        held_draft = self._head_sharded_draft_regions & set(pairs.local)
         if engine_id in self._sub_block_peers and held_draft:
             # On a PP peer only the last stage holds the drafter, whole.
             if held_draft != self._head_sharded_draft_regions:

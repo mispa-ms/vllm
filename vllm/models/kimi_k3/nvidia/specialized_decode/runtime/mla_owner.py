@@ -145,6 +145,8 @@ class MlaOwner:
         self.turn = 0
         self.flag = torch.zeros(1, device=self.device)
         self.ahead = torch.cuda.Stream(device=self.device)
+        # The main stream, while the step's preparation runs on a side stream.
+        self.main: torch.cuda.Stream | None = None
         self.passed: torch.cuda.Event | None = None  # the last prepare
         self.blocks: tuple[int, ...] | None = None  # bind
         self.engine: np.ndarray | None = None  # the engine's caches (`caches`)
@@ -307,9 +309,18 @@ class MlaOwner:
         self.placed = None
 
     def join(self):
-        """Every rank's earlier steps and copies are done: retired pages are free."""
-        torch.cuda.current_stream().wait_stream(self.ahead)
-        dist.all_reduce(self.flag, group=self.group)
+        """Every rank's earlier steps and copies are done: retired pages are free.
+        The collective stays on the main stream: beside the drafter, whose kernels
+        wait for their peers too, the ranks could block each other."""
+        stream = torch.cuda.current_stream()
+        main = self.main or stream
+        main.wait_stream(self.ahead)
+        if main != stream:
+            main.wait_stream(stream)
+        with torch.cuda.stream(main):
+            dist.all_reduce(self.flag, group=self.group)
+        if main != stream:
+            stream.wait_stream(main)
         for rank, pages in self.retired:
             self.free[rank] += pages
         self.retired.clear()

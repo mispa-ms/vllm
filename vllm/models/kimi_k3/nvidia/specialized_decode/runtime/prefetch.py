@@ -51,8 +51,9 @@ import vllm.envs as envs
 from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
 
 from ..cutedsl.common.host import _checked, resolve_kernel
-from ..cutedsl.common.policy import batch_table, low_latency
+from ..cutedsl.common.policy import REMAP_ROWS, batch_table, low_latency
 from ..cutedsl.common.prefetch import compile_kernel
+from ..cutedsl.gemm.mx_bf import MX_ROWS
 from ..cutedsl.moe.experts import PREFETCH_ROWS
 
 # Per-TP batch -> MiB cap (or cap.carveout) of the next layer's attention weights,
@@ -98,10 +99,12 @@ _E32W = low_latency("K31_S21E32W", "16", "")
 if _E32W:
     _hi = 40 if low_latency("K31_S21W40") == "1" else 32
     EXPERTS_AHEAD[8] = EXPERTS_AHEAD[8] + f",17-{_hi}:{int(_E32W)}"
+    if REMAP_ROWS:  # 48 rows: eight requests at k = 5
+        EXPERTS_AHEAD[8] += f",50:{int(_E32W)}"
 
 
-def attention_weights(attention):
-    """Next-attention weights in their consumption order."""
+def attention_weights(attention, rows=None):
+    """Next-attention weights in their consumption order, as `rows` rows read them."""
     packed = getattr(attention, "packed_projection", None)
     if packed is not None:  # K3.1 DSA
         layer, wq = attention.mla_attn.mla_attn, attention.dsa_indexer.wq_index
@@ -114,6 +117,8 @@ def attention_weights(attention):
     weights = [getattr(getattr(attention, n, None), "weight", None) for n in names]
     weights += [getattr(attention, "W_UK_T", None), getattr(attention, "W_UV", None)]
     weights = [w for w in weights if isinstance(w, torch.Tensor)]
+    if rows in MX_ROWS and getattr(attention, "mxfp8_projection", None) is not None:
+        weights[0] = attention.mxfp8_projection
     return (*weights, attention.o_proj.weight)
 
 
@@ -224,9 +229,11 @@ class PrefetchController:
                 batches = range(5, 9) if hasattr(attention, "in_proj_qkvgfab") else (8,)
                 self._add("attention_moe", index, batches, ranges)
             if position + 1 < len(layers):
-                weights = attention_weights(layers[position + 1].self_attn)
+                attention = layers[position + 1].self_attn
+                weights = attention_weights(attention)
                 self._add_capped("next_attention", index, weights, following)
                 for batch, cap in ahead.items():
+                    weights = attention_weights(attention, batch)
                     self._add_ahead(index, batch, weights, cap, up)
 
     def _add_ahead(self, layer, batch, weights, cap, first=()):

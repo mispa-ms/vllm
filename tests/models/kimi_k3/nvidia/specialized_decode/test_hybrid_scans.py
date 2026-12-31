@@ -174,7 +174,11 @@ def test_packed_verify(prepared, monkeypatch, q, b):
     p, hybrid = prepared
     monkeypatch.setattr(p, "_hyb_values", lambda: {"1"})
     monkeypatch.setattr(p, "_hyb_variant", lambda: "1")
-    monkeypatch.setattr(p, "envs", NS(VLLM_KIMI_K3_LOW_LATENCY_DECODE=False))
+    monkeypatch.setattr(
+        p,
+        "envs",
+        NS(VLLM_KIMI_K3_LOW_LATENCY_DECODE=False, VLLM_K31_HYB_KDA_GATE=False),
+    )
     monkeypatch.setattr(dep, "_flashinfer_mx_key", lambda mx: mx)
     for name in ("REC4", "ABL", "TRIG_ENTRY"):
         monkeypatch.delenv("K31_KDA_" + name, raising=False)

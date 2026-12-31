@@ -302,7 +302,7 @@ class TopkExchange:
         return self._dense_view
 
     def wide_dense_view(self):
-        """Separate row stride and epoch domain for B5–9, shared across layers."""
+        """Separate row stride and epoch domain for B5–16, shared across layers."""
         assert not self.dense
         if self._wide_dense_view is None:
             wire = TopkExchange(
@@ -310,7 +310,7 @@ class TopkExchange:
                 self.recv.device,
                 self.world,
                 self.rank,
-                min(self.rows, 54),
+                min(self.rows, 96),
                 self.local_topk,
                 dense=True,
             )
@@ -378,7 +378,7 @@ def build_merge(
         and world == 8
         and topk == 2048
         and local_topk == 384
-        and block_size == 1280
+        and block_size in (1280, 1408)
         and TB == 512
     )
     overlap_hist = folded_dense and not parallel_init
@@ -1577,7 +1577,12 @@ def build_merge(
         if cutlass.const_expr(
             parallel_init
             or (dense and score_windows and rows in (6, 12, 18, 24, 30, 36, 42, 48, 54))
-            or (stage_pages and LL64 and block_size == 1280 and rows in (18, 30, 42))
+            or (
+                stage_pages
+                and LL64
+                and block_size in (1280, 1408)
+                and rows in (18, 30, 42)
+            )
         ):
             # Reserve once per lane with ties. The subsequent selection
             # breaks ties by global ID, independent of reservation order.
@@ -2049,8 +2054,8 @@ class ExchangeMerge:
             and not delayed
             and digits_half(exchange.world)
             and index_planes() == 1
-            and (exchange.world, exchange.local_topk, topk, TB, block_size)
-            == (8, 384, 2048, 512, 1280)
+            and (exchange.world, exchange.local_topk, topk, TB) == (8, 384, 2048, 512)
+            and block_size in (1280, 1408)
         )
         hybrid_page = block_size == 1280 or (block_size == 1408 and hybrid_1408)
         # EP48 uses the same eight spare warps without the standalone
@@ -2105,7 +2110,7 @@ class ExchangeMerge:
             score_windows
             and stage_pages
             and LL64
-            and block_size == 1280
+            and block_size in (1280, 1408)
             and not hybrid_parallel
         )
         early_attention = (
@@ -2114,14 +2119,14 @@ class ExchangeMerge:
             and LL64
             and not delayed
             and not hybrid_parallel
-            and block_size == 1280
+            and block_size in (1280, 1408)
         )
         if (
             not hybrid_parallel
             and getattr(exchange, "dense", False)
             and stage_pages
             and LL64
-            and block_size == 1280
+            and block_size in (1280, 1408)
             and (
                 (rows == 6 and early_attention and parallel_init)
                 or (rows == 18 and early_attention and not parallel_init)

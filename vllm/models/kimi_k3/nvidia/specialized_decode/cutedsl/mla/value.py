@@ -4,7 +4,7 @@
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Uint32
+from cutlass import BFloat16, Float32, Int64, Uint32
 
 from ..common.primitives import (
     alloc,
@@ -14,11 +14,20 @@ from ..common.primitives import (
     launch,
     load_words,
     mma_into,
+    no_neg_zero,
     sigmoid,
+    store_relaxed,
+    store_shared_words,
     store_words,
     unpack_bf16,
     zeros,
 )
+
+
+def push_words(peers, element, words):
+    """`words` at BF16 `element` of the rows at every address of `peers`."""
+    for peer in peers:
+        store_relaxed(peer + Int64(element) * 2, words)
 
 
 class MlaValue:
@@ -26,10 +35,13 @@ class MlaValue:
     128-thread CTA per (32 outputs, head, 16 rows); warp w owns outputs
     8w..8w+7 over the whole latent (BF16 MMA, FP32 accumulation). W_UV must have a
     contiguous latent axis (the absorbed kv_b_proj view). Rows are tokens, `q` per
-    request (`lengths` per request)."""
+    request (`lengths` per request). With `members`, `output` holds that many
+    addresses (NodeRowExchange.row_peers): the rows go to these mailboxes instead,
+    64 contiguous bytes per CTA and row."""
 
-    def __init__(self, heads: int, batch: int, q: int = 1):
+    def __init__(self, heads: int, batch: int, q: int = 1, members: int = 0):
         self.heads, self.batch, self.q = heads, batch, q
+        self.members = members
         self.grid = (4, heads, (batch + 15) // 16)
 
     @cute.jit
@@ -39,7 +51,11 @@ class MlaValue:
     @cute.kernel
     def kernel(self, args):
         latent, w_uv, gate, lengths, output = args
-        rows = alloc(cutlass.utils.SmemAllocator(), BFloat16, (16, 544), 128)
+        smem = cutlass.utils.SmemAllocator()
+        rows = alloc(smem, BFloat16, (16, 544), 128)
+        if cutlass.const_expr(self.members > 0):
+            sent = alloc(smem, BFloat16, (16, 32))
+            peers = [output[p] for p in range(self.members)]
         tid, _, _ = cute.arch.thread_idx()
         chunk, head, tile = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
@@ -92,7 +108,18 @@ class MlaValue:
                         Float32(BFloat16(acc[2 * r + e])) * sigmoid(gates[r][e], False)
                         for e in range(2)
                     )
-                store_words(at(output, t, col), (bf16x2(lo, hi),))
+                if cutlass.const_expr(self.members > 0):
+                    staged = at(sent, group + 8 * r, warp * 8 + 2 * quarter)
+                    store_shared_words(staged, (no_neg_zero(bf16x2(lo, hi)),))
+                else:
+                    store_words(at(output, t, col), (bf16x2(lo, hi),))
+        if cutlass.const_expr(self.members > 0):
+            cute.arch.sync_threads()
+            row, c = tid // 4, tid % 4 * 8
+            if (tid < 64) & (t0 + row < self.batch):
+                words = load_words(at(sent, row, c), count=4, shared=True)
+                element = ((t0 + row) * self.heads + head) * 128 + chunk * 32 + c
+                push_words(peers, element, words)
 
 
 # Rows from which the value projection of many local heads (TP1 / DEP: 96) runs as
@@ -118,10 +145,11 @@ class MlaGate:
     batched GEMM's), `gate` [B, H * 128] -> `output` [B, H * 128], as MlaValue
     rounds and gates them (BF16 value times the FP32 sigmoid, rounded to BF16;
     rows of empty requests zero). One 256-thread CTA per (16 rows, head): each
-    thread 8 outputs of one row."""
+    thread 8 outputs of one row. `members`: as MlaValue's."""
 
-    def __init__(self, heads: int, batch: int, q: int = 1):
+    def __init__(self, heads: int, batch: int, q: int = 1, members: int = 0):
         self.heads, self.batch, self.q = heads, batch, q
+        self.members = members
         self.grid = ((batch + 15) // 16, heads, 1)
 
     @cute.jit
@@ -134,6 +162,8 @@ class MlaGate:
         tid, _, _ = cute.arch.thread_idx()
         tile, head, _ = cute.arch.block_idx()
         t, chunk = tile * 16 + tid // 16, tid % 16
+        if cutlass.const_expr(self.members > 0):
+            peers = [output[p] for p in range(self.members)]
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
         if t < self.batch:
@@ -148,4 +178,8 @@ class MlaGate:
                 if lengths[t // self.q] > 0:
                     lo, hi = (v[k] * sigmoid(g[k], False) for k in range(2))
                 out.append(bf16x2(lo, hi))
-            store_words(at(output, t, col), tuple(out))
+            if cutlass.const_expr(self.members > 0):
+                words = tuple(no_neg_zero(word) for word in out)
+                push_words(peers, t * self.heads * 128 + col, words)
+            else:
+                store_words(at(output, t, col), tuple(out))

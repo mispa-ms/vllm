@@ -140,6 +140,7 @@ class OprojConsumer:
         ahead=False,
         ordered=False,
         helper=False,
+        load_all=False,
     ):
         if not 0 <= nb <= 8:
             raise ValueError("Output-projection AttnRes supports zero to eight blocks")
@@ -147,6 +148,7 @@ class OprojConsumer:
             raise ValueError("Statistics ahead need saved blocks and a second group")
         self.nb, self.has_delta = nb, has_delta
         self.groups, self.twoshot = groups, twoshot
+        self.load_all = load_all  # of `twoshot.reduce`
         # Group 4 can poll slots 0 and 1 while group 0 computes AttnRes.
         # The four partial sums still enter the reduction in the same order.
         assert not helper or (groups == 4 and not (ordered or twoshot or ahead))
@@ -413,7 +415,7 @@ class OprojConsumer:
             if cutlass.const_expr(self.twoshot):
                 recv, gather_mc, me = args[11:14]
                 if h // recv.shape[2] == me:
-                    reduce(recv, mailbox, gather_mc, me, token, h)
+                    reduce(recv, mailbox, gather_mc, me, token, h, self.load_all)
             if cutlass.const_expr(self.has_delta):
                 old = self.fragment(pf, 3, tid)
             if cutlass.const_expr(self.helper):

@@ -131,6 +131,14 @@ class PreparedEmbedding:
             out.copy_(reduced)
         return out
 
+    def lookup(self, ids):
+        """`VocabParallelEmbedding.forward` on the replicated table."""
+        flat = ids.reshape(-1).contiguous()
+        out = self.full.new_empty((flat.shape[0], 7168))
+        if flat.shape[0]:
+            self.run(flat, out)
+        return out.view(*ids.shape, 7168)
+
 
 def replicate_embedding() -> bool:
     """K31_EMB_REPL for the target decode head: on unless K31_EMB_REPL is set to
